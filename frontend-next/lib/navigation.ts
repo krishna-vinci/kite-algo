@@ -1,15 +1,22 @@
 export type NavigationItem = {
   label: string;
-  short: string;
   href: string;
-  description: string;
-  tag?: string;
+  /** Shown in the phone's bottom bar; the rest are under "More". */
+  primary?: boolean;
+  group: "trade" | "study" | "control";
 };
 
 export const navigation: NavigationItem[] = [
-  { label: "Dashboard", short: "D", href: "/dashboard", description: "operator overview" },
-  { label: "Alerts", short: "A", href: "/alerts", description: "rules, screeners and evaluation health" },
-  { label: "Strategies", short: "S", href: "/strategies", description: "live paper and operator controls" },
-  { label: "Journal", short: "J", href: "/journal", description: "review and analytics" },
-  { label: "Settings", short: "⚙", href: "/settings", description: "defaults and sessions" },
+  { label: "Market", href: "/dashboard", primary: true, group: "trade" },
+  { label: "Strategies", href: "/strategies", primary: true, group: "trade" },
+  { label: "Portfolio", href: "/portfolio", primary: true, group: "trade" },
+  { label: "Alerts", href: "/alerts", primary: true, group: "trade" },
+  { label: "Options", href: "/options", group: "study" },
+  { label: "Journal", href: "/journal", group: "study" },
+  { label: "Safety", href: "/safety", group: "control" },
+  { label: "Settings", href: "/settings", group: "control" },
 ];
+
+export function isActive(item: NavigationItem, pathname: string): boolean {
+  return pathname === item.href || pathname.startsWith(`${item.href}/`);
+}

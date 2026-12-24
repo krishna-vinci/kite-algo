@@ -443,3 +443,263 @@ def test_attributed_order_query_filters_by_strategy_and_flags_truncation():
     # Truncation is reported as incomplete coverage, never as "settled".
     orders, complete = repo.list_orders_for_strategy("kite:paper", "run_1", limit=1)
     assert len(orders) == 1 and complete is False
+
+
+@pytest.fixture
+def live_book(monkeypatch):
+    from backend.strategies.attribution import PositionKey, SqlAttributionStore
+
+    monkeypatch.setattr(SqlAttributionStore, "iter_adjustment_facts", lambda self, **kw: [])
+    monkeypatch.setattr(SqlAttributionStore, "resolve_fact_identity", lambda self, fact, **kw:
+                        PositionKey("live", "canonical", fact.tradingsymbol, fact.product))
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _attach(dbapi_connection, connection_record):
+        _ = connection_record
+        cursor = dbapi_connection.cursor()
+        cursor.execute("ATTACH DATABASE ':memory:' AS public")
+        cursor.close()
+
+    with engine.begin() as conn:
+        for table in ("worker_live_execution_links", "live_order_intents"):
+            conn.execute(text(f"CREATE TABLE public.{table} (account_id, broker_order_id, strategy_run_id)"))
+        conn.execute(text("""CREATE TABLE public.order_trade_fills (
+            account_id, order_id, trade_id, instrument_token, exchange, tradingsymbol,
+            product, transaction_type, quantity, fill_timestamp, payload_json)"""))
+        conn.execute(text("""CREATE TABLE public.option_protection_owners (
+            account_id, strategy_id, execution_environment, state, option_run_id, action_state)"""))
+        conn.execute(text("CREATE TABLE public.option_run_states (strategy_run_id, status)"))
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.strategy_run_bindings (
+                    strategy_run_id TEXT PRIMARY KEY,
+                    strategy_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.strategy_projection_state (
+                    account_id TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL,
+                    projection_version INTEGER NOT NULL, last_rebuild_at TEXT
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.strategy_position_projection (
+                    account_id TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL,
+                    net_quantity INTEGER NOT NULL, identity_kind, identity_key, product
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.order_request_steps (
+                    account_id TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL,
+                    state TEXT NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.account_ingest_state (
+                    account_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    last_complete_ingest_at TEXT
+                )
+                """
+            )
+        )
+        params = {
+            "account": "kite:live",
+            "strategy": "hs_live",
+            "run": "run_live",
+        }
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.strategy_run_bindings
+                    (strategy_run_id, strategy_id, owner_id, account_id, execution_environment)
+                VALUES (:run, :strategy, 'owner', :account, 'live')
+                """
+            ),
+            params,
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.strategy_projection_state
+                    (account_id, strategy_id, execution_environment, projection_version)
+                VALUES (:account, :strategy, 'live', 1)
+                """
+            ),
+            params,
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.order_request_steps
+                    (account_id, strategy_id, execution_environment, state)
+                VALUES (:account, :strategy, 'live', 'residual_abandoned')
+                """
+            ),
+            params,
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.account_ingest_state
+                    (account_id, status, last_complete_ingest_at)
+                VALUES (:account, 'idle', '2026-12-07T04:30:00+00:00')
+                """
+            ),
+            params,
+        )
+
+    collector = ReconciliationEvidenceCollector(
+        worker_repo=None,
+        session_factory=sessionmaker(bind=engine),
+    )
+    job = _job(strategy_id="hs_live", account_scope="kite:live", run_id="run_live", execution_mode="live")
+    return engine, lambda: collector._live_settlement(job)
+
+
+def test_live_collector_counts_residual_abandoned_as_resolved(live_book):
+    _, collect = live_book
+    settlement = collect()
+    assert settlement["work_state"] == "settled"
+    assert settlement["exposure_state"] == "flat"
+    assert settlement["unavailable"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,quantity,required", [
+    ("live_stale_unprotected", 0, False), ("live_stale_unprotected", 75, True), ("other", 0, True),
+])
+async def test_missing_protection_flag_is_moot_only_for_a_flat_book(reason, quantity, required):
+    worker = FakeWorker(token_status="revoked", run={"status": "closed", "runtime_state": {
+        "runtime_recovery": {"reason": reason, "action_required": True},
+    }})
+    paper = FakePaper(_settlement(run_state=_run_state([{"net_quantity": quantity}]), order_count=2))
+    assert (await _collector(worker, paper).collect(_job())).recovery_action_required is required
+
+
+def test_late_option_fills_invalidate_flat_and_open_publications(live_book):
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    engine, collect = live_book
+    run = SimpleNamespace(status="exiting", trades=[])
+
+    def fill(conn, order, side):
+        run.trades.append({"leg_id": "call", "transaction_type": side, "quantity": 75})
+        conn.exec_driver_sql("INSERT INTO public.worker_live_execution_links VALUES ('kite:live', ?, 'run_live')", (order,))
+        conn.exec_driver_sql("""INSERT INTO public.order_trade_fills VALUES (
+            'kite:live', ?, ?, 123, 'NFO', 'INDEXCE', 'NRML', ?, 75, '2026-12-07T04:25:00+00:00', '{}')""",
+            (order, order, side))
+
+    with engine.begin() as conn:
+        fill(conn, "entry", "BUY")
+    assert collect()["unavailable"] == ["live_attribution_stale"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""INSERT INTO public.strategy_position_projection VALUES
+            ('kite:live', 'hs_live', 'live', 75, 'canonical', 'INDEXCE', 'NRML')""")
+    assert collect()["exposure_state"] == "open"
+    with engine.begin() as conn:
+        fill(conn, "exit", "SELL")
+        conn.exec_driver_sql("""INSERT INTO public.option_protection_owners VALUES
+            ('kite:live', 'hs_live', 'live', 'active', 'option-1', 'none')""")
+    assert StagedStructureExit.own_open_by_leg(run) == {"call": 0}
+    result = collect()
+    assert result["exposure_state"] == "unknown"
+    assert "live_attribution_stale" in result["unavailable"]
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT net_quantity FROM public.strategy_position_projection").scalar() == 75
+        conn.exec_driver_sql("DELETE FROM public.strategy_position_projection")
+    assert collect()["unavailable"] == ["live_option_protection_active"]
+
+
+def test_shared_option_order_conflict_cannot_leave_a_flat_book(live_book):
+    engine, collect = live_book
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""INSERT INTO public.worker_live_execution_links VALUES
+            ('kite:live', 'exit', 'run_live')""")
+        conn.exec_driver_sql("""INSERT INTO public.live_order_intents VALUES
+            ('kite:live', 'exit', 'other_run')""")
+        conn.exec_driver_sql("""INSERT INTO public.order_trade_fills VALUES (
+            'kite:live', 'exit', 'trade', 123, 'NFO', 'INDEXCE', 'NRML', 'SELL', 75,
+            '2026-12-07T04:25:00+00:00', '{}')""")
+    assert collect()["unavailable"] == ["live_attribution_ambiguous"]
+
+
+@pytest.mark.asyncio
+async def test_balanced_live_book_reports_active_option_owner_despite_settled_worker(live_book):
+    from sqlalchemy.orm import sessionmaker
+
+    engine, _ = live_book
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE public.account_ingest_state SET last_complete_ingest_at='2026-12-16T06:40:00+00:00'")
+        conn.exec_driver_sql("UPDATE public.strategy_projection_state SET last_rebuild_at='2026-12-16T06:13:24+00:00'")
+        conn.exec_driver_sql("""INSERT INTO public.option_protection_owners VALUES
+            ('kite:live', 'hs_live', 'live', 'active', 'option-1', 'staging'),
+            ('kite:live', 'peer', 'live', 'active', 'other-option', 'none')""")
+        conn.exec_driver_sql("INSERT INTO public.option_run_states VALUES ('option-1', 'exiting')")
+        conn.exec_driver_sql("""INSERT INTO public.strategy_position_projection VALUES
+            ('kite:live', 'peer', 'live', 75, 'canonical', 'INDEXCE', 'NRML')""")
+        for side, at in (("SELL", "06:13:28"), ("BUY", "06:38:17")):
+            conn.exec_driver_sql("INSERT INTO public.worker_live_execution_links VALUES ('kite:live', ?, 'run_live')", (side,))
+            conn.exec_driver_sql("""INSERT INTO public.order_trade_fills VALUES
+                ('kite:live', ?, ?, 123, 'NFO', 'INDEXCE', 'NRML', ?, 75, ?, '{}')""",
+                (side, side, side, f"2026-12-16T{at}+00:00"))
+    collector = ReconciliationEvidenceCollector(
+        worker_repo=FakeWorker(run={"status": "closed"}, token_status="revoked"),
+        session_factory=sessionmaker(bind=engine), settlement_barrier=SimpleNamespace(state=lambda **kw: {"proof_valid": True}),
+    )
+    job = _job(strategy_id="hs_live", account_scope="kite:live", run_id="run_live", execution_mode="live")
+    evidence = await collector.collect(job)
+    assert evidence.protection_state == "active"
+    assert evidence.unavailable == ["live_option_protection_active"]
+    verdict = assess(evidence)
+    assert not verdict.allowed
+    notes = " ".join(verdict.notes)
+    assert "option-1" in notes and "exiting" in notes and "other-option" not in notes
+    assert "action staging" in notes
+    assert "06:13:24" in notes and "0 published positions" in notes and "0 open positions from 2 records" in notes
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE public.account_ingest_state SET status='stale'")
+    stale = await collector.collect(job)
+    assert stale.protection_state == "active"
+    assert "live_account_ingest_stale" in stale.unavailable
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE public.option_protection_owners RENAME TO missing_owners")
+    missing = await collector.collect(job)
+    assert missing.protection_state == "unknown"
+    assert not assess(missing).allowed

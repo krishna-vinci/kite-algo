@@ -14,8 +14,18 @@ def _create_request(product: Literal["MIS", "NRML"] = "MIS") -> OptionRunCreateR
         strategy_name="bull_call_spread",
         product=product,
         legs=[
-            {"leg_id": "buy_1", "transaction_type": "BUY", "quantity": 75},
-            {"leg_id": "sell_1", "transaction_type": "SELL", "quantity": 75},
+            {
+                "leg_id": "buy_1",
+                "tradingsymbol": "NIFTY26OCT25000CE",
+                "transaction_type": "BUY",
+                "quantity": 75,
+            },
+            {
+                "leg_id": "sell_1",
+                "tradingsymbol": "NIFTY26OCT26000CE",
+                "transaction_type": "SELL",
+                "quantity": 75,
+            },
         ],
         protection={"stoploss_pct": 20},
         metadata={"source": "test"},
@@ -104,6 +114,14 @@ class _FakeSession:
             row = self._rows_by_id.get(strategy_run_id)
             if row is None:
                 return _FakeResult(rowcount=0)
+            expected_generation = bound.get("expected_generation")
+            if expected_generation is not None:
+                metadata = row["metadata"]
+                if isinstance(metadata, str):
+                    metadata = json.loads(metadata)
+                current_generation = str(metadata.get("structure_generation") or 1)
+                if current_generation != str(expected_generation):
+                    return _FakeResult(rowcount=0)
             row.update(
                 {
                     "strategy_name": bound["strategy_name"],
@@ -198,6 +216,32 @@ def test_save_run_updates_json_fields_and_status():
     assert json.loads(update_params["orders"]) == [{"order_id": "o1"}]
 
 
+def test_save_run_if_status_generation_predicate_match_wins_and_mismatch_loses():
+    session = _FakeSession()
+    store = DurableOptionRunStore(session_factory=lambda: session)
+    seeded = OptionRunState.from_create_request(_create_request(), strategy_run_id="opt_run_cas")
+    seeded.status = "entered"
+    seeded.metadata["structure_generation"] = 1
+    session.seed_run(seeded)
+
+    winner = store.get_run("opt_run_cas")
+    winner.status = "adjusting"
+    assert store.save_run_if_status(
+        winner, allowed_from=("entered",), expected_generation=1
+    )
+    assert session.committed == 1
+    update_sql, update_params = session.calls[-1]
+    assert "COALESCE(metadata->>'structure_generation', '1')" in update_sql
+    assert update_params["expected_generation"] == "1"
+
+    stale = store.get_run("opt_run_cas")
+    stale.status = "entered"
+    assert not store.save_run_if_status(
+        stale, allowed_from=("adjusting",), expected_generation=2
+    )
+    assert store.get_run("opt_run_cas").status == "adjusting"
+
+
 def test_record_orders_and_trades_are_append_only():
     session = _FakeSession()
     store = DurableOptionRunStore(session_factory=lambda: session)
@@ -212,6 +256,50 @@ def test_record_orders_and_trades_are_append_only():
     assert [item["order_id"] for item in updated_orders.orders] == ["o1", "o2"]
     assert [item["trade_id"] for item in updated_trades.trades] == ["t1", "t2"]
     assert any("FOR UPDATE" in sql for sql, _params in session.calls)
+
+
+def test_protection_metric_snapshots_replace_old_values_and_record_availability():
+    session = _FakeSession()
+    store = DurableOptionRunStore(session_factory=lambda: session)
+    seeded = OptionRunState.from_create_request(
+        _create_request(), strategy_run_id="opt_run_metric_snapshot"
+    )
+    seeded.metadata["protection_metrics"] = {
+        "index_ltp": 21900.0,
+        "strategy_mtm": -500.0,
+    }
+    session.seed_run(seeded)
+
+    updated = store.update_protection_metrics(
+        seeded.strategy_run_id,
+        {"strategy_mtm": 125.0},
+        errors={"index_ltp": "underlying index LTP is missing or stale"},
+        observed_at="2026-09-27T04:00:00+00:00",
+    )
+
+    assert updated.metadata["protection_metrics"] == {"strategy_mtm": 125.0}
+    assert updated.metadata["protection_metric_observations"]["strategy_mtm"] == {
+        "available": True,
+        "observed_at": "2026-09-27T04:00:00+00:00",
+    }
+    assert updated.metadata["protection_metric_observations"]["index_ltp"] == {
+        "available": False,
+        "observed_at": None,
+        "reason": "underlying index LTP is missing or stale",
+        "checked_at": "2026-09-27T04:00:00+00:00",
+        "unavailable_since": "2026-09-27T04:00:00+00:00",
+    }
+
+    # A later snapshot that is still unavailable keeps the outage start.
+    again = store.update_protection_metrics(
+        seeded.strategy_run_id,
+        {"strategy_mtm": 130.0},
+        errors={"index_ltp": "still stale"},
+        observed_at="2026-09-27T04:02:00+00:00",
+    )
+    observed = again.metadata["protection_metric_observations"]["index_ltp"]
+    assert observed["unavailable_since"] == "2026-09-27T04:00:00+00:00"
+    assert observed["checked_at"] == "2026-09-27T04:02:00+00:00"
 
 
 def test_missing_run_and_empty_id_errors_are_clear():

@@ -116,6 +116,16 @@ class LifecycleApiClient:
         payload = self._request("GET", "/hosted-supervisor/jobs", params={"status": status, "limit": limit})
         return list(payload.get("jobs") or [])
 
+    def restore_sessions(self) -> Dict[str, Any]:
+        return self._request("POST", "/hosted-supervisor/jobs/restore-sessions", body={})
+
+    def list_orphan_candidates(self, *, after_job_id: str, limit: int) -> List[Dict[str, Any]]:
+        payload = self._request(
+            "GET", "/hosted-supervisor/jobs/orphan-candidates",
+            params={"after_job_id": after_job_id, "limit": limit},
+        )
+        return list(payload.get("jobs") or [])
+
     def claim(
         self,
         job_id: str,
@@ -145,11 +155,13 @@ class LifecycleApiClient:
             params={"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt},
         )
 
-    def prepare(self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int) -> Dict[str, Any]:
+    def prepare(self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int,
+                child_isolation: Optional[str] = None) -> Dict[str, Any]:
         return self._request(
             "POST",
             f"/hosted-supervisor/jobs/{job_id}/prepare",
-            body={"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt},
+            body={"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt,
+                  **({"child_isolation": child_isolation} if child_isolation else {})},
         )
 
     def source(self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int) -> Dict[str, Any]:
@@ -173,11 +185,30 @@ class LifecycleApiClient:
             },
         )
 
-    def release(self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int) -> Dict[str, Any]:
+    def release(
+        self,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_epoch: int,
+        attempt: int,
+        completion: Optional[str] = None,
+        exit_code: Optional[int] = None,
+        child_isolation: Optional[str] = None,
+    ) -> Dict[str, Any]:
         return self._request(
             "POST",
             f"/hosted-supervisor/jobs/{job_id}/release",
-            body={"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt},
+            body={
+                "lease_owner": lease_owner,
+                "lease_epoch": lease_epoch,
+                "attempt": attempt,
+                # A REPORT of how the child ended, not a safety assertion: the
+                # server derives the terminal decision from persisted evidence.
+                "completion": completion,
+                "exit_code": exit_code,
+                **({"child_isolation": child_isolation} if child_isolation else {}),
+            },
         )
 
     def fence(
@@ -195,17 +226,16 @@ class LifecycleApiClient:
         )
 
     def recover(
-        self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int, reason: str = "lease_expired"
+        self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int, reason: str = "lease_expired",
+        orphan_cleanup_confirmed: bool = False,
     ) -> Dict[str, Any]:
+        body = {"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt, "reason": reason}
+        if orphan_cleanup_confirmed:
+            body["orphan_cleanup_confirmed"] = True
         return self._request(
             "POST",
             f"/hosted-supervisor/jobs/{job_id}/recover",
-            body={
-                "lease_owner": lease_owner,
-                "lease_epoch": lease_epoch,
-                "attempt": attempt,
-                "reason": reason,
-            },
+            body=body,
         )
 
     def process_logs(
@@ -216,7 +246,14 @@ class LifecycleApiClient:
         lease_epoch: int,
         attempt: int,
         chunks: list,
+        live: bool = False,
     ) -> Dict[str, Any]:
+        """Push bounded child-log chunks.
+
+        ``live`` reports that the chunks were taken while the child was still
+        running, so the control plane can record that logs were streamed live
+        rather than only collected after termination.
+        """
         return self._request(
             "POST",
             f"/hosted-supervisor/jobs/{job_id}/logs",
@@ -225,6 +262,7 @@ class LifecycleApiClient:
                 "lease_epoch": lease_epoch,
                 "attempt": attempt,
                 "chunks": list(chunks),
+                "live": bool(live),
             },
         )
 

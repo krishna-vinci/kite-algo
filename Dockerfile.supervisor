@@ -1,3 +1,15 @@
+# Worker-only Unix gateway. The named volume inherits the private directory
+# owner on first mount. Only the runner's child group needs to traverse it.
+FROM nginx:stable-alpine AS worker-gateway
+ARG CHILD_GID=10002
+RUN apk add --no-cache curl python3 \
+    && mkdir -p /run/kite-worker \
+    && chown 10003:"$CHILD_GID" /run/kite-worker \
+    && chmod 0750 /run/kite-worker
+COPY worker_gateway_entrypoint.py /worker_gateway_entrypoint.py
+USER 10003:${CHILD_GID}
+ENTRYPOINT ["python3", "-I", "/worker_gateway_entrypoint.py"]
+
 # Supervisor image for the hosted-strategy runner.
 #
 # The supervisor process runs as root inside the container only so it can install
@@ -5,12 +17,16 @@
 # The *child* runs as an unprivileged, distinct OS identity (uid/gid 10002) and
 # is the boundary that matters. This is a trusted single-operator setup — it is
 # NOT a claim of complete security isolation.
-FROM python:3.14-slim
+FROM python:3.14-slim AS supervisor
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Dependencies are deliberately limited to the hosted child's SDK runtime.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap socat tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+# Dependencies are the hosted child's SDK runtime, installed at BUILD time.
 # The supervisor itself is standard-library only (urllib/subprocess), and it
 # holds NO database or broker credentials, so the platform's backend
 # requirements (psycopg2, SQLAlchemy, FastAPI, uvicorn, kiteconnect, ...) are
@@ -18,8 +34,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # (psycopg2 has no binary wheel on slim images), and a DB driver inside the
 # runner image would work against the credential-free design.
 #
-# Limitation: strategies that need the SDK's optional extras (pandas/numpy/numba
-# indicators) are not supported by this image as configured.
+# The single documented runner profile is "hosted-python-dataframe-indicators"
+# (backend/strategies/readiness.py): the SDK's `dataframe` and `indicators`
+# extras (pandas, numpy, numba) are installed from wheels here, so a strategy
+# can `import pandas`/`numpy`/`numba` and use the client-side indicator library.
+# There is deliberately NO runtime pip installation path: a strategy cannot ask
+# for a package at launch, and this image is the whole answer to "what can my
+# strategy import?". Server-side indicators (`POST /worker/indicators`) run in
+# the backend image, so a strategy that needs no local numerical stack does not
+# need these packages at all.
 RUN pip install --no-cache-dir "requests>=2" "httpx>=0.27" "websockets>=12"
 
 # Dedicated unprivileged identity for hosted children.
@@ -34,9 +57,13 @@ WORKDIR /app
 # part of this image (the SDK ships its own module).
 COPY sdk/python/pyproject.toml sdk/python/README.md /tmp/sdk/
 COPY sdk/python/kite_algo_worker/ /tmp/sdk/kite_algo_worker/
-RUN pip install --no-cache-dir /tmp/sdk && rm -rf /tmp/sdk
+# `[indicators]` pulls the `dataframe` + `indicators` extras the profile
+# documents (pandas, numpy, numba).
+RUN pip install --no-cache-dir "/tmp/sdk[indicators]" && rm -rf /tmp/sdk
 
 COPY backend/ /app/backend/
+COPY supervisor_entrypoint.py /app/
 
 # No database credentials are provided to this image's default command.
+ENTRYPOINT ["python", "/app/supervisor_entrypoint.py"]
 CMD ["python", "-m", "backend.strategies.supervisor"]

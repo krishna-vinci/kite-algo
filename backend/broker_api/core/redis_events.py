@@ -8,6 +8,8 @@ import redis.asyncio as redis
 from redis.asyncio import Redis as RedisClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from backend.shared.serialization import _json_dumps
+
 logger = logging.getLogger(__name__)
 
 _redis_client: RedisClient | None = None
@@ -36,8 +38,8 @@ async def publish_event(channel: str, payload: Dict):
     """
     try:
         redis_client = get_redis()
-        await redis_client.publish(channel, json.dumps(payload))
-        logger.info(
+        await redis_client.publish(channel, _json_dumps(payload))
+        logger.debug(
             f"[ALERTS-PUB] Published event to channel '{channel}': {payload.get('type')}"
         )
     except RedisConnectionError:

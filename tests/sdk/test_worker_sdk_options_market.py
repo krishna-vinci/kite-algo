@@ -111,3 +111,33 @@ def test_options_market_params_and_payload_are_forwarded(monkeypatch):
         "expiry": "nearest",
         "legs": [{"option_type": "CE", "strike": 22500}],
     }
+
+
+def test_fixed_premium_change_rejects_rolling_atm_and_invalid_snapshots():
+    from datetime import datetime, timedelta, timezone
+
+    import pytest
+    from kite_algo_worker.options.analysis import assess_preview, fixed_contract_change_inr
+
+    now = datetime(2026, 12, 17, 19, tzinfo=timezone.utc)
+    leg = {"exchange": "NFO", "symbol": "A", "side": "BUY", "quantity": 10, "updated_at": now}
+    preview = {
+        "expiry": "2026-12-19", "updated_at": now, "legs": [leg],
+        "net_greeks": {"delta": 3, "gamma": .1, "theta": -5, "vega": 12},
+        "net_premium": {"type": "debit", "amount_inr": 40},
+    }
+    first = assess_preview(preview, now=now, min_dte=2, require_depth=True, premium_range_inr=(-35, 0))
+    assert first["reasons"] == ["expiry too soon", "net premium outside range", "book unavailable"]
+    assert first["dte"] == 1 and first["premium_inr"] == -40
+    assert first["worst_scenario_loss_inr"] is None
+    preview["net_premium"]["amount_inr"] = 45
+    assert fixed_contract_change_inr(first, assess_preview(preview, now=now)) == 5
+    leg["symbol"] = "B"
+    assert fixed_contract_change_inr(first, assess_preview(preview, now=now)) is None
+    leg["updated_at"] = now - timedelta(seconds=11)
+    with pytest.raises(ValueError, match="stale"):
+        assess_preview(preview, now=now)
+    leg["updated_at"] = now
+    preview["net_greeks"]["gamma"] = None
+    with pytest.raises(ValueError, match="unavailable"):
+        assess_preview(preview, now=now)

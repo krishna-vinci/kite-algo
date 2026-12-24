@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -86,29 +87,6 @@ def _session_status_for_run(run: Dict[str, Any], health: Dict[str, Any]) -> str:
     return "takeover_required"
 
 
-def build_empty_snapshot(*, now: Optional[datetime] = None) -> Dict[str, Any]:
-    generated = now or utcnow()
-    return {
-        "generated_at": isoformat_utc(generated),
-        "totals": {
-            "strategy_count": 0,
-            "open_strategy_count": 0,
-            "position_count": 0,
-            "stale_worker_count": 0,
-            "realized_pnl": 0.0,
-            "unrealized_pnl": 0.0,
-            "net_pnl": 0.0,
-        },
-        "strategies": [],
-        "unattributed": {
-            "display_name": "Manual / unattributed broker exposure",
-            "positions": [],
-            "orders": [],
-            "realized_pnl": 0.0,
-            "unrealized_pnl": 0.0,
-            "net_pnl": 0.0,
-        },
-    }
 
 
 async def build_strategy_positions_snapshot(
@@ -129,7 +107,6 @@ async def build_strategy_positions_snapshot(
 def _protection_service(request: Any) -> ControlPlaneProtectionService:
     return ControlPlaneProtectionService(
         option_strategy_store=getattr(request.app.state, "option_strategy_store", None),
-        algo_runtime_service=getattr(request.app.state, "algo_runtime_service", None),
         investing_repository=getattr(request.app.state, "investing_protection_repository", None) or InvestingProtectionRepository(),
     )
 
@@ -383,6 +360,49 @@ async def _unattributed_bucket(
             positions.append(serialized)
     realized = sum(to_float(item.get("realized_pnl")) for item in positions)
     unrealized = sum(to_float(item.get("unrealized_pnl")) for item in positions)
+
+    # G4: when reconciliation has persisted a classification, the display reads
+    # it instead of leaving the operator to infer divergence from arithmetic.
+    # The inline subtraction above stays the fallback, so aligned data renders
+    # identically whether or not the reconciliation cycle has run.
+    reconciliation: list[Dict[str, Any]] = []
+    manual_by_coordinate: list[Dict[str, Any]] = []
+    store = getattr(request.app.state, "account_truth_store", None)
+    if store is not None and broker_account_id:
+        try:
+            state = await asyncio.to_thread(
+                store.reconciliation_state, account_id=broker_account_id
+            )
+            manual = await asyncio.to_thread(
+                store.manual_residual_by_coordinate, account_id=broker_account_id
+            )
+        except Exception:  # noqa: BLE001 - display parity outranks surfacing state
+            state, manual = {}, {}
+        reconciliation = [
+            {
+                "instrument_token": coordinate[0],
+                "exchange": coordinate[1],
+                "tradingsymbol": coordinate[2],
+                "product": coordinate[3],
+                "divergence_class": str(entry.get("divergence_class")),
+                "broker_quantity": int(entry.get("broker_quantity") or 0),
+                "attributed_quantity": int(entry.get("attributed_quantity") or 0),
+                "manual_quantity": int(entry.get("manual_quantity") or 0),
+                "residual_quantity": int(entry.get("residual_quantity") or 0),
+            }
+            for coordinate, entry in sorted(state.items())
+        ]
+        manual_by_coordinate = [
+            {
+                "instrument_token": coordinate[0],
+                "exchange": coordinate[1],
+                "tradingsymbol": coordinate[2],
+                "product": coordinate[3],
+                "manual_quantity": int(quantity),
+            }
+            for coordinate, quantity in sorted(manual.items())
+        ]
+
     return {
         "display_name": "Manual / unattributed broker exposure",
         "positions": positions,
@@ -390,6 +410,8 @@ async def _unattributed_bucket(
         "realized_pnl": realized,
         "unrealized_pnl": unrealized,
         "net_pnl": realized + unrealized,
+        "reconciliation": reconciliation,
+        "manual_quantity_by_coordinate": manual_by_coordinate,
     }
 
 
@@ -456,7 +478,7 @@ async def _paper_strategy_exists(service: Any, *, account_scope: str, strategy_r
     return False
 
 
-async def _exit_worker_control_strategy(request: Any, run: Dict[str, Any], *, reason: Optional[str], dry_run: bool, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+async def _exit_worker_control_strategy(request: Any, run: Dict[str, Any], *, reason: Optional[str], dry_run: bool, idempotency_key: Optional[str] = None, automatic: bool = False) -> Dict[str, Any]:
     from backend.api.schemas.worker import WorkerExitRequest
     from backend.api.repositories.algo_worker_repo import WorkerToken
     from backend.api.routers.worker_execution import _exit_live_worker_run
@@ -488,6 +510,8 @@ async def _exit_worker_control_strategy(request: Any, run: Dict[str, Any], *, re
             allowed_actions=["runs:exit"],
             allowed_templates=[],
         )
+        if automatic:
+            return await _exit_live_worker_run(request=request, token=token, run=run, payload=payload, automatic=True)
         return await _exit_live_worker_run(request=request, token=token, run=run, payload=payload)
     raise HTTPException(status_code=400, detail=f"Unsupported strategy execution mode '{mode}'")
 

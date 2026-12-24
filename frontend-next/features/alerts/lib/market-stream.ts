@@ -43,6 +43,8 @@ export type StreamStatus = {
   error: { code: string; message: string; instrument?: string } | null;
   /** Frame types received, for tests and diagnostics. */
   frames: number;
+  /** What the server allows on this connection (from its welcome frame). */
+  maxInstruments: number | null;
   reconnects: number;
 };
 
@@ -84,18 +86,22 @@ export class AlertsMarketStream {
   private quotes = new Map<string, MarketQuote>();
   private quoteListeners = new Map<string, Set<QuoteListener>>();
   private statusListeners = new Set<StatusListener>();
+  private tickListeners = new Set<() => void>();
   private status: StreamStatus = {
     state: "idle",
     runtime: null,
     error: null,
     frames: 0,
     reconnects: 0,
+    maxInstruments: null,
   };
   private diffTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffTimer: ReturnType<typeof setTimeout> | null = null;
   private openTimer: ReturnType<typeof setTimeout> | null = null;
   private attempts = 0;
   private lastMessageAt: number | null = null;
+  private tickTimes = new Map<string, { at: number; lag: number }>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private destroyed = false;
 
   constructor(options: StreamOptions) {
@@ -169,6 +175,26 @@ export class AlertsMarketStream {
     };
   }
 
+  /** A fresh price for this instrument on this connection only. */
+  liveQuote(key: string, silenceMs: number, lagMs: number): MarketQuote | undefined {
+    const tick = this.tickTimes.get(key);
+    const quote = this.quotes.get(key);
+    if (!this.isLive() || !tick || tick.lag > lagMs || quote?.origin !== "tick") return;
+    // The session calendar doesn't cover every venue (e.g. NFO). A new tick
+    // can still update its price without changing the server's session label.
+    const unknownSession = quote.session_state === "unknown" && quote.freshness === "DELAYED"
+      && quote.age_ms != null && quote.age_ms <= lagMs;
+    if (quote.freshness !== "LIVE" && !unknownSession) return;
+    if ((this.options.now?.() ?? Date.now()) - tick.at >= silenceMs) return;
+    return quote;
+  }
+
+  /** Called on every real tick, for any instrument. Cheap callbacks only (it is a flag check, not a render). */
+  subscribeTicks(listener: () => void): () => void {
+    this.tickListeners.add(listener);
+    return () => this.tickListeners.delete(listener);
+  }
+
   subscribeStatus(listener: StatusListener): () => void {
     this.statusListeners.add(listener);
     return () => this.statusListeners.delete(listener);
@@ -237,6 +263,13 @@ export class AlertsMarketStream {
       }
       this.attempts = 0;
       this.lastMessageAt = this.options.now?.() ?? Date.now();
+      // A half-open socket can stop delivering frames without firing onclose.
+      this.heartbeatTimer = setInterval(() => {
+        if (this.socket === socket && this.looksSilent()) {
+          this.teardownSocket();
+          this.scheduleReconnect();
+        }
+      }, HEARTBEAT_GRACE_MS / 3);
       this.setStatus({ state: "live", error: null });
       // Replay the full desired set: a reconnect must not lose subscriptions,
       // and the client's own view must match what it just asked for.
@@ -273,6 +306,9 @@ export class AlertsMarketStream {
   }
 
   private teardownSocket(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.tickTimes.clear();
     if (this.openTimer) {
       clearTimeout(this.openTimer);
       this.openTimer = null;
@@ -297,13 +333,17 @@ export class AlertsMarketStream {
     const desired = this.registeredKeys();
     const toAdd = desired.filter((key) => !this.requested.has(key));
     const toRemove = [...this.requested].filter((key) => !this.refcounts.has(key));
+    // Release capacity before requesting the next set at the subscription cap.
+    if (toRemove.length > 0) {
+      this.send({ type: "unsubscribe", instruments: toRemove });
+      for (const key of toRemove) {
+        this.requested.delete(key);
+        this.tickTimes.delete(key);
+      }
+    }
     if (toAdd.length > 0) {
       this.send({ type: "subscribe", instruments: toAdd });
       for (const key of toAdd) this.requested.add(key);
-    }
-    if (toRemove.length > 0) {
-      this.send({ type: "unsubscribe", instruments: toRemove });
-      for (const key of toRemove) this.requested.delete(key);
     }
   }
 
@@ -346,7 +386,11 @@ export class AlertsMarketStream {
     this.status.frames += 1;
     const type = String(frame.type ?? "");
     if (type === "welcome") {
-      this.setStatus({ runtime: (frame.runtime as Record<string, unknown>) ?? null });
+      const limits = frame.limits as { max_instruments?: unknown } | undefined;
+      this.setStatus({
+        runtime: (frame.runtime as Record<string, unknown>) ?? null,
+        maxInstruments: typeof limits?.max_instruments === "number" ? limits.max_instruments : this.status.maxInstruments,
+      });
       return;
     }
     if (type === "quote") {
@@ -388,6 +432,13 @@ export class AlertsMarketStream {
       session_state: (frame.session_state ?? "unknown") as SessionState,
     };
     this.quotes.set(key, quote);
+    if (quote.origin === "tick") {
+      const at = this.options.now?.() ?? Date.now();
+      // Quote-mode instruments may only carry the runtime receipt timestamp.
+      const stamped = Date.parse(quote.exchange_timestamp ?? quote.received_at ?? "");
+      this.tickTimes.set(key, { at, lag: Number.isFinite(stamped) ? Math.max(0, at - stamped) : 0 });
+      for (const listener of this.tickListeners) listener();
+    }
     this.evictIfNeeded();
     this.notifyQuote(key);
   }
@@ -437,6 +488,7 @@ export class AlertsMarketStream {
     for (const key of removable) {
       if (this.quotes.size <= this.options.maxQuotes) break;
       this.quotes.delete(key);
+      this.tickTimes.delete(key);
     }
   }
 
@@ -455,7 +507,8 @@ export class AlertsMarketStream {
       next.state !== this.status.state ||
       next.error !== this.status.error ||
       next.reconnects !== this.status.reconnects ||
-      next.runtime !== this.status.runtime;
+      next.runtime !== this.status.runtime ||
+      next.maxInstruments !== this.status.maxInstruments;
     this.status = next;
     if (!changed) return;
     for (const listener of this.statusListeners) {
@@ -486,6 +539,7 @@ export class AlertsMarketStream {
     this.quotes.clear();
     this.quoteListeners.clear();
     this.statusListeners.clear();
+    this.tickListeners.clear();
   }
 }
 

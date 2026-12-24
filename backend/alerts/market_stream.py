@@ -94,7 +94,7 @@ def _env_float(name: str, default: float) -> float:
 @dataclass(frozen=True)
 class StreamLimits:
     max_instruments: int = 25
-    flush_ms: int = 250
+    flush_ms: int = 100
     queue_max: int = 256
     live_max_s: float = 5.0
     delayed_max_s: float = 30.0
@@ -107,7 +107,7 @@ class StreamLimits:
     def from_env(cls) -> "StreamLimits":
         return cls(
             max_instruments=max(1, _env_int(ENV_MAX_INSTRUMENTS, 25)),
-            flush_ms=max(50, _env_int(ENV_FLUSH_MS, 250)),
+            flush_ms=max(50, _env_int(ENV_FLUSH_MS, cls.flush_ms)),
             queue_max=max(16, _env_int(ENV_QUEUE_MAX, 256)),
             live_max_s=max(0.5, _env_float(ENV_LIVE_MAX_S, 5.0)),
             delayed_max_s=max(1.0, _env_float(ENV_DELAYED_MAX_S, 30.0)),
@@ -282,8 +282,6 @@ def set_limits(limits: StreamLimits) -> None:
     _LIMITS = limits
 
 
-def current_limits() -> StreamLimits:
-    return _LIMITS
 
 
 def _utcnow() -> datetime:
@@ -402,10 +400,12 @@ class MarketStreamHub:
         self,
         *,
         redis_client: Any = None,
+        tick_source: Any = None,
         limits: Optional[StreamLimits] = None,
         clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         self._redis = redis_client
+        self._tick_source = tick_source
         self.limits = limits or _LIMITS
         self._clock = clock
         self._connections: Set[Any] = set()
@@ -472,6 +472,17 @@ class MarketStreamHub:
     # -- ticks -----------------------------------------------------------
 
     async def _ticks_loop(self) -> None:
+        if self._tick_source is not None:
+            subscription = self._tick_source.subscribe_ticks(name="market_stream_hub")
+            try:
+                async for payload in subscription:
+                    if not self._running:
+                        break
+                    self.dispatch_tick(payload)
+            finally:
+                subscription.close()
+            return
+
         pubsub = None
         retry_delay = 1.0
         while self._running:
@@ -871,12 +882,7 @@ class OperatorMarketStream:
         descriptor = self._descriptors.get(key)
         return int(getattr(descriptor, "broker_token", 0) or 0)
 
-    def _token_to_key_token(self, key: str) -> int:
-        descriptor = self._descriptors.get(key)
-        return int(getattr(descriptor, "broker_token", 0) or 0)
 
-    def _token_to_key_key(self) -> Set[str]:
-        return set(self._token_to_key.values())
 
     async def unsubscribe(self, keys: Sequence[str]) -> Dict[str, Any]:
         removed: List[str] = []
@@ -1100,18 +1106,16 @@ _hub: Optional[MarketStreamHub] = None
 _hub_lock = asyncio.Lock()
 
 
-async def get_market_stream_hub() -> MarketStreamHub:
+async def get_market_stream_hub(tick_source: Any = None) -> MarketStreamHub:
     """The process-wide hub (one Redis subscription, many connections)."""
     global _hub
     if _hub is not None:
+        if tick_source is not None:
+            _hub._tick_source = tick_source
         return _hub
     async with _hub_lock:
         if _hub is None:
-            _hub = MarketStreamHub(limits=StreamLimits.from_env())
+            _hub = MarketStreamHub(limits=StreamLimits.from_env(), tick_source=tick_source)
             set_limits(_hub.limits)
             await _hub.start()
     return _hub
-
-
-def hub_snapshot() -> Optional[Dict[str, Any]]:
-    return _hub.snapshot() if _hub is not None else None

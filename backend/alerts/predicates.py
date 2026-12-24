@@ -233,17 +233,6 @@ def _resolve_pair_operand(
     return float(value)
 
 
-def pair_unknown_reason(operand: Operand, context: Optional[dict]) -> Optional[str]:
-    """Why a pair operand is unknown (for evidence), or None when it resolved."""
-    if not context:
-        return "pair_missing"
-    pairs = context.get("pairs")
-    if not isinstance(pairs, dict):
-        return "pair_missing"
-    entry = pairs.get(pair_operand_id(operand))
-    if isinstance(entry, dict):
-        return entry.get("reason") or "pair_missing"
-    return None if isinstance(entry, (int, float)) else "pair_missing"
 
 
 def _resolve_operand(
@@ -617,14 +606,6 @@ def _evaluate_groups(
     return _combine_all(matched_list), any_fired, evidence, working
 
 
-def _group_pairs(stage: Stage) -> list:
-    """The stage's own condition groups as ``(kind, conditions)`` pairs."""
-    groups = [("all", stage.conditions)]
-    if stage.any_conditions:
-        groups.append(("any", stage.any_conditions))
-    if stage.not_conditions:
-        groups.append(("not", stage.not_conditions))
-    return groups
 
 
 def _spec_group_pairs(groups) -> list:

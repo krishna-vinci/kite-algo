@@ -6,6 +6,7 @@ const allowedDevOrigins = (process.env.ALLOWED_DEV_ORIGINS ?? "localhost,127.0.0
   .filter(Boolean);
 
 const nextConfig: NextConfig = {
+  serverExternalPackages: ["@earendil-works/pi-ai"],
   allowedDevOrigins,
   turbopack: {
     root: process.cwd(),

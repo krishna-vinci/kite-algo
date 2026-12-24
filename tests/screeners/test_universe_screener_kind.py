@@ -108,7 +108,7 @@ def _seed_run(session_factory, workflow, *, status="complete", scheduled_for=T0,
             status=status,
             as_of=scheduled_for,
             coverage={"expected": len(members), "complete": status == "complete"},
-            data_freshness={},
+            data_freshness={"input_members_sha256": "a" * 64},
             members=[
                 {
                     "instrument_key": key,
@@ -171,7 +171,7 @@ def test_screener_universe_requires_workflow_config(session_factory):
 def test_screener_universe_resolves_latest_complete_run_with_top_n(session_factory):
     workflow = _seed_workflow(session_factory, "mom-scan")
     _seed_run(session_factory, workflow, members=("NSE:A", "NSE:B", "NSE:C"),
-              ranks={"NSE:A": 1, "NSE:B": 2, "NSE:C": 3})
+              ranks={"NSE:A": 2, "NSE:B": 1, "NSE:C": 3})
     service = _service(session_factory)
     service.create_universe(
         "owner-1", "dyn-top2", "screener", {"workflow": "mom-scan", "top_n": 2}
@@ -180,7 +180,30 @@ def test_screener_universe_resolves_latest_complete_run_with_top_n(session_facto
     assert detail["members"] == ["NSE:A", "NSE:B"]
     freshness = detail["coverage"]["source_freshness"]
     assert freshness["source_run_id"] == "run-1"
+    assert freshness["workflow_revision_id"]
+    assert freshness["input_members_sha256"] == "a" * 64
     assert freshness["source_run_universe_revision"] == 7
+    assert freshness["ranked"] == ["NSE:B", "NSE:A"]
+    assert "NSE:C" not in str(freshness) and "score" not in str(freshness)
+
+
+def test_screener_rank_metadata_does_not_reveal_rejected_keys(session_factory):
+    class Catalog(_PassCatalog):
+        def resolve_public_key(self, key):
+            result = super().resolve_public_key(key)
+            if key == "NSE:B":
+                result.lifecycle_status = "expired"
+            return result
+
+    workflow = _seed_workflow(session_factory, "mom-scan")
+    _seed_run(session_factory, workflow)
+    service = UniverseService(session_factory, catalog=Catalog())
+    service.create_universe("owner-1", "dyn", "screener", {"workflow": "mom-scan"})
+    service.resolve_membership("owner-1", "dyn")
+    latest = service.latest_revision("owner-1", "dyn")
+    assert latest["members"] == ["NSE:A"]
+    assert "NSE:B" not in str(latest["coverage"])
+    assert "ranked" not in latest["coverage"]["source_freshness"]
 
 
 def test_no_complete_run_is_source_unavailable(session_factory):

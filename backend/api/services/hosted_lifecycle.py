@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import Request
+from sqlalchemy import select, text, update
 
 from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository, WorkerToken
 from backend.api.routers.worker_shared import (
@@ -48,8 +49,14 @@ from backend.api.routers.worker_shared import (
     create_worker_run_for_token,
 )
 from backend.api.schemas.worker import WorkerRunCreateRequest, WorkerTokenCreateRequest
+from backend.api.services.kill_switch import DEAD_LEASE_GRACE_S
+from backend.broker_api.orders.admission import has_open_claims
+from backend.platform.owner_alerts import alert_owner_nowait
+from backend.platform.status import LIVE_JOB_STATUSES
 from backend.strategies import service as strategy_service
+from backend.strategies.attribution import RunBindingInput
 from backend.strategies.models import StrategyJob
+from backend.strategies import session_restart
 from backend.strategies.redaction import redact_text
 from backend.strategies.repository import SqlAlchemyStrategyRepository
 
@@ -75,6 +82,7 @@ __all__ = [
 ]
 
 _LIVE_STATUSES = ("starting", "running")
+_ORPHAN_REASON = "lease_expired_orphan"
 
 
 class HostedLifecycleError(Exception):
@@ -239,6 +247,135 @@ def _protection_runtime_state(
     return None
 
 
+#: Worker-run statuses that still OWN their protection. An owner row whose run is
+#: in one of these is never taken over by a new attempt: the live run stays
+#: authoritative, and the successor must not claim protection it does not own.
+_LIVE_RUN_STATUSES = ("open", "exiting")
+
+
+def _protection_owner_store(strategy_repo: Any) -> Any:
+    """The owner-row store on the SAME database as the job and run records."""
+
+    from backend.options.protection.ownership import OptionProtectionOwnerStore
+
+    session_factory = getattr(strategy_repo, "session_factory", None)
+    if session_factory is None:
+        return None
+    return OptionProtectionOwnerStore(session_factory=session_factory)
+
+
+def _protection_structure_from_policy(policy: Any) -> Optional[Dict[str, Any]]:
+    """The run-level structure identity a frozen option policy names.
+
+    The owner row's ``policy`` is the frozen snapshot the option evaluator reads.
+    The successor's ``backend_protection.structure`` is seeded from the SAME
+    digest, so the generic loop and the option evaluator can never disagree about
+    which structure they are protecting (design section 2 step 1).
+    """
+
+    digest = str((policy or {}).get("structure_digest") or "").strip()
+    if not digest:
+        return None
+    return {"structure_digest": digest}
+
+
+async def _handover_protection_rows(
+    *,
+    strategy_repo: Any,
+    worker_repo: Any,
+    job: Any,
+) -> List[Dict[str, Any]]:
+    """ACTIVE owner rows a successor INHERITS from this strategy's previous run.
+
+    A successor continues the strategy's durable book, so the structures that the
+    predecessor's owner rows still carry move to it. The predecessor is the run
+    being continued: its owner run has ENDED (the continuation closed it). A row
+    whose owner run is still live is NEVER taken over - the successor must not
+    claim protection it does not own, and the live owner stays authoritative.
+
+    An unreadable read returns no rows rather than refusing the launch: the owner
+    row is what protects the structure, and a launch must not become impossible
+    because an optional bookkeeping read failed.
+    """
+
+    try:
+        store = _protection_owner_store(strategy_repo)
+        if store is None:
+            return []
+        rows = await asyncio.to_thread(
+            store.list_protection_owners,
+            None,
+            strategy_id=str(job.strategy_id),
+            account_id=str(job.account_scope),
+            execution_environment=str(job.execution_mode),
+        )
+    except Exception:  # noqa: BLE001 - an optional read never blocks a launch
+        logger.exception(
+            "hosted_protection_owner_read_failed",
+            extra={"job_id": str(getattr(job, "id", ""))},
+        )
+        return []
+
+    inherited: List[Dict[str, Any]] = []
+    for row in rows or []:
+        owner_run_id = str(row.get("owner_run_id") or "")
+        if not owner_run_id:
+            continue
+        try:
+            run = await worker_repo.get_run(owner_run_id)
+        except Exception:  # noqa: BLE001 - an unreadable owner run is not taken over
+            run = None
+        if run is None:
+            continue
+        if str(run.get("status") or "") in _LIVE_RUN_STATUSES:
+            continue
+        inherited.append(dict(row))
+    return inherited
+
+
+async def _transfer_inherited_structures(
+    *,
+    owner_store: Any,
+    rows: List[Dict[str, Any]],
+    successor_run_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Move every inherited structure to the successor in ONE CAS each.
+
+    Returns ``None`` when every row moved, or the refused row's named detail
+    (``{"reason_code", "option_run_id", "detail"}``) when a compare-and-swap was
+    LOST. A lost CAS means the structure moved under this successor: the row is
+    left exactly as it was - the winner (normally the predecessor) stays
+    authoritative - and the caller refuses the launch by name rather than
+    pretending the successor owns protection it does not.
+    """
+
+    for row in rows:
+        option_run_id = str(row.get("option_run_id") or "")
+        if not option_run_id:
+            continue
+        if str(row.get("owner_run_id") or "") == str(successor_run_id):
+            # A repeat preparation for this same successor: already transferred.
+            continue
+        try:
+            await asyncio.to_thread(
+                owner_store.transfer,
+                option_run_id,
+                successor_run_id,
+                int(row.get("owner_epoch") or 0),
+                dict(row.get("policy") or {}),
+                row.get("policy_version"),
+            )
+        except Exception as exc:  # noqa: BLE001 - reported as its own named refusal
+            return {
+                "reason_code": str(
+                    getattr(exc, "reason_code", type(exc).__name__)
+                ),
+                "option_run_id": option_run_id,
+                "detail": dict(getattr(exc, "detail", {}) or {}),
+            }
+    return None
+
+
 async def prepare_launch(
     request: Request,
     *,
@@ -249,6 +386,7 @@ async def prepare_launch(
     lease_epoch: int,
     attempt: int,
     hooks: Optional[HostedLifecycleHooks] = None,
+    child_isolation: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Prepare a launch and return the child configuration (one-time handoff).
 
@@ -262,6 +400,22 @@ async def prepare_launch(
         job, lease_owner=lease_owner, lease_epoch=lease_epoch, attempt=attempt
     )
 
+    # LAUNCH gate: ``HOSTED_LIVE_ENABLED`` (default false) gates minting a child
+    # credential for a LIVE attempt, not just the submission that would use it.
+    # Refusing here means a deployment with the setting off can never hand a
+    # child the authority to trade live, even if the job row predates the flip.
+    from backend.strategies.live_settings import (
+        hosted_live_disabled_detail,
+        hosted_live_enabled,
+    )
+
+    if str(job.execution_mode or "").lower() == "live" and not hosted_live_enabled():
+        raise HostedLifecycleError(
+            409,
+            "LIVE_DISABLED",
+            detail=hosted_live_disabled_detail(surface="hosted_prepare"),
+        )
+
     # A completed handoff or an in-flight/reserved preparation is terminal for
     # this attempt: it must never mint a second credential and never replay the
     # launch. We do NOT fence here: a concurrent duplicate (or a supervisor that
@@ -272,6 +426,18 @@ async def prepare_launch(
         raise HostedLifecycleError(409, "HOSTED_HANDOFF_ALREADY_COMPLETED")
     if job.token_id is not None:
         raise HostedLifecycleError(409, "HOSTED_PREPARE_INCOMPLETE")
+
+    slot_expires_at = (job.identity_json or {}).get("slot_expires_at")
+    if slot_expires_at and _utcnow() >= datetime.fromisoformat(slot_expires_at):
+        await asyncio.to_thread(
+            strategy_repo.record_failure, job_id, lease_owner=lease_owner,
+            expected_lease_epoch=lease_epoch, expected_attempt=attempt, reason="interval_slot_missed",
+        )
+        await asyncio.to_thread(
+            strategy_repo.mark_stopped, job_id, lease_owner=lease_owner,
+            expected_lease_epoch=lease_epoch, expected_attempt=attempt,
+        )
+        raise HostedLifecycleError(409, "HOSTED_INTERVAL_SLOT_EXPIRED")
 
     # Capabilities are parsed from the pinned snapshot BEFORE anything is
     # minted or reserved. An ambiguous/marker-only legacy snapshot fails closed
@@ -306,6 +472,8 @@ async def prepare_launch(
             attempt=attempt,
             reason=reason,
         )
+        if job.run_id:
+            _alert_restart_blocked(job, code)
         raise HostedLifecycleError(
             status_code,
             code,
@@ -328,6 +496,18 @@ async def prepare_launch(
         raise HostedLifecycleError(409, "HOSTED_PREPARE_INCOMPLETE")
 
     expires_at = _utcnow() + timedelta(seconds=int(job.max_duration_s) + 300)
+    restarting = bool(job.run_id)
+    if restarting:
+        try:
+            expires_at = min(expires_at, datetime.fromisoformat(job.identity_json["stop_at"]),
+                             job.created_at + timedelta(seconds=int(job.max_duration_s)))
+            if (job.execution_mode not in ("paper", "live") or job.attempt < 2
+                    or (job.execution_mode == "live" and child_isolation != "bwrap")
+                    or expires_at <= _utcnow()):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            await _abort("session_restart_invalid", token=token_id, status_code=409,
+                         code="HOSTED_RESTART_REFUSED")
     token_payload = WorkerTokenCreateRequest(
         name=f"{template_id}:attempt-{attempt}",
         account_scope=job.account_scope,
@@ -366,6 +546,14 @@ async def prepare_launch(
     )
 
     stale_exit_policy = str((job.policy_snapshot or {}).get("stale_exit_policy") or "none")
+    # A job created by a schedule occurrence carries its bound evaluation
+    # identity. It is *config the child reads*, not authority the child invents:
+    # the proposal route still derives run/job/strategy/account from the
+    # persisted records and refuses an evaluation id that does not match this
+    # binding.
+    bound = dict(job.identity_json or {})
+    occurrence_key = job.occurrence_key
+    bound_evaluation_id = str(bound.get("evaluation_id") or "").strip() or None
     runtime_state: Dict[str, Any] = {
         "hosted": {
             "job_id": job_id,
@@ -373,6 +561,16 @@ async def prepare_launch(
             "attempt": int(attempt),
             "version_id": job.version_id,
             "capabilities": dict(capabilities),
+            "occurrence_key": occurrence_key,
+            "evaluation_id": bound_evaluation_id,
+            "evaluation_kind": bound.get("evaluation_kind"),
+            "due_at": bound.get("due_at"),
+            "schedule_id": bound.get("schedule_id"),
+            "session_date": bound.get("session_date"),
+            "opens_at": bound.get("opens_at"),
+            "closes_at": bound.get("closes_at"),
+            "stop_at": bound.get("stop_at"),
+            "slot_expires_at": bound.get("slot_expires_at"),
         }
     }
     protection = _protection_runtime_state(stale_exit_policy, job.progress_deadline_s)
@@ -381,7 +579,32 @@ async def prepare_launch(
         # worker: run creation normalizes it and seeds the protection state.
         runtime_state["backend_protection"] = protection
 
-    run_id = hooks.run_id_factory()
+    # A successor CONTINUES the strategy's durable book: every owner row the
+    # predecessor's ended run still holds is read HERE, so the successor's run
+    # config is seeded from the SAME frozen policy the owner row carries - and so
+    # the transfer below can CAS on the epoch observed before the run existed.
+    handover_rows = [] if restarting else await _handover_protection_rows(
+        strategy_repo=strategy_repo,
+        worker_repo=worker_repo,
+        job=job,
+    )
+    # Only a DECLARED run-level policy is seeded with the structure identity: a
+    # strategy that declares none keeps exactly the run config it had, and the
+    # owner row alone carries its structure.
+    if protection is not None and len(handover_rows) == 1:
+        structure = _protection_structure_from_policy(handover_rows[0].get("policy"))
+        if structure is not None:
+            runtime_state["backend_protection"] = {**protection, "structure": structure}
+            # The epoch this run is ABOUT to be handed: the transfer below CASes
+            # on the observed epoch, so the successor's own record and the owner
+            # row agree, and a later handover can detect a superseded owner.
+            runtime_state["protection_owner"] = {
+                "option_run_id": str(handover_rows[0].get("option_run_id") or ""),
+                "owner_epoch": int(handover_rows[0].get("owner_epoch") or 0) + 1,
+                "policy_version": handover_rows[0].get("policy_version"),
+            }
+
+    run_id = job.run_id or hooks.run_id_factory()
     run_payload = WorkerRunCreateRequest(
         strategy_run_id=run_id,
         template_id=template_id,
@@ -397,12 +620,33 @@ async def prepare_launch(
             "hosted_params": dict(job.params_snapshot or {}),
             "hosted_capabilities": dict(capabilities),
             "hosted_stale_exit_policy": stale_exit_policy,
+            "hosted_occurrence_key": occurrence_key,
+            "hosted_evaluation_id": bound_evaluation_id,
         },
         runtime_state=runtime_state,
     )
 
     try:
-        await create_worker_run_for_token(request, child_token, run_payload, strategy_run_id=run_id)
+        if restarting:
+            await asyncio.to_thread(session_restart.rebind, strategy_repo, job, token_id)
+        else:
+            await create_worker_run_for_token(
+                request,
+                child_token,
+                run_payload,
+                strategy_run_id=run_id,
+                # Identity comes from the PERSISTED JOB, never from run metadata
+                # (`metadata.hosted_strategy_id` is informational only and is not
+                # proof of anything).
+                binding=RunBindingInput(
+                    strategy_id=job.strategy_id,
+                    owner_id=job.owner_id,
+                    account_id=job.account_scope,
+                    execution_environment=job.execution_mode,
+                    bound_by="supervisor",
+                    binding_source="hosted_job",
+                ),
+            )
     except Exception as exc:
         await _abort(
             "run_create_failed",
@@ -411,8 +655,53 @@ async def prepare_launch(
             code="HOSTED_RUN_CREATE_FAILED",
         )
 
+    # Transfer the continued structures to the successor. It runs RIGHT AFTER the
+    # run exists (never before: an owner row must not name a run that was never
+    # created) and in ONE compare-and-swap per structure under the option run's
+    # advisory lock. Until that CAS commits the predecessor stays authoritative,
+    # so there is no interval in which the structure is ownerless.
+    owner_store = _protection_owner_store(strategy_repo) if handover_rows else None
+    refused = (
+        await _transfer_inherited_structures(
+            owner_store=owner_store,
+            rows=handover_rows,
+            successor_run_id=run_id,
+        )
+        if owner_store is not None
+        else None
+    )
+    if refused is not None:
+        # A LOST CAS means the structure moved under this successor: it must NOT
+        # claim protection it does not own. The owner row is untouched (the
+        # predecessor, or whoever won, stays authoritative), the child authority
+        # is withdrawn, and the launch is refused BY NAME.
+        logger.warning(
+            "hosted_protection_owner_transfer_refused",
+            extra={
+                "job_id": job_id,
+                "run_id": run_id,
+                "option_run_id": str(refused.get("option_run_id") or ""),
+                "reason": str(refused.get("reason_code") or ""),
+            },
+        )
+        try:
+            # Stop the successor's own run from being evaluated as a generic
+            # protection owner now that it owns nothing.
+            await worker_repo.update_run_status(run_id, "closed")
+        except Exception:  # noqa: BLE001 - best effort on the abort path
+            logger.exception(
+                "hosted_protection_owner_transfer_run_close_failed",
+                extra={"run_id": run_id},
+            )
+        await _abort(
+            "protection_owner_conflict",
+            token=token_id,
+            status_code=409,
+            code="OPTION_PROTECTION_OWNER_CONFLICT",
+        )
+
     try:
-        recorded = await asyncio.to_thread(
+        recorded = restarting or await asyncio.to_thread(
             strategy_repo.record_child_run,
             job_id,
             lease_owner=lease_owner,
@@ -479,11 +768,12 @@ async def prepare_launch(
         "execution_mode": job.execution_mode,
         "account_scope": job.account_scope,
         "params": dict(job.params_snapshot or {}),
-        "max_duration_s": int(job.max_duration_s),
+        "max_duration_s": max(1, int((expires_at - _utcnow()).total_seconds())) if restarting else int(job.max_duration_s),
         "progress_deadline_s": int(job.progress_deadline_s),
         "stale_exit_policy": stale_exit_policy,
         "version_id": version.id,
         "source_sha256": version.source_sha256,
+        "slot_expires_at": slot_expires_at,
     }
 
 
@@ -527,6 +817,8 @@ async def heartbeat(
     session_heartbeat_at = None
     if job.run_id:
         run = await worker_repo.get_run(job.run_id)
+        if (run or {}).get("token_id") not in (None, job.token_id):
+            raise HostedLifecycleError(409, "HOSTED_SESSION_CONFLICT")
         nonce = str((run or {}).get("worker_session_nonce") or "")
         if nonce:
             updated = await worker_repo.record_run_heartbeat(job.run_id, expected_nonce=nonce)
@@ -548,6 +840,88 @@ async def heartbeat(
     }
 
 
+def _attempt_continuation(
+    *,
+    strategy_repo: SqlAlchemyStrategyRepository,
+    session_factory: Any,
+    job: Any,
+    completion: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Try the automatic evaluation-continuation for a freshly fenced attempt.
+
+    Returns ``None`` when the continuation could not even be attempted (no
+    session factory, an unexpected failure) so the caller falls back to the
+    manual reconciliation block. A returned dict always carries ``continued``.
+    """
+    factory = session_factory or getattr(strategy_repo, "session_factory", None)
+    if factory is None:
+        return None
+    try:
+        from backend.strategies.continuation import COMPLETION_UNKNOWN, ContinuationService
+
+        service = ContinuationService(session_factory=factory, repository=strategy_repo)
+        return service.attempt(
+            owner_id=str(job.owner_id),
+            strategy_id=str(job.strategy_id),
+            completion_state=str(completion or COMPLETION_UNKNOWN),
+            actor_id="host:supervisor_release",
+        )
+    except Exception:  # noqa: BLE001 - never let continuation break the release path
+        logger.exception(
+            "hosted_release_continuation_attempt_failed", extra={"job_id": str(getattr(job, "id", ""))}
+        )
+        return None
+
+
+def _alert_restart_blocked(job, reason):
+    alert_owner_nowait(
+        key=f"hosted-session-restart:{job.id}:{job.attempt}",
+        title="Hosted session restart blocked",
+        message=f"Strategy {job.strategy_id} stopped. Reason: {reason}. Review recovery before continuing.",
+        tags=["warning"],
+    )
+
+
+async def restore_sessions(strategy_repo, *, ingest_wakeup=None):
+    """Recheck only confirmed deaths, outside the supervisor heartbeat path."""
+    from backend.broker_api.session import token_recovery
+
+    jobs = await asyncio.to_thread(session_restart.waiting_jobs, strategy_repo)
+    prepared = {}
+    queued = 0
+    for job in jobs:
+        if session_restart.probe_allowed(job) and job.account_scope not in prepared:
+            try:
+                prepared[job.account_scope] = await token_recovery.prepare_session_restart(job.account_scope)
+            except Exception:
+                prepared[job.account_scope] = False
+        try:
+            reason = await asyncio.to_thread(
+                session_restart.consider_restart, strategy_repo, job, sweep=True,
+                restored=prepared.get(job.account_scope) is True,
+            )
+        except Exception:
+            _alert_restart_blocked(job, "session_restart_storage_unavailable")
+            continue
+        if reason == session_restart.LIVE_QUEUED:
+            queued += 1
+        elif reason in (session_restart.WAITING, session_restart.OUTAGE_DELAYED):
+            # A first refresh may have happened during the outage. Wake the
+            # existing account loop when the dependency comes back.
+            if prepared.get(job.account_scope) and ingest_wakeup is not None:
+                ingest_wakeup.set()
+            if reason == session_restart.OUTAGE_DELAYED:
+                alert_owner_nowait(
+                    key=f"hosted-session-restart-wait:{job.id}:{job.attempt}",
+                    title="Hosted session waiting for restoration",
+                    message=f"Strategy {job.strategy_id} remains stopped while broker or feed access is unavailable.",
+                    tags=["warning"],
+                )
+        elif reason != "session_restart_attempt_changed":
+            _alert_restart_blocked(job, reason)
+    return {"examined": len(jobs), "queued": queued}
+
+
 async def release(
     *,
     strategy_repo: SqlAlchemyStrategyRepository,
@@ -556,6 +930,10 @@ async def release(
     lease_owner: str,
     lease_epoch: int,
     attempt: int,
+    completion: Optional[str] = None,
+    exit_code: Optional[int] = None,
+    child_isolation: Optional[str] = None,
+    session_factory: Any = None,
 ) -> Dict[str, Any]:
     """Runner-owned stop: withdraw authority, then decide replacement safety.
 
@@ -567,8 +945,10 @@ async def release(
       have accepted work, so it is safely marked ``stopped`` and replacement is
       allowed;
     - a **launched** attempt may have accepted work, so it is fenced to
-      ``recovery_required`` and its replacement stays blocked until explicit
-      reconciliation.
+      ``recovery_required``. The host then tries to prove that nothing of it is
+      still running or in flight. A proven finite attempt clears its own block
+      (with an audit row), however the script ended, so the next run reads the
+      same book. Missing evidence leaves the block in place.
 
     Either way the session is released and the child token revoked. Open exposure
     is never asserted to be flat.
@@ -583,6 +963,8 @@ async def release(
     )
     if job.run_id:
         run = await worker_repo.get_run(job.run_id)
+        if (run or {}).get("token_id") not in (None, job.token_id):
+            raise HostedLifecycleError(409, "HOSTED_SESSION_CONFLICT")
         nonce = str((run or {}).get("worker_session_nonce") or "")
         if nonce:
             await worker_repo.release_run_session(job.run_id, expected_nonce=nonce)
@@ -591,6 +973,25 @@ async def release(
 
     launched = job.handoff_at is not None
     if launched:
+        # Persist the runner's end-of-child report BEFORE the fence, so the
+        # durable marker survives a host crash between the fence and the
+        # continuation attempt. It is a report, never a safety assertion: the
+        # continuation decision still derives from persisted evidence.
+        if completion in ("exited", "stop_requested", "timeout"):
+            try:
+                await asyncio.to_thread(
+                    strategy_repo.report_completion,
+                    job_id,
+                    completion_state=str(completion),
+                    exit_code=exit_code,
+                    lease_owner=lease_owner,
+                    expected_lease_epoch=lease_epoch,
+                    expected_attempt=attempt,
+                )
+            except Exception:  # noqa: BLE001 - a report failure must not break release
+                logger.exception(
+                    "hosted_release_completion_report_failed", extra={"job_id": job_id}
+                )
         fenced = await asyncio.to_thread(
             strategy_repo.mark_recovery_required,
             job_id,
@@ -600,12 +1001,61 @@ async def release(
         )
         if not fenced:
             raise HostedLifecycleError(409, "HOSTED_RELEASE_REFUSED")
-        return {
+        if (
+            job.job_kind == "continuous" and (job.identity_json or {}).get("evaluation_kind") == "session_occurrence"
+            and completion == "exited" and exit_code != 0
+        ):
+            try:
+                reason = await asyncio.to_thread(
+                    session_restart.consider_restart, strategy_repo, job, child_isolation=child_isolation,
+                )
+            except Exception:
+                _alert_restart_blocked(job, "session_restart_storage_unavailable")
+                raise HostedLifecycleError(503, "HOSTED_RESTART_STORAGE_UNAVAILABLE") from None
+            queued = reason == session_restart.QUEUED
+            if not queued and reason != session_restart.WAITING:
+                _alert_restart_blocked(job, reason)
+            return {"status": "queued" if queued else "recovery_required", "job_id": job_id,
+                    "replacement_blocked": not queued, "reason": reason}
+        if (
+            job.execution_mode == "live" and not (job.identity_json or {}).get("slot_expires_at")
+            and (completion == "timeout" or (completion == "exited" and exit_code != 0))
+        ):
+            strategy = await asyncio.to_thread(strategy_repo.get_strategy, job.owner_id, job.strategy_id)
+            alert_owner_nowait(
+                key=f"run-failed:{job_id}",
+                title=f"{strategy.name if strategy else 'A strategy'} did not finish its run",
+                message="It took too long and was stopped." if completion == "timeout"
+                else "The run ended with an error. Open the strategy in the app to see why.",
+                tags=["warning"],
+            )
+        # The automatic continuation runs AFTER the fence: the child's authority
+        # is already revoked above, and the fence is what makes the job's status
+        # (``recovery_required``) match the CAS the unblock requires.
+        continuation = await asyncio.to_thread(
+            _attempt_continuation,
+            strategy_repo=strategy_repo,
+            session_factory=session_factory,
+            job=job,
+            completion=completion,
+        )
+        if continuation is not None and continuation.get("continued"):
+            return {
+                "status": "recovery_required",
+                "job_id": job_id,
+                "replacement_blocked": False,
+                "reason": "evaluation_continuation_cleared",
+                "continuation": continuation,
+            }
+        response = {
             "status": "recovery_required",
             "job_id": job_id,
             "replacement_blocked": True,
             "reason": "launched_attempt_requires_reconciliation",
         }
+        if continuation is not None:
+            response["continuation"] = continuation
+        return response
 
     stopped = await asyncio.to_thread(
         strategy_repo.mark_stopped,
@@ -624,6 +1074,70 @@ async def release(
     }
 
 
+def _orphan_candidate_filter(now: datetime):
+    return (
+        StrategyJob.status.in_(LIVE_JOB_STATUSES),
+        StrategyJob.lease_until < now - timedelta(seconds=DEAD_LEASE_GRACE_S),
+    )
+
+
+def list_orphan_candidates(*, strategy_repo: SqlAlchemyStrategyRepository, after_job_id: str, limit: int):
+    """Find expired leases, including jobs with a stop request still pending."""
+    with strategy_repo.session_factory() as db:
+        rows = db.execute(
+            select(StrategyJob.id, StrategyJob.lease_epoch, StrategyJob.attempt)
+            .where(*_orphan_candidate_filter(_utcnow()), StrategyJob.id > after_job_id)
+            .order_by(StrategyJob.id)
+            .limit(limit)
+        )
+        return [{"job_id": row.id, "lease_epoch": row.lease_epoch, "attempt": row.attempt} for row in rows]
+
+
+def _expire_orphan(
+    strategy_repo: SqlAlchemyStrategyRepository, job_id: str, reporter: str, lease_epoch: int, attempt: int,
+) -> str:
+    """Apply the fence, cleanup report and worker revocation in one transaction."""
+    with strategy_repo.session_factory() as db, db.begin():
+        # The supervisor fence and reconciliation both lock the parent first.
+        strategy_id = strategy_repo._strategy_id_for_job(db, job_id)
+        if strategy_id is None:
+            raise HostedLifecycleError(404, "HOSTED_JOB_NOT_FOUND")
+        strategy_repo._lock_strategy(db, strategy_id)
+        now = _utcnow()
+        authority = (
+            StrategyJob.id == job_id, StrategyJob.lease_epoch == lease_epoch, StrategyJob.attempt == attempt,
+        )
+        job = db.execute(
+            select(StrategyJob).where(*authority, *_orphan_candidate_filter(now)).with_for_update()
+        ).scalar_one_or_none()
+        if job is None:
+            raise HostedLifecycleError(409, "HOSTED_FENCE_REFUSED")
+        if not job.account_scope or has_open_claims(db, job.account_scope):
+            raise HostedLifecycleError(409, "HOSTED_ORPHAN_WRITE_CLAIM_OPEN")
+
+        fenced = db.execute(
+            update(StrategyJob).where(*authority, StrategyJob.status == job.status).values(
+                status="recovery_required", recovery_required_at=now, lease_until=None, updated_at=now,
+                process_cleanup_state="confirmed", process_cleanup_at=now, process_cleanup_actor=reporter,
+                last_error=_ORPHAN_REASON,
+            )
+        )
+        if not fenced.rowcount:
+            raise HostedLifecycleError(409, "HOSTED_FENCE_REFUSED")
+        if job.run_id:
+            db.execute(text("""
+                UPDATE public.algo_worker_runs
+                SET worker_session_nonce = NULL, worker_session_claimed_at = NULL, updated_at = NOW()
+                WHERE strategy_run_id = :run_id
+            """), {"run_id": job.run_id})
+        if job.token_id:
+            db.execute(text("""
+                UPDATE public.algo_worker_tokens SET status = 'revoked', updated_at = NOW()
+                WHERE token_id = :token_id
+            """), {"token_id": job.token_id})
+        return strategy_id
+
+
 async def expire(
     *,
     strategy_repo: SqlAlchemyStrategyRepository,
@@ -633,6 +1147,7 @@ async def expire(
     lease_epoch: int,
     attempt: int,
     reason: str = "lease_expired",
+    orphan_cleanup_confirmed: bool = False,
 ) -> Dict[str, Any]:
     """Authenticated lease-loss recovery for an EXPIRED attempt.
 
@@ -643,6 +1158,18 @@ async def expire(
     execution authority — it durably fences the attempt to ``recovery_required``
     and revokes the child token. A still-live lease is refused (use ``fence``).
     """
+    if orphan_cleanup_confirmed:
+        strategy_id = await asyncio.to_thread(_expire_orphan, strategy_repo, job_id, lease_owner, lease_epoch, attempt)
+        logger.warning("Hosted job %s fenced: %s", job_id, _ORPHAN_REASON)
+        alert_owner_nowait(
+            key=f"hosted-orphan:{job_id}",
+            title="A strategy job was lost in a restart and was closed",
+            message=f"Job {job_id} for strategy {strategy_id} is awaiting reconciliation.",
+            tags=["warning"],
+        )
+        return {
+            "status": "recovery_required", "job_id": job_id, "replacement_blocked": True, "reason": _ORPHAN_REASON,
+        }
     job = await asyncio.to_thread(strategy_repo.get_job_by_id, job_id)
     job = require_job_authority(
         job,
@@ -769,6 +1296,10 @@ def list_jobs(*, strategy_repo: SqlAlchemyStrategyRepository, statuses=("queued"
             "attempt": int(row.attempt),
             "status": row.status,
             "execution_mode": row.execution_mode,
+            "session_job": (
+                row.job_kind == "continuous"
+                or (row.identity_json or {}).get("evaluation_kind") == "session_occurrence"
+            ),
             "lease_epoch": int(row.lease_epoch),
             "created_at": _as_utc(row.created_at).isoformat() if row.created_at else None,
         }
@@ -893,6 +1424,7 @@ async def report_job_logs(
     lease_epoch: int,
     attempt: int,
     chunks,
+    live: bool = False,
 ) -> Dict[str, Any]:
     """Accept bounded, redacted child-log chunks from the supervisor.
 
@@ -906,6 +1438,10 @@ async def report_job_logs(
     cannot guarantee removal of an arbitrary secret, and a secret split across
     *separate* ingestion requests may not be masked. Log collection is
     independent of process-cleanup confirmation.
+
+    ``live`` marks chunks captured while the child was still running; the first
+    such shipment records ``logs_source = "live"``. Logs that only ever arrive
+    after termination stay ``post_termination``.
     """
     if not chunks:
         raise HostedLifecycleError(422, "HOSTED_LOGS_EMPTY")
@@ -938,6 +1474,7 @@ async def report_job_logs(
         attempt=int(attempt),
         chunks=pieces,
         max_total_bytes=LOG_TOTAL_MAX_BYTES,
+        source="live" if live else None,
     )
     return {
         "job_id": job.id,

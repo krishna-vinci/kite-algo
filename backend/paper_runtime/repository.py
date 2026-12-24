@@ -374,29 +374,30 @@ class SqlAlchemyPaperRepository:
     ) -> List[PaperPosition]:
         db = self.session_factory()
         try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT account_scope, instrument_token, product, exchange, tradingsymbol, net_quantity, average_price,
-                           buy_quantity, sell_quantity, buy_value, sell_value, realized_pnl, unrealized_pnl, updated_at, metadata_json
-                    FROM public.paper_positions
-                    WHERE account_scope = :account_scope
-                      AND (:instrument_token IS NULL OR instrument_token = :instrument_token)
-                      AND (:product IS NULL OR product = :product)
-                      AND (:only_open = FALSE OR net_quantity <> 0)
-                    ORDER BY updated_at DESC
-                    """
-                ),
-                {
-                    "account_scope": account_scope,
-                    "instrument_token": instrument_token,
-                    "product": product,
-                    "only_open": only_open,
-                },
-            ).fetchall()
-            return [self._position_from_row(row) for row in rows]
+            return self._list_positions(db, account_scope, instrument_token, product, only_open)
         finally:
             db.close()
+
+    def _list_positions(
+        self, db: Session, account_scope: str, instrument_token: int | None,
+        product: str | None, only_open: bool,
+    ) -> List[PaperPosition]:
+        rows = db.execute(
+            text(
+                """
+                SELECT account_scope, instrument_token, product, exchange, tradingsymbol, net_quantity, average_price,
+                       buy_quantity, sell_quantity, buy_value, sell_value, realized_pnl, unrealized_pnl, updated_at, metadata_json
+                FROM public.paper_positions
+                WHERE account_scope = :account_scope
+                  AND (:instrument_token IS NULL OR instrument_token = :instrument_token)
+                  AND (:product IS NULL OR product = :product)
+                  AND (:only_open = FALSE OR net_quantity <> 0)
+                ORDER BY updated_at DESC
+                """
+            ),
+            {"account_scope": account_scope, "instrument_token": instrument_token, "product": product, "only_open": only_open},
+        ).fetchall()
+        return [self._position_from_row(row) for row in rows]
 
     def list_open_positions_for_instrument(self, instrument_token: int) -> List[PaperPosition]:
         db = self.session_factory()
@@ -708,6 +709,22 @@ class SqlAlchemyPaperRepository:
         ).fetchone()
 
     def _insert_trade_row(self, db: Session, trade: PaperTrade) -> Any:
+        # Invalidate the bound Practice book in the fill's own transaction.
+        # Preserve its last good rows/version. A crash before publication then
+        # leaves a durable retry signal without ever replaying an order.
+        if trade.metadata and ("attribution" in trade.metadata or "strategy_run_id" in trade.metadata):
+            db.execute(text("""
+                INSERT INTO public.strategy_projection_state
+                    (account_id, strategy_id, execution_environment, last_rebuild_at)
+                SELECT b.account_id, b.strategy_id, 'paper', NULL
+                FROM public.paper_orders o
+                JOIN public.strategy_run_bindings b ON b.account_id = o.account_scope
+                  AND b.strategy_run_id = COALESCE(o.metadata_json #>> '{attribution,strategy_run_id}',
+                                                   o.metadata_json ->> 'strategy_run_id')
+                WHERE o.order_id = :order AND o.account_scope = :account AND b.execution_environment = 'paper'
+                ON CONFLICT (account_id, strategy_id, execution_environment)
+                DO UPDATE SET last_rebuild_at = NULL, updated_at = now()
+            """), {"order": trade.order_id, "account": trade.account_scope})
         return db.execute(
             text(
                 """
@@ -1064,6 +1081,9 @@ class PaperRepositoryUnitOfWork:
     def get_position(self, account_scope: str, instrument_token: int, product: str) -> Optional[PaperPosition]:
         row = self.repository._get_position_row(self.db, account_scope, instrument_token, product)
         return self.repository._position_from_row(row) if row else None
+
+    def list_positions(self, account_scope: str, *, only_open: bool = False) -> List[PaperPosition]:
+        return self.repository._list_positions(self.db, account_scope, None, None, only_open)
 
     def insert_order(self, order: PaperOrder) -> PaperOrder:
         row = self.repository._insert_order_row(self.db, order)

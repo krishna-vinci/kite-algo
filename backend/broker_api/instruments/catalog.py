@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 import psycopg2
@@ -23,6 +24,35 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import SessionLocal
 from backend.database_url import resolve_database_url
+from backend.platform import owner_alerts
+from backend.strategies.market_session import (
+    CALENDAR_SOURCE,
+    IST,
+    MCX_CALENDAR_SOURCE,
+    is_calendar_backed_exchange,
+)
+
+logger = logging.getLogger(__name__)
+
+_LAST_ACCEPTANCE_SQL = """
+    SELECT DISTINCT ON (accepted.exchange) accepted.exchange,
+           jsonb_build_object(
+               'source_generation', g.id,
+               'record_count', COALESCE(
+                   (g.exchange_sources -> accepted.exchange ->> 'record_count')::integer,
+                   (SELECT count(*) FROM public.instrument_catalog_staging s
+                    WHERE s.generation_id = g.id AND s.source_exchange = accepted.exchange)
+               ),
+               'observed_at', COALESCE(
+                   to_jsonb(g.exchange_sources -> accepted.exchange ->> 'observed_at'),
+                   to_jsonb(g.published_at)
+               )
+           ) AS source
+    FROM public.instrument_catalog_generations g
+    CROSS JOIN LATERAL unnest(g.accepted_exchanges) AS accepted(exchange)
+    WHERE g.status IN ('published', 'degraded') AND g.published_at <= {as_of}
+    ORDER BY accepted.exchange, g.published_at DESC, g.created_at DESC
+"""
 
 
 def _default_connection():
@@ -62,8 +92,6 @@ class RefreshValidationError(CatalogError):
     """Raised when one broker exchange payload cannot be safely published."""
 
 
-class TokenReuseConflict(RefreshValidationError):
-    """Raised when a current broker token conflicts with another identity."""
 
 
 def normalize_public_key(value: str) -> str:
@@ -337,10 +365,9 @@ class CatalogRefreshPublisher:
     generation where that exchange was last accepted (with its original
     observation generation and time).
 
-    Completeness (C4): a payload for an exchange whose previous accepted
-    snapshot held ``N`` records must hold at least
-    ``ceil(N * coverage_floor_ratio)`` records; smaller payloads are rejected
-    as suspiciously truncated and that exchange retains its previous data.
+    Completeness (C4): if the last accepted exchange payload had ``N`` contracts
+    unexpired on today's IST date (including undated rows), at least
+    ``ceil(N * coverage_floor_ratio)`` of their identities must recur.
     ``force_exchanges`` explicitly waives the check for known exceptional
     changes (delisting waves, exchange segmentation changes).
 
@@ -402,43 +429,60 @@ class CatalogRefreshPublisher:
                 # so validation, staging, and publication share one snapshot.
                 cur.execute("SELECT pg_advisory_xact_lock(%s)", (self.ADVISORY_LOCK_KEY,))
 
-                previous = self._previous_publication(cur)
-                previous_sources = self._previous_exchange_sources(cur, previous)
+                # Use the acceptances themselves. Legacy retainers rewrote the
+                # source generation and time when carrying records forward.
+                cur.execute(_LAST_ACCEPTANCE_SQL.format(as_of="'infinity'::timestamptz"))
+                previous_sources = dict(cur.fetchall())
+                today = datetime.fromisoformat(_utcnow_iso()).astimezone(IST).date()
 
                 # C4: reject suspiciously truncated payloads against the
                 # previous accepted coverage, before any publication happens.
                 for exchange in list(accepted):
-                    if exchange in forced:
+                    if exchange in forced or exchange not in previous_sources:
                         continue
-                    previous_count = int(previous_sources.get(exchange, {}).get("record_count") or 0)
-                    if previous_count <= 0:
-                        continue
-                    floor = max(
-                        self.minimum_count,
-                        math.ceil(previous_count * self.coverage_floor_ratio),
+                    baseline = self._live_baseline(
+                        cur, exchange, previous_sources[exchange]["source_generation"], today,
                     )
-                    new_count = len(accepted[exchange])
+                    floor = math.ceil(len(baseline) * self.coverage_floor_ratio)
+                    new_identities = {row["identity_key"] for row in accepted[exchange]}
+                    new_count = len(new_identities)
                     if new_count < floor:
                         validation_errors[exchange] = (
                             f"suspiciously truncated payload: {new_count} records vs "
-                            f"{previous_count} previously accepted for {exchange}"
+                            f"{len(baseline)} previously accepted and still live for {exchange}"
+                        )
+                        accepted.pop(exchange)
+                        continue
+                    overlap = len(baseline & new_identities)
+                    if overlap < floor:
+                        validation_errors[exchange] = (
+                            f"insufficient identity coverage for {exchange}: matched {overlap} of "
+                            f"{len(baseline)} previously accepted live identities, need at least {floor}"
                         )
                         accepted.pop(exchange)
 
                 status = "failed"
                 record_count = 0
-                exchange_sources: Dict[str, Dict[str, Any]] = {}
+                exchange_sources = {
+                    exchange: {**source, "state": "retained"}
+                    for exchange, source in previous_sources.items() if exchange not in accepted
+                }
+                for exchange, source in exchange_sources.items():
+                    if exchange in validation_errors:
+                        source["reason"] = validation_errors[exchange]
+                stale_alerts = self._claim_stale_alerts(conn, cur, exchange_sources, today)
                 retained_requested = sorted(set(requested) - set(accepted))
 
                 if not accepted:
                     cur.execute(
                         """
                         INSERT INTO public.instrument_catalog_generations
-                            (status, requested_exchanges, retained_exchanges, validation_summary, completed_at)
-                        VALUES ('failed', %s, %s, %s, NOW())
+                            (status, requested_exchanges, retained_exchanges, validation_summary,
+                             exchange_sources, completed_at)
+                        VALUES ('failed', %s, %s, %s, %s, NOW())
                         RETURNING id
                         """,
-                        (requested, requested, json.dumps(validation_errors)),
+                        (requested, requested, json.dumps(validation_errors), json.dumps(exchange_sources)),
                     )
                     generation_id = str(cur.fetchone()[0])
                 else:
@@ -455,13 +499,13 @@ class CatalogRefreshPublisher:
 
                     for exchange, rows in accepted.items():
                         self._stage_rows(cur, generation_id, exchange, rows)
-                        self._publish_exchange(cur, generation_id, exchange, rows)
+                        self._publish_exchange(cur, generation_id, exchange)
 
                     # Complete publication: every previously published exchange
                     # that was not accepted now also points at the new
                     # generation (retained data; its original observation
                     # provenance is preserved in exchange_sources).
-                    untouched = sorted(set(previous_sources) - set(accepted))
+                    untouched = sorted(exchange_sources)
                     if untouched:
                         cur.execute(
                             """
@@ -472,20 +516,13 @@ class CatalogRefreshPublisher:
                             (generation_id, untouched),
                         )
 
-                    for exchange in sorted(set(accepted) | set(previous_sources)):
-                        if exchange in accepted:
-                            exchange_sources[exchange] = {
-                                "state": "accepted",
-                                "source_generation": generation_id,
-                                "record_count": len(accepted[exchange]),
-                                "observed_at": _utcnow_iso(),
-                            }
-                        else:
-                            source = dict(previous_sources[exchange])
-                            source["state"] = "retained"
-                            if exchange in validation_errors:
-                                source["reason"] = validation_errors[exchange]
-                            exchange_sources[exchange] = source
+                    for exchange, rows in accepted.items():
+                        exchange_sources[exchange] = {
+                            "state": "accepted",
+                            "source_generation": generation_id,
+                            "record_count": len(rows),
+                            "observed_at": _utcnow_iso(),
+                        }
 
                     status = "degraded" if validation_errors else "published"
                     cur.execute(
@@ -507,12 +544,23 @@ class CatalogRefreshPublisher:
                             json.dumps(exchange_sources), generation_id,
                         ),
                     )
+                    self._drop_old_snapshots(cur, sorted(accepted))
                     cur.execute(
                         "SELECT COUNT(*) FROM public.instrument_catalog_records WHERE current_generation_id = %s",
                         (generation_id,),
                     )
                     record_count = int(cur.fetchone()[0] or 0)
             conn.commit()
+            for exchange, stale_since, last_accepted in stale_alerts:
+                owner_alerts.alert_owner_nowait(
+                    key=f"instrument-catalog-stale:{exchange}:{today}",
+                    title=f"{exchange} instrument catalog is stale",
+                    message=(
+                        f"The {exchange} instrument catalog has been stale since {stale_since}. "
+                        f"The last accepted refresh was on {last_accepted} (IST)."
+                    ),
+                    tags=["warning", "instruments"],
+                )
             return RefreshResult(
                 generation_id,
                 status,
@@ -529,51 +577,63 @@ class CatalogRefreshPublisher:
         finally:
             conn.close()
 
-    def _previous_publication(self, cur: Any) -> Optional[Dict[str, Any]]:
+    def _live_baseline(self, cur: Any, exchange: str, generation_id: str, today: date) -> set[str]:
         cur.execute(
             """
-            SELECT id, published_at
-            FROM public.instrument_catalog_generations
-            WHERE status IN ('published', 'degraded') AND published_at IS NOT NULL
-            ORDER BY published_at DESC, created_at DESC
-            LIMIT 1
-            """
-        )
-        row = cur.fetchone()
-        if row is None:
-            return None
-        return {"id": str(row[0]), "published_at": row[1]}
-
-    def _previous_exchange_sources(self, cur: Any, previous: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-        """Per-exchange coverage of the last usable publication."""
-        if previous is None:
-            return {}
-        cur.execute(
-            """
-            SELECT r.exchange,
-                   COUNT(*) AS record_count,
-                   MAX(r.current_generation_id::text) AS source_generation,
-                   MAX(g.published_at) AS observed_at
-            FROM public.instrument_catalog_records r
-            JOIN public.instrument_catalog_generations g
-              ON g.id = r.current_generation_id
-            WHERE r.current_generation_id = %s
-              AND r.lifecycle_status <> 'retired'
-            GROUP BY r.exchange
+            SELECT identity_key FROM public.instrument_catalog_staging
+            WHERE generation_id = %s AND source_exchange = %s
+              AND (expiry IS NULL OR expiry >= %s)
             """,
-            (previous["id"],),
+            (generation_id, exchange, today),
         )
-        sources: Dict[str, Dict[str, Any]] = {}
-        for exchange, record_count, source_generation, observed_at in cur.fetchall():
-            sources[str(exchange).strip().upper()] = {
-                "record_count": int(record_count or 0),
-                "source_generation": str(source_generation) if source_generation else None,
-                "observed_at": observed_at.isoformat() if observed_at is not None else None,
-            }
-        return sources
+        return {identity for (identity,) in cur.fetchall()}
+
+    def _claim_stale_alerts(
+        self, conn: Any, cur: Any, sources: Dict[str, Dict[str, Any]], today: date,
+    ) -> list[tuple[str, str, date]]:
+        from backend.broker_api.market.exchange_calendar import CalendarUnavailable, get_calendar_sessions
+
+        alerts = []
+        for exchange, source in sources.items():
+            last_accepted = datetime.fromisoformat(source["observed_at"]).astimezone(IST).date()
+            if (today - last_accepted).days < 2:
+                continue
+            if is_calendar_backed_exchange(exchange):
+                calendar_exchange, segment = CALENDAR_SOURCE
+            elif exchange == "MCX":
+                calendar_exchange, segment = MCX_CALENDAR_SOURCE
+            else:
+                continue  # The platform has no calendar source for this exchange.
+            try:
+                days = get_calendar_sessions(
+                    conn, exchange=calendar_exchange, segment=segment,
+                    from_date=last_accepted + timedelta(days=1), to_date=today,
+                )["sessions"]
+            except CalendarUnavailable as exc:
+                logger.warning("Cannot check %s instrument catalog staleness: %s", exchange, exc)
+                continue
+            trading_days = [day for day in days if day["session_type"] in {"REGULAR", "SPECIAL"}]
+            if len(trading_days) < 2 or trading_days[-1]["session_date"] != today.isoformat():
+                continue
+
+            # Claim under the publication lock and persist the day with the attempt,
+            # so other processes and restarts cannot repeat the day's alert.
+            cur.execute(
+                """
+                SELECT 1 FROM public.instrument_catalog_generations
+                WHERE exchange_sources -> %s ->> 'stale_alert_on' = %s
+                LIMIT 1
+                """,
+                (exchange, today.isoformat()),
+            )
+            if cur.fetchone() is None:
+                source["stale_alert_on"] = today.isoformat()
+                alerts.append((exchange, trading_days[0]["session_date"], last_accepted))
+        return alerts
 
     def _stage_rows(self, cur: Any, generation_id: str, exchange: str, rows: Sequence[Mapping[str, Any]]) -> None:
-        values = [
+        # Let execute_values serialize one page at a time, even on expiry days.
+        values = (
             (
                 generation_id,
                 exchange,
@@ -596,7 +656,7 @@ class CatalogRefreshPublisher:
                 json.dumps(row["raw_record"], default=str),
             )
             for row in rows
-        ]
+        )
         psycopg2.extras.execute_values(
             cur,
             """
@@ -610,101 +670,122 @@ class CatalogRefreshPublisher:
             values,
         )
 
-    def _publish_exchange(self, cur: Any, generation_id: str, exchange: str, rows: Sequence[Mapping[str, Any]]) -> None:
-        present_identities = []
-        for row in rows:
-            cur.execute(
-                """
-                SELECT instrument_id, identity_key
-                FROM public.instrument_catalog_records
-                WHERE public_key = %s
-                FOR UPDATE
-                """,
-                (row["public_key"],),
-            )
-            public_key_rows = cur.fetchall()
-            if any(str(existing_identity) != row["identity_key"] for _, existing_identity in public_key_rows):
-                raise RefreshValidationError(
-                    f"published catalog already contains conflicting public key {row['public_key']}"
-                )
-            cur.execute(
-                "SELECT instrument_id FROM public.instrument_catalog_records WHERE identity_key = %s FOR UPDATE",
-                (row["identity_key"],),
-            )
-            found = cur.fetchone()
-            if found:
-                instrument_id = str(found[0])
-                cur.execute(
-                    """
-                    UPDATE public.instrument_catalog_records
-                    SET public_key = %s, exchange = %s, segment = %s, tradingsymbol = %s,
-                        name = %s, instrument_type = %s, underlying = %s, option_type = %s,
-                        expiry = %s, strike = %s, tick_size = %s, lot_size = %s,
-                        lifecycle_status = CASE WHEN %s IS NOT NULL AND %s < CURRENT_DATE THEN 'expired' ELSE 'active' END,
-                        last_seen_at = NOW(), current_generation_id = %s, updated_at = NOW()
-                    WHERE instrument_id = %s
-                    """,
-                    (
-                        row["public_key"], row["exchange"], row["segment"], row["tradingsymbol"],
-                        row["name"], row["instrument_type"], row["underlying"], row["option_type"],
-                        row["expiry"], row["strike"], row["tick_size"], row["lot_size"],
-                        row["expiry"], row["expiry"], generation_id, instrument_id,
-                    ),
-                )
-            else:
-                cur.execute(
-                    """
-                    INSERT INTO public.instrument_catalog_records
-                        (identity_key, public_key, exchange, segment, tradingsymbol, name,
-                         instrument_type, underlying, option_type, expiry, strike, tick_size,
-                         lot_size, lifecycle_status, current_generation_id)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                            CASE WHEN %s IS NOT NULL AND %s < CURRENT_DATE THEN 'expired' ELSE 'active' END,
-                            %s)
-                    RETURNING instrument_id
-                    """,
-                    (
-                        row["identity_key"], row["public_key"], row["exchange"], row["segment"],
-                        row["tradingsymbol"], row["name"], row["instrument_type"], row["underlying"],
-                        row["option_type"], row["expiry"], row["strike"], row["tick_size"],
-                        row["lot_size"], row["expiry"], row["expiry"], generation_id,
-                    ),
-                )
-                instrument_id = str(cur.fetchone()[0])
-            present_identities.append(instrument_id)
-
-            cur.execute(
-                """
-                UPDATE public.instrument_broker_mappings
-                SET is_current = FALSE, valid_to_generation = %s, last_seen_at = NOW()
-                WHERE broker = %s AND is_current = TRUE
-                  AND (instrument_id = %s OR broker_token = %s)
-                """,
-                (generation_id, self.broker, instrument_id, row["broker_token"]),
-            )
-            cur.execute(
-                """
-                INSERT INTO public.instrument_broker_mappings
-                    (instrument_id, broker, broker_exchange, broker_symbol, broker_token,
-                     broker_exchange_token, valid_from_generation, is_current)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
-                """,
-                (
-                    instrument_id, self.broker, row["broker_exchange"], row["broker_symbol"],
-                    row["broker_token"], row["broker_exchange_token"], generation_id,
-                ),
-            )
-
+    def _publish_exchange(self, cur: Any, generation_id: str, exchange: str) -> None:
+        """Publish one staged exchange. A mapping row is written only when it changed."""
+        staged = {"generation": generation_id, "exchange": exchange, "broker": self.broker}
+        cur.execute("ANALYZE public.instrument_catalog_staging")
         cur.execute(
             """
-            UPDATE public.instrument_catalog_records
-            SET lifecycle_status = CASE WHEN expiry IS NOT NULL AND expiry < CURRENT_DATE THEN 'expired' ELSE 'retired' END,
-                current_generation_id = %s,
-                updated_at = NOW()
-            WHERE exchange = %s
-              AND instrument_id <> ALL(%s::uuid[])
+            SELECT s.public_key
+            FROM public.instrument_catalog_staging s
+            JOIN public.instrument_catalog_records r
+              ON r.public_key = s.public_key AND r.identity_key <> s.identity_key
+            WHERE s.generation_id = %(generation)s AND s.source_exchange = %(exchange)s
+            LIMIT 1
             """,
-            (generation_id, exchange, present_identities),
+            staged,
+        )
+        conflict = cur.fetchone()
+        if conflict:
+            raise RefreshValidationError(
+                f"published catalog already contains conflicting public key {conflict[0]}"
+            )
+        cur.execute(
+            """
+            INSERT INTO public.instrument_catalog_records AS r
+                (identity_key, public_key, exchange, segment, tradingsymbol, name,
+                 instrument_type, underlying, option_type, expiry, strike, tick_size,
+                 lot_size, lifecycle_status, current_generation_id)
+            SELECT identity_key, public_key, source_exchange, segment, broker_symbol, name,
+                   instrument_type, underlying, option_type, expiry, strike, tick_size, lot_size,
+                   CASE WHEN expiry < CURRENT_DATE THEN 'expired' ELSE 'active' END, generation_id
+            FROM public.instrument_catalog_staging
+            WHERE generation_id = %(generation)s AND source_exchange = %(exchange)s
+            ON CONFLICT (identity_key) DO UPDATE
+            SET public_key = EXCLUDED.public_key, exchange = EXCLUDED.exchange,
+                segment = EXCLUDED.segment, tradingsymbol = EXCLUDED.tradingsymbol,
+                name = EXCLUDED.name, instrument_type = EXCLUDED.instrument_type,
+                underlying = EXCLUDED.underlying, option_type = EXCLUDED.option_type,
+                expiry = EXCLUDED.expiry, strike = EXCLUDED.strike,
+                tick_size = EXCLUDED.tick_size, lot_size = EXCLUDED.lot_size,
+                lifecycle_status = EXCLUDED.lifecycle_status,
+                last_seen_at = NOW(), current_generation_id = EXCLUDED.current_generation_id,
+                updated_at = NOW()
+            """,
+            staged,
+        )
+        cur.execute(
+            """
+            CREATE TEMP TABLE changed_mappings ON COMMIT DROP AS
+            SELECT r.instrument_id, s.broker_exchange, s.broker_symbol, s.broker_token,
+                   s.broker_exchange_token
+            FROM public.instrument_catalog_staging s
+            JOIN public.instrument_catalog_records r ON r.identity_key = s.identity_key
+            LEFT JOIN public.instrument_broker_mappings m
+              ON m.instrument_id = r.instrument_id AND m.broker = %(broker)s AND m.is_current
+            WHERE s.generation_id = %(generation)s AND s.source_exchange = %(exchange)s
+              AND (m.broker_exchange, m.broker_symbol, m.broker_token, m.broker_exchange_token)
+                  IS DISTINCT FROM
+                  (s.broker_exchange, s.broker_symbol, s.broker_token, s.broker_exchange_token)
+            """,
+            staged,
+        )
+        cur.execute(
+            """
+            UPDATE public.instrument_broker_mappings m
+            SET is_current = FALSE, valid_to_generation = %(generation)s, last_seen_at = NOW()
+            WHERE m.broker = %(broker)s AND m.is_current
+              AND (m.instrument_id IN (SELECT instrument_id FROM changed_mappings)
+                   OR m.broker_token IN (SELECT broker_token FROM changed_mappings))
+            """,
+            staged,
+        )
+        cur.execute(
+            """
+            INSERT INTO public.instrument_broker_mappings
+                (instrument_id, broker, broker_exchange, broker_symbol, broker_token,
+                 broker_exchange_token, valid_from_generation, is_current)
+            SELECT instrument_id, %(broker)s, broker_exchange, broker_symbol, broker_token,
+                   broker_exchange_token, %(generation)s, TRUE
+            FROM changed_mappings
+            """,
+            staged,
+        )
+        cur.execute("DROP TABLE changed_mappings")
+        cur.execute(
+            """
+            UPDATE public.instrument_catalog_records r
+            SET lifecycle_status = CASE WHEN expiry < CURRENT_DATE THEN 'expired' ELSE 'retired' END,
+                current_generation_id = %(generation)s,
+                updated_at = NOW()
+            WHERE exchange = %(exchange)s
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.instrument_catalog_staging s
+                  WHERE s.generation_id = %(generation)s AND s.identity_key = r.identity_key
+              )
+            """,
+            staged,
+        )
+
+    def _drop_old_snapshots(self, cur: Any, exchanges: Sequence[str]) -> None:
+        """Keep the last two accepted payloads per exchange: the next refresh compares with them."""
+        cur.execute(
+            """
+            WITH ranked AS (
+                SELECT g.id, accepted.exchange,
+                       row_number() OVER (
+                           PARTITION BY accepted.exchange ORDER BY g.published_at DESC, g.created_at DESC
+                       ) AS age
+                FROM public.instrument_catalog_generations g
+                CROSS JOIN LATERAL unnest(g.accepted_exchanges) AS accepted(exchange)
+                WHERE g.status IN ('published', 'degraded') AND accepted.exchange = ANY(%s)
+            )
+            DELETE FROM public.instrument_catalog_staging s
+            USING ranked
+            WHERE ranked.age > 2 AND s.generation_id = ranked.id
+              AND s.source_exchange = ranked.exchange
+            """,
+            (list(exchanges),),
         )
 
 
@@ -825,19 +906,6 @@ class InstrumentCatalog:
             raise AmbiguousInstrumentError(f"instrument lookup is ambiguous: {normalized}")
         return str(_row_value(rows[0], "lifecycle_status") or "").lower() or None
 
-    def resolve_instrument_id(self, instrument_id: str) -> InstrumentDescriptor:
-        normalized = str(instrument_id or "").strip()
-        if not normalized:
-            raise InstrumentNotFoundError("instrument_id is required")
-        rows = self._query(
-            f"""
-            SELECT * FROM {self.VIEW}
-            WHERE broker = :broker AND instrument_id = :instrument_id
-            LIMIT 2
-            """,
-            {"broker": self.broker, "instrument_id": normalized},
-        )
-        return self._resolve_rows(rows, normalized)
 
     def resolve_broker_token(self, broker_token: int, *, broker: Optional[str] = None) -> InstrumentDescriptor:
         try:
@@ -937,6 +1005,16 @@ class InstrumentCatalog:
                 "latest_attempt": latest_attempt,
             }
         row = published_rows[0]
+        exchange_sources = _row_value(row, "exchange_sources", {}) or {}
+        if any(source.get("state") == "retained" for source in exchange_sources.values()):
+            acceptances = self._query(
+                _LAST_ACCEPTANCE_SQL.format(as_of=":published_at"),
+                {"published_at": _row_value(row, "published_at")},
+            )
+            for acceptance in acceptances:
+                source = exchange_sources.get(acceptance["exchange"], {})
+                if source.get("state") == "retained":
+                    source.update(acceptance["source"])
         health: Dict[str, Any] = {
             "status": _row_value(row, "status"),
             "generation": str(_row_value(row, "id")) if _row_value(row, "id") else None,
@@ -945,7 +1023,7 @@ class InstrumentCatalog:
             "accepted_exchanges": list(_row_value(row, "accepted_exchanges", []) or []),
             "retained_exchanges": list(_row_value(row, "retained_exchanges", []) or []),
             "validation_summary": _row_value(row, "validation_summary", {}) or {},
-            "exchange_sources": _row_value(row, "exchange_sources", {}) or {},
+            "exchange_sources": exchange_sources,
             "published_at": _row_value(row, "published_at"),
         }
         if attempt_rows and _row_value(attempt_rows[0], "id") != _row_value(row, "id"):
@@ -957,3 +1035,234 @@ class InstrumentCatalog:
                 "validation_summary": _row_value(attempt, "validation_summary", {}) or {},
             }
         return health
+
+
+class PinnedInstrumentCatalog:
+    """Catalog content as of one published generation (R3 §7).
+
+    The published view (:attr:`InstrumentCatalog.VIEW`) always resolves whatever
+    the catalog says *now*, which is correct for discovery and wrong for a frozen
+    plan: resolution must happen once, against the generation that was published
+    when the decision was validated, and downstream execution must never
+    reinterpret a plan against a newer generation.
+
+    Content as of generation ``G`` is the mapping rows whose
+    ``valid_from_generation`` was published at or before ``G`` and whose
+    ``valid_to_generation`` is either unset or was published after ``G`` — the
+    same window rule G1 fact resolution uses, keyed by generation instead of fact
+    time (``backend/strategies/attribution.py`` ``resolve_fact_identity``).
+
+    This class deliberately raises nothing: it returns ``None``/empty for a
+    missing or unpublished generation so the caller decides whether that is a
+    refusal (the proposal domain) or simply "no catalog".
+    """
+
+    def __init__(
+        self,
+        db: Optional[Session | Callable[[], Session]] = None,
+        *,
+        broker: str = "kite",
+        generation: Optional[str] = None,
+    ):
+        self.db = db
+        self.broker = broker.lower()
+        self.generation = str(generation) if generation else None
+
+    @contextmanager
+    def _session_scope(self) -> Iterator[Session]:
+        if callable(self.db):
+            session = self.db()
+            try:
+                yield session
+            finally:
+                session.close()
+            return
+        if self.db is not None:
+            yield self.db
+            return
+        session = SessionLocal()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    def _query(self, sql: str, params: Dict[str, Any]) -> List[Mapping[str, Any]]:
+        try:
+            with self._session_scope() as db:
+                return list(db.execute(text(sql), params).mappings().all())
+        except CatalogError:
+            raise
+        except Exception as exc:
+            raise CatalogUnavailableError(f"instrument catalog query failed: {exc}") from exc
+
+    def generation_row(self, generation_id: Optional[str] = None) -> Optional[Mapping[str, Any]]:
+        """The generation row, or ``None`` when the id is unknown."""
+        candidate = str(generation_id or self.generation or "")
+        if not candidate:
+            return None
+        rows = self._query(
+            """
+            SELECT id, status, published_at
+            FROM public.instrument_catalog_generations
+            WHERE id = :generation
+            """,
+            {"generation": candidate},
+        )
+        return rows[0] if rows else None
+
+    def current_published_generation(self) -> Optional[str]:
+        """Newest generation with ``status='published'`` and a publication time."""
+        rows = self._query(
+            """
+            SELECT id
+            FROM public.instrument_catalog_generations
+            WHERE status = 'published' AND published_at IS NOT NULL
+            ORDER BY published_at DESC
+            LIMIT 1
+            """,
+            {},
+        )
+        return str(rows[0]["id"]) if rows else None
+
+    def mappings_as_of(self, published_at: Any, **filters: Any) -> List[Mapping[str, Any]]:
+        """Mapping rows alive at ``published_at``, joined to their record."""
+        return self._mapping_query(published_at, **filters)
+
+    def futures_mappings_as_of(
+        self,
+        published_at: Any,
+        *,
+        underlying: str,
+        exchange: Optional[str] = None,
+    ) -> List[Mapping[str, Any]]:
+        """Every active, dated futures contract for one underlying, nearest first.
+
+        This is the selector's read: a plan that names ``{"underlying": "GOLD",
+        "exchange": "MCX", "expiry": "near"}`` resolves against the same pinned
+        generation as a named token, so "near" means the nearest expiry the pin
+        carried rather than whatever the catalog says later. Nothing is guessed:
+        a contract without an expiry cannot be rolled and therefore is not a
+        rollable candidate, and a retired listing is not offered at all.
+        """
+        published = {
+            "broker": self.broker,
+            "published_at": published_at,
+            "underlying": str(underlying or "").strip().upper(),
+            "exchange": str(exchange or "").strip().upper() or None,
+        }
+        return self._query(
+            """
+            SELECT m.instrument_id,
+                   m.broker_exchange,
+                   m.broker_symbol,
+                   m.broker_token,
+                   m.valid_from_generation,
+                   m.valid_to_generation,
+                   r.exchange,
+                   r.tradingsymbol,
+                   r.lifecycle_status,
+                   r.instrument_type,
+                   r.expiry,
+                   r.lot_size,
+                   r.tick_size,
+                   r.underlying,
+                   r.strike,
+                   r.option_type
+            FROM public.instrument_broker_mappings m
+            JOIN public.instrument_catalog_generations g_from
+              ON g_from.id = m.valid_from_generation
+            LEFT JOIN public.instrument_catalog_generations g_to
+              ON g_to.id = m.valid_to_generation
+            JOIN public.instrument_catalog_records r
+              ON r.instrument_id = m.instrument_id
+            WHERE m.broker = :broker
+              AND g_from.published_at <= :published_at
+              AND (g_to.published_at IS NULL OR g_to.published_at > :published_at)
+              AND UPPER(r.instrument_type) = 'FUT'
+              AND r.lifecycle_status = 'active'
+              AND r.expiry IS NOT NULL
+              AND UPPER(r.underlying) = :underlying
+              AND (:exchange IS NULL OR UPPER(r.exchange) = :exchange)
+            ORDER BY r.expiry ASC, r.tradingsymbol ASC
+            """,
+            published,
+        )
+
+    def _mapping_query(self, published_at: Any, **filters: Any) -> List[Mapping[str, Any]]:
+        clauses = ["m.broker = :broker", "g_from.published_at <= :published_at",
+                   "(g_to.published_at IS NULL OR g_to.published_at > :published_at)"]
+        params: Dict[str, Any] = {"broker": self.broker, "published_at": published_at}
+        if filters.get("broker_token") is not None:
+            clauses.append("m.broker_token = :broker_token")
+            params["broker_token"] = int(filters["broker_token"])
+        if filters.get("broker_exchange"):
+            clauses.append("m.broker_exchange = :broker_exchange")
+            params["broker_exchange"] = str(filters["broker_exchange"]).upper()
+        if filters.get("broker_symbol"):
+            clauses.append("UPPER(m.broker_symbol) = :broker_symbol")
+            params["broker_symbol"] = str(filters["broker_symbol"]).upper()
+        symbols = filters.get("broker_symbols")
+        if symbols is not None:
+            if not symbols:
+                return []
+            binds = {f"symbol_{i}": symbol.upper() for i, symbol in enumerate(symbols)}
+            clauses.append("UPPER(m.broker_symbol) IN (" + ", ".join(":" + k for k in binds) + ")")
+            params.update(binds)
+        if filters.get("instrument_id"):
+            clauses.append("m.instrument_id = :instrument_id")
+            params["instrument_id"] = str(filters["instrument_id"])
+        return self._query(
+            f"""
+            SELECT m.instrument_id,
+                   m.broker_exchange,
+                   m.broker_symbol,
+                   m.broker_token,
+                   m.valid_from_generation,
+                   m.valid_to_generation,
+                   r.exchange,
+                   r.tradingsymbol,
+                   r.lifecycle_status,
+                   r.instrument_type,
+                   r.expiry,
+                   r.lot_size,
+                   r.tick_size,
+                   r.underlying,
+                   r.strike,
+                   r.option_type
+            FROM public.instrument_broker_mappings m
+            JOIN public.instrument_catalog_generations g_from
+              ON g_from.id = m.valid_from_generation
+            LEFT JOIN public.instrument_catalog_generations g_to
+              ON g_to.id = m.valid_to_generation
+            JOIN public.instrument_catalog_records r
+              ON r.instrument_id = m.instrument_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY m.instrument_id
+            {"LIMIT 2" if symbols is None else ""}
+            """,
+            params,
+        )
+
+    def lifecycle_for_instrument(self, instrument_id: str) -> Optional[str]:
+        """Lifecycle at *read* time — the retiring check is about now, not the pin."""
+        rows = self._query(
+            """
+            SELECT lifecycle_status
+            FROM public.instrument_catalog_records
+            WHERE instrument_id = :instrument_id
+            """,
+            {"instrument_id": str(instrument_id)},
+        )
+        return str(rows[0]["lifecycle_status"]) if rows else None
+
+
+    def lifecycle_row(self, instrument_id: str) -> Optional[Mapping[str, Any]]:
+        rows = self._query(
+            """
+            SELECT instrument_id, exchange, tradingsymbol, lifecycle_status, current_generation_id
+            FROM public.instrument_catalog_records
+            WHERE instrument_id = :instrument_id
+            """,
+            {"instrument_id": str(instrument_id)},
+        )
+        return rows[0] if rows else None

@@ -447,6 +447,7 @@ def _workflow_events(factory, workflow):
         return list(
             session.execute(
                 select(SignalEvent).where(SignalEvent.workflow_id == workflow.id)
+                .order_by(SignalEvent.fired_at)
             ).scalars().all()
         )
 
@@ -714,15 +715,18 @@ def test_older_occurrence_publishing_first_applies_over_locked_baseline(clean_ru
     assert publish(r2, r2_plan, r2_members) is True
     assert publish(r3, r3_plan, r3_members) is True
 
-    events = _workflow_events(factory, workflow)
-    assert [(event.evidence["instrument_key"], event.evidence["action"]) for event in events] == [
-        ("NSE:A", "entry"),  # R1's initial_match entrant
-        ("NSE:B", "entry"),
-        ("NSE:C", "entry"),
-        ("NSE:B", "exit"),  # B left the universe between R2 and R3
+    events = [
+        (event.fired_at, event.evidence["instrument_key"], event.evidence["action"])
+        for event in _workflow_events(factory, workflow)
     ]
-    assert [event.fired_at for event in events[:3]] == [T0, T0 + timedelta(days=1), T0 + timedelta(days=2)]
-    assert events[3].fired_at == T0 + timedelta(days=2)
+    assert events[:2] == [
+        (T0, "NSE:A", "entry"),
+        (T0 + timedelta(days=1), "NSE:B", "entry"),
+    ]
+    assert sorted(events[2:]) == [
+        (T0 + timedelta(days=2), "NSE:B", "exit"),
+        (T0 + timedelta(days=2), "NSE:C", "entry"),
+    ]
     states = _all_states(factory)
     assert {((attach, key), state.present, state.last_complete_run_id) for (attach, key), state in states.items()} == {
         (("en", "NSE:A"), True, r3.id),
@@ -789,7 +793,10 @@ def test_concurrent_occurrences_never_interleave_baseline_state(clean_runs):
     assert pairs.count(("NSE:A", "entry")) == 1
     assert len(pairs) == len(set(pairs))  # no instrument+action notified twice
     fired = [event.fired_at for event in _workflow_events(factory, workflow)]
-    assert fired == sorted(fired)  # publications land in schedule order
+    expected = [T0, T0 + timedelta(days=2)]
+    if pairs == older_first[0]:
+        expected = [T0, T0 + timedelta(days=1), T0 + timedelta(days=2), T0 + timedelta(days=2)]
+    assert fired == expected
 
 
 def test_concurrent_first_runs_never_invert_empty_baseline(clean_runs):

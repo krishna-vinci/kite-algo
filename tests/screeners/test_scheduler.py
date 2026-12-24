@@ -15,6 +15,8 @@ path exactly as the scheduler does.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -503,6 +505,37 @@ def test_manual_run_survives_session_close_with_expiring_sessions(session_factor
     assert run.scheduled_for.replace(tzinfo=timezone.utc) == T0
     assert run.status == "complete"
     engine.dispose()
+
+
+def test_cancelled_scheduler_drains_its_inflight_poll(session_factory, monkeypatch):
+    scheduler = ScreenerScheduler(
+        session_factory=session_factory,
+        workflow_repo=SqlAlchemyWorkflowRepository(session_factory),
+        pipeline=_StubPipeline(),
+    )
+    finish_poll = threading.Event()
+
+    async def scenario():
+        poll_started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def poll():
+            loop.call_soon_threadsafe(poll_started.set)
+            assert finish_poll.wait(timeout=2)
+
+        monkeypatch.setattr(scheduler, "_tracked_poll_once", poll)
+        task = asyncio.create_task(scheduler.run())
+        try:
+            await asyncio.wait_for(poll_started.wait(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            finish_poll.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(scenario())
 
 
 class _StubPipeline:

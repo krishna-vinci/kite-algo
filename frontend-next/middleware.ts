@@ -5,6 +5,8 @@ const PUBLIC_PATHS = new Set(["/login"]);
 
 export function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
+  // This one service route authenticates FastAPI via its own bearer token.
+  if (pathname === "/internal/assistant/infer") return NextResponse.next();
 
   if (pathname.startsWith("/_next") || pathname.startsWith("/api") || pathname.startsWith("/ws") || pathname === "/favicon.ico") {
     return NextResponse.next();

@@ -57,11 +57,11 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from sqlalchemy.types import CHAR, JSON as SA_JSON, TypeDecorator
+from sqlalchemy.types import JSON as SA_JSON, TypeDecorator
 
+from backend.shared.guid import GUID
 from backend.workflows.repository import Base
 
 __all__ = [
@@ -143,18 +143,6 @@ class UniverseSourceUnavailable(UniverseError):
 # ---------------------------------------------------------------------------
 # dialect-adaptive column types
 # ---------------------------------------------------------------------------
-
-
-class GUID(TypeDecorator):
-    """UUID on PostgreSQL, CHAR(36) elsewhere (SQLite tests)."""
-
-    impl = CHAR
-    cache_ok = True
-
-    def load_dialect_impl(self, dialect):  # type: ignore[override]
-        if dialect.name == "postgresql":
-            return dialect.type_descriptor(PG_UUID(as_uuid=False))
-        return dialect.type_descriptor(CHAR(36))
 
 
 class StringArray(TypeDecorator):
@@ -684,7 +672,7 @@ class UniverseService:
         """
         from sqlalchemy import or_ as _or
 
-        from backend.workflows.repository import Workflow, WorkflowRevision
+        from backend.workflows.repository import Workflow
         from backend.workflows.screener_repository import ScreenerRun, ScreenerRunMember
 
         workflow_ref = str(config.get("workflow") or "").strip()
@@ -733,19 +721,30 @@ class UniverseService:
                 ScreenerRunMember.passed.is_(True),
             )
         ).scalars().all()
-        members = [
-            row.instrument_key
-            for row in rows
-            if top_n is None or (row.rank is not None and int(row.rank) <= int(top_n))
-        ]
+        selected = [row for row in rows
+                    if top_n is None or (row.rank is not None and int(row.rank) <= int(top_n))]
+        members = sorted({row.instrument_key for row in selected})
         freshness = {
             "source": "screener",
             "source_workflow_id": str(workflow.id),
             "source_run_id": str(run.id),
+            "workflow_revision_id": str(run.workflow_revision_id),
+            "input_members_sha256": (run.data_freshness or {}).get("input_members_sha256"),
             "source_run_scheduled_for": _iso(scheduled),
             "source_run_universe_revision": run.universe_revision,
+            "as_of": _iso(run.as_of),
+            "completed_at": _iso(run.completed_at),
+            "coverage": {key: run.coverage.get(key) for key in
+                         ("expected", "evaluated", "qualifying", "complete") if run.coverage},
+            "candle_dates": (run.data_freshness or {}).get("candle_dates"),
+            "weekly_close_dates": (run.data_freshness or {}).get("weekly_close_dates"),
+            "forming_candles_excluded": (run.data_freshness or {}).get("forming_candles_excluded", 0),
         }
-        return sorted(set(members)), freshness
+        # Only the selected keys, in rank order. _coverage also checks catalog
+        # resolution before persisting these keys or returning them to a reader.
+        if sorted(row.rank or 0 for row in selected) == list(range(1, len(selected) + 1)):
+            freshness["ranked"] = [row.instrument_key for row in sorted(selected, key=lambda row: row.rank)]
+        return members, freshness
 
     def _assert_no_screener_universe_cycle(
         self,
@@ -949,7 +948,7 @@ class UniverseService:
             candidates, catalog
         )
         coverage = self._coverage(
-            universe_kind, len(members), rejected, candidates, now, freshness
+            universe_kind, members, rejected, candidates, now, freshness
         )
         return {
             "kind": universe_kind,
@@ -1006,7 +1005,7 @@ class UniverseService:
             next_revision = int(latest or 0) + 1
 
             coverage = self._coverage(
-                kind, len(members), rejected, candidates, now, freshness
+                kind, members, rejected, candidates, now, freshness
             )
             row = UniverseRevision(
                 universe_id=universe.id,
@@ -1041,14 +1040,17 @@ class UniverseService:
     @staticmethod
     def _coverage(
         kind: str,
-        resolved_count: int,
+        members: Sequence[str],
         rejected: List[Dict[str, str]],
         candidates: Sequence[str],
         now: datetime,
         freshness: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
+        if freshness and "ranked" in freshness and sorted(freshness["ranked"]) != list(members):
+            freshness = dict(freshness)
+            freshness.pop("ranked")
         return {
-            "resolved": int(resolved_count),
+            "resolved": len(members),
             "rejected": len(rejected),
             "candidates": len(candidates),
             "source": kind,

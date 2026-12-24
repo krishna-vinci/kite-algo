@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import date, datetime
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
@@ -23,27 +24,58 @@ def _require_schema_version(value: int) -> None:
 
 async def resolve_worker_market_ticker(request: Request, symbol: str):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     return await _market_data_service(request).resolve_ticker(symbol)
 
 async def search_worker_market_tickers(request: Request, query: str, exchange: Optional[str] = None, limit: int = Query(20, ge=1, le=50)):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     return await _market_data_service(request).search_tickers(query, exchange=exchange, limit=limit)
 
 async def resolve_worker_market_tickers(request: Request, payload: WorkerInstrumentResolveRequest):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     return await _market_data_service(request).resolve_many(symbols=payload.symbols, instrument_tokens=payload.instrument_tokens)
 
 async def get_worker_market_quotes(request: Request, payload: WorkerQuoteRequest):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     return await _market_data_service(request).get_quotes(payload)
 
-async def stream_worker_market_ticks(request: Request, symbols: Optional[str] = None, tokens: Optional[str] = None, mode: str = "quote"):
+async def preview_worker_cadence(request: Request, payload: Dict[str, Any]):
     token = await require_worker_token(request)
-    _require_action(token, "market:stream")
+    await require_worker_read_action(request, token, "market:read")
+    from backend.strategies.cadence import preview_cadence
+
+    try:
+        return await asyncio.to_thread(preview_cadence, payload["trigger"], date.fromisoformat(payload["day"]))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid cadence or intended date") from exc
+
+
+async def stream_worker_market_ticks(
+    request: Request, symbols: Optional[str] = None, tokens: Optional[str] = None, mode: str = "quote",
+    ordered: bool = False, freshness_ms: int = 5000, backlog: int = 1024, cursors: Optional[str] = None,
+):
+    token = await require_worker_token(request)
+    await require_worker_read_action(request, token, "market:stream")
+    options = {}
+    if ordered:
+        if not 1 <= freshness_ms <= 60000 or not 1 <= backlog <= 4096:
+            raise HTTPException(status_code=422, detail="Invalid freshness or queue bound")
+        try:
+            raw = json.loads(cursors) if cursors is not None else {}
+            if not isinstance(raw, dict) or set(raw) - {"1", "2", "3"}:
+                raise ValueError
+            positions = {int(key): tuple(value) for key, value in raw.items() if isinstance(value, list)}
+            if len(positions) != len(raw):
+                raise ValueError
+            for epoch, seq in positions.values():
+                if not isinstance(epoch, str) or not epoch.isascii() or not epoch.isdecimal() or epoch.startswith("0") or len(epoch) > 20 or type(seq) is not int or seq <= 0:
+                    raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid feed cursor") from exc
+        options["ordered"] = {"max_age_seconds": freshness_ms / 1000, "maxsize": backlog, "cursors": positions}
     parsed_symbols = _parse_csv_values(symbols)
     parsed_tokens = _parse_csv_int_values(tokens, field_name="tokens")
     return StreamingResponse(
@@ -53,6 +85,7 @@ async def stream_worker_market_ticks(request: Request, symbols: Optional[str] = 
             symbols=parsed_symbols,
             instrument_tokens=parsed_tokens,
             mode=mode,
+            **options,
         ),
         media_type="text/event-stream",
         headers={
@@ -70,7 +103,7 @@ async def get_worker_market_candles(
     lookback: int = Query(50, ge=1, le=500),
 ):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     return await _market_data_service(request).get_candles(
         symbol=symbol,
         instrument_token=instrument_token,
@@ -92,7 +125,7 @@ async def get_worker_market_history(
     passthrough: bool = False,
 ):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     from_ts_value = _optional_query_datetime(from_ts)
     to_ts_value = _optional_query_datetime(to_ts)
     from_date_value = _optional_query_datetime(from_date)
@@ -137,10 +170,11 @@ async def stream_worker_market_candles(
     interval: str = "5minute",
 ):
     token = await require_worker_token(request)
-    _require_action(token, "market:stream")
+    await require_worker_read_action(request, token, "market:stream")
     return StreamingResponse(
         _market_data_service(request).stream_candles(
             request,
+            token=token,
             symbol=symbol,
             instrument_token=instrument_token,
             interval=interval,
@@ -155,12 +189,12 @@ async def stream_worker_market_candles(
 
 async def get_worker_market_snapshot(request: Request, payload: WorkerMarketSnapshotRequest):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     return await _market_data_service(request).get_market_snapshot(payload)
 
 async def get_worker_funds(request: Request, mode: str = Query("paper"), account_scope: Optional[str] = None):
     token = await require_worker_token(request)
-    _require_action(token, "funds:read")
+    await require_worker_read_action(request, token, "funds:read")
     normalized_mode = str(mode or "paper").strip().lower()
     _require_v1_mode(normalized_mode)
     if normalized_mode not in token.allowed_modes:
@@ -177,21 +211,24 @@ async def get_worker_funds(request: Request, mode: str = Query("paper"), account
 async def get_worker_account_portfolio(request: Request, account_scope: Optional[str] = None, schema_version: int = Query(1, ge=1)):
     _require_schema_version(schema_version)
     token = await require_worker_token(request)
-    _require_action(token, "funds:read")
+    await require_worker_read_action(request, token, "funds:read")
     scope = str(account_scope or token.account_scope or "").strip()
     if not scope or not _token_allows_account_scope(token, scope):
         raise HTTPException(status_code=403, detail={"rejection_reason": "WORKER_ACCOUNT_SCOPE_NOT_ALLOWED"})
     from backend.broker_api.account.portfolio_snapshot import PortfolioSnapshotUnavailable, build_portfolio_snapshot
+    from backend.broker_api.mutual_funds.snapshot import mutual_fund_cache
     try:
         kite = await _load_live_kite_for_worker_account_scope(scope)
-        return await asyncio.to_thread(build_portfolio_snapshot, kite, scope)
+        snapshot = await asyncio.to_thread(build_portfolio_snapshot, kite, scope)
+        snapshot["mutual_funds"] = await asyncio.to_thread(mutual_fund_cache.read, kite, scope)
+        return snapshot
     except PortfolioSnapshotUnavailable as exc:
         raise HTTPException(status_code=503, detail={"rejection_reason": "PORTFOLIO_SNAPSHOT_UNAVAILABLE", "reason": str(exc)}) from exc
 
 async def get_worker_index_constituents(request: Request, source_list: str, schema_version: int = Query(1, ge=1)):
     _require_schema_version(schema_version)
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     from backend.broker_api.instruments.index_ingestion import get_worker_index_snapshot
     try:
         return await asyncio.to_thread(get_worker_index_snapshot, source_list)
@@ -203,7 +240,7 @@ async def get_worker_index_constituents(request: Request, source_list: str, sche
 async def get_worker_index_status(request: Request, source_list: str, schema_version: int = Query(1, ge=1)):
     _require_schema_version(schema_version)
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     from backend.broker_api.instruments.index_ingestion import get_worker_index_status
     try:
         return await asyncio.to_thread(get_worker_index_status, source_list)
@@ -213,7 +250,7 @@ async def get_worker_index_status(request: Request, source_list: str, schema_ver
 async def get_worker_market_calendar_status(request: Request, exchange: str = "NSE", segment: str = "CM", schema_version: int = Query(1, ge=1)):
     _require_schema_version(schema_version)
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     from backend.app.database import get_db_connection
     from backend.broker_api.market.exchange_calendar import CalendarSchemaMigrationRequired, get_calendar_status
     conn = get_db_connection()
@@ -228,7 +265,7 @@ async def get_worker_market_calendar_status(request: Request, exchange: str = "N
 async def get_worker_market_calendar(request: Request, exchange: str = "NSE", segment: str = "CM", from_date: date = Query(..., alias="from"), to_date: date = Query(..., alias="to"), schema_version: int = Query(1, ge=1)):
     _require_schema_version(schema_version)
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     if from_date > to_date:
         raise HTTPException(status_code=422, detail="from must not be after to")
     from backend.app.database import get_db_connection
@@ -243,7 +280,7 @@ async def get_worker_market_calendar(request: Request, exchange: str = "NSE", se
 
 async def get_worker_run_funds(request: Request, strategy_run_id: str):
     token = await require_worker_token(request)
-    _require_action(token, "funds:read")
+    await require_worker_read_action(request, token, "funds:read")
     run = await _repo(request).get_run(strategy_run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Strategy run not found")
@@ -327,7 +364,7 @@ async def delete_worker_gtt_trigger(request: Request, trigger_id: int):
 
 async def compute_worker_market_indicator(request: Request, payload: WorkerIndicatorRequest):
     token = await require_worker_token(request)
-    _require_action(token, "market:read")
+    await require_worker_read_action(request, token, "market:read")
     # Imported lazily so environments without the optional numerical stack can
     # still import this router (tests, tooling); the backend runtime always
     # has pandas/numpy.
@@ -343,6 +380,7 @@ router.add_api_route("/worker/market/instruments/resolve", resolve_worker_market
 router.add_api_route("/worker/market/instruments/search", search_worker_market_tickers, methods=["GET"])
 router.add_api_route("/worker/market/instruments/resolve", resolve_worker_market_tickers, methods=["POST"])
 router.add_api_route("/worker/market/quotes", get_worker_market_quotes, methods=["POST"])
+router.add_api_route("/worker/market/cadence/preview", preview_worker_cadence, methods=["POST"])
 router.add_api_route("/worker/market/ticks/stream", stream_worker_market_ticks, methods=["GET"])
 router.add_api_route("/worker/market/candles", get_worker_market_candles, methods=["GET"])
 router.add_api_route("/worker/market/history", get_worker_market_history, methods=["GET"])

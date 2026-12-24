@@ -1,6 +1,8 @@
 "use client";
 
-import { Suspense, useEffect, useRef, useState } from "react";
+import { plainWord } from "@/lib/format";
+import { useStrategyName } from "@/components/journal/strategy-name";
+import { Suspense, use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
@@ -13,8 +15,9 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
+import { NetResult } from "@/features/journal/components/net-result";
+import { fromEpisode } from "@/features/journal/lib/net-result";
 import {
   Table,
   TableBody,
@@ -58,15 +61,6 @@ function fmtDt(value: string | null | undefined): string {
   });
 }
 
-function pnlTone(value: string | number | null): "positive" | "danger" | "neutral" {
-  if (value === null || value === undefined) return "neutral";
-  const n = typeof value === "string" ? parseFloat(value) : value;
-  if (isNaN(n)) return "neutral";
-  if (n > 0) return "positive";
-  if (n < 0) return "danger";
-  return "neutral";
-}
-
 function episodeStatusTone(status: string): "positive" | "warning" | "danger" | "neutral" {
   switch (status?.toLowerCase()) {
     case "closed":
@@ -105,7 +99,7 @@ function DetailSkeleton() {
 function LegsTable({ legs }: { legs: JournalV2EpisodeLegView[] }) {
   if (!legs.length) {
     return (
-      <p className="text-sm text-foreground/50">No leg records for this episode.</p>
+      <p className="text-sm text-muted-foreground">No leg records for this trade.</p>
     );
   }
   return (
@@ -118,32 +112,32 @@ function LegsTable({ legs }: { legs: JournalV2EpisodeLegView[] }) {
             <TableHead>Exchange</TableHead>
             <TableHead>Product</TableHead>
             <TableHead>Direction</TableHead>
-            <TableHead className="text-right">Open Qty</TableHead>
-            <TableHead className="text-right">Closed Qty</TableHead>
-            <TableHead className="text-right">Net Qty</TableHead>
+            <TableHead className="text-right">Bought</TableHead>
+            <TableHead className="text-right">Sold</TableHead>
+            <TableHead className="text-right">Left</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {legs.map((leg) => (
             <TableRow key={leg.leg_id ?? leg.leg_seq}>
-              <TableCell className="text-foreground/50">{leg.leg_seq}</TableCell>
-              <TableCell className="font-mono text-sm">
+              <TableCell className="text-muted-foreground">{leg.leg_seq}</TableCell>
+              <TableCell className="tabular-nums text-sm">
                 {leg.tradingsymbol ?? "—"}
               </TableCell>
               <TableCell>{leg.exchange ?? "—"}</TableCell>
               <TableCell>{leg.product ?? "—"}</TableCell>
               <TableCell>
                 {leg.direction ? (
-                  <Badge variant="outline" className="text-xs uppercase tracking-wide">
+                  <Badge variant="outline" className="text-xs ">
                     {leg.direction}
                   </Badge>
                 ) : (
                   "—"
                 )}
               </TableCell>
-              <TableCell className="text-right font-mono">{leg.opened_quantity}</TableCell>
-              <TableCell className="text-right font-mono">{leg.closed_quantity}</TableCell>
-              <TableCell className="text-right font-mono">{leg.net_quantity}</TableCell>
+              <TableCell className="text-right tabular-nums">{leg.opened_quantity}</TableCell>
+              <TableCell className="text-right tabular-nums">{leg.closed_quantity}</TableCell>
+              <TableCell className="text-right tabular-nums">{leg.net_quantity}</TableCell>
             </TableRow>
           ))}
         </TableBody>
@@ -156,10 +150,10 @@ function LegsTable({ legs }: { legs: JournalV2EpisodeLegView[] }) {
 // Fills table
 // ---------------------------------------------------------------------------
 
-function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
+function FillsTable({ fills, practice }: { fills: JournalV2ExecutionFillView[]; practice: boolean }) {
   if (!fills.length) {
     return (
-      <p className="text-sm text-foreground/50">No fill records for this episode.</p>
+      <p className="text-sm text-muted-foreground">No fill records for this trade.</p>
     );
   }
   return (
@@ -171,7 +165,7 @@ function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
             <TableHead>Side</TableHead>
             <TableHead className="text-right">Qty</TableHead>
             <TableHead className="text-right">Price</TableHead>
-            <TableHead className="text-right">Gross Flow</TableHead>
+            <TableHead className="text-right">Amount</TableHead>
             <TableHead className="text-right">Fees</TableHead>
             <TableHead className="text-right">Taxes</TableHead>
             <TableHead className="text-right">STT</TableHead>
@@ -182,7 +176,7 @@ function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
         <TableBody>
           {fills.map((fill) => (
             <TableRow key={fill.fact_id ?? fill.source_fact_key}>
-              <TableCell className="whitespace-nowrap text-xs text-foreground/70">
+              <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                 {fmtDt(fill.fill_timestamp)}
               </TableCell>
               <TableCell>
@@ -190,29 +184,30 @@ function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
                   variant="outline"
                   className={
                     fill.side?.toLowerCase() === "buy"
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400 text-xs uppercase tracking-wide"
-                      : "border-rose-500/30 bg-rose-500/10 text-rose-400 text-xs uppercase tracking-wide"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400 text-xs "
+                      : "border-rose-500/30 bg-rose-500/10 text-rose-400 text-xs "
                   }
                 >
                   {fill.side ?? "—"}
                 </Badge>
               </TableCell>
-              <TableCell className="text-right font-mono text-sm">{fill.quantity}</TableCell>
-              <TableCell className="text-right font-mono text-sm">{fmt(fill.price)}</TableCell>
-              <TableCell className="text-right font-mono text-sm">
+              <TableCell className="text-right tabular-nums text-sm">{fill.quantity}</TableCell>
+              <TableCell className="text-right tabular-nums text-sm">{fmt(fill.price)}</TableCell>
+              <TableCell className="text-right tabular-nums text-sm">
                 {fmt(fill.gross_cash_flow)}
               </TableCell>
-              <TableCell className="text-right font-mono text-sm text-foreground/70">
+              <TableCell className="text-right tabular-nums text-sm text-muted-foreground">
                 {fmt(fill.fees_amount)}
               </TableCell>
-              <TableCell className="text-right font-mono text-sm text-foreground/70">
+              <TableCell className="text-right tabular-nums text-sm text-muted-foreground">
                 {fmt(fill.taxes_amount)}
               </TableCell>
-              <TableCell className="text-right font-mono text-sm text-foreground/70">
-                {fmt(fill.stt)}
+              <TableCell className="text-right tabular-nums text-sm text-muted-foreground">
+                {practice ? "—" : fmt(fill.stt)}
               </TableCell>
-              <TableCell className="text-right font-mono text-sm text-foreground/70">
-                {fmt(fill.brokerage)}
+              <TableCell className="text-right tabular-nums text-sm text-muted-foreground">
+                {/* A practice estimate is one amount, not brokerage. */}
+                {practice ? "—" : fmt(fill.brokerage)}
               </TableCell>
               <TableCell>
                 {fill.charges_status ? (
@@ -220,7 +215,7 @@ function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
                     {fill.charges_status}
                   </Badge>
                 ) : (
-                  <span className="text-xs text-foreground/40">—</span>
+                  <span className="text-xs text-dim">—</span>
                 )}
               </TableCell>
             </TableRow>
@@ -237,7 +232,7 @@ function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
 
 function TimelineList({ events }: { events: JournalV2TimelineEventView[] }) {
   if (!events.length) {
-    return <p className="text-sm text-foreground/50">No timeline events yet.</p>;
+    return <p className="text-sm text-muted-foreground">No timeline events yet.</p>;
   }
   return (
     <ol className="flex flex-col gap-2">
@@ -247,18 +242,18 @@ function TimelineList({ events }: { events: JournalV2TimelineEventView[] }) {
           className="rounded-lg border border-border/60 bg-background/60 px-3 py-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] uppercase tracking-[0.2em] text-foreground/50">
+            <span className="text-xs text-muted-foreground">
               {evt.event_type}
             </span>
             {evt.channel ? (
-              <Badge variant="outline" className="text-[10px] uppercase tracking-wide">
+              <Badge variant="outline" className="text-xs ">
                 {evt.channel}
               </Badge>
             ) : null}
           </div>
-          <p className="mt-1 text-xs text-foreground/60">{fmtDt(evt.occurred_at)}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{fmtDt(evt.occurred_at)}</p>
           {evt.actor_type ? (
-            <p className="text-[10px] text-foreground/40">actor: {evt.actor_type}</p>
+            <p className="text-xs text-dim">actor: {evt.actor_type}</p>
           ) : null}
         </li>
       ))}
@@ -296,7 +291,7 @@ function NotesPanel({ initialNotes, environmentId, episodeId, onSaved }: NotesPa
       onSaved(res.notes ?? draft);
       setSavedAt(new Date());
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Failed to save notes");
+      setSaveError(err instanceof Error ? err.message : "Could not save notes");
     } finally {
       setSaving(false);
     }
@@ -305,18 +300,18 @@ function NotesPanel({ initialNotes, environmentId, episodeId, onSaved }: NotesPa
   return (
     <div className="flex flex-col gap-3">
       <Textarea
-        aria-label="Episode notes"
+        aria-label="Notes on this trade"
         rows={6}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         placeholder="Write observations, trade rationale, mistakes, or follow-up actions…"
-        className="resize-y font-mono text-sm"
+        className="resize-y tabular-nums text-sm"
       />
       {saveError ? (
         <p className="text-xs text-destructive">{saveError}</p>
       ) : null}
       {savedAt && !dirty ? (
-        <p className="text-xs text-foreground/50">Saved {savedAt.toLocaleTimeString()}</p>
+        <p className="text-xs text-muted-foreground">Saved {savedAt.toLocaleTimeString()}</p>
       ) : null}
       <Button
         onClick={handleSave}
@@ -324,7 +319,7 @@ function NotesPanel({ initialNotes, environmentId, episodeId, onSaved }: NotesPa
         size="sm"
         className="self-end"
       >
-        {saving ? "Saving…" : "Save Notes"}
+        {saving ? "Saving…" : "Save notes"}
       </Button>
     </div>
   );
@@ -334,15 +329,16 @@ function NotesPanel({ initialNotes, environmentId, episodeId, onSaved }: NotesPa
 // Main detail content
 // ---------------------------------------------------------------------------
 
+/** Next 16 hands a route's params over as a promise. Reading them as a plain object gave /episodes/undefined. */
 type EpisodeDetailPageProps = {
-  params: { episodeId: string };
+  params: Promise<{ episodeId: string }>;
 };
 
 export default function JournalEpisodeDetailPage(props: EpisodeDetailPageProps) {
   return (
     <Suspense
       fallback={
-        <div className="p-4 text-sm text-foreground/60">Loading episode…</div>
+        <div className="p-4 text-sm text-muted-foreground">Loading</div>
       }
     >
       <EpisodeDetailContent {...props} />
@@ -351,6 +347,7 @@ export default function JournalEpisodeDetailPage(props: EpisodeDetailPageProps) 
 }
 
 function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
+  const { episodeId } = use(params);
   const searchParams = useSearchParams();
   const workspace = useOptionalJournalWorkspace();
   const [period, setPeriod] = useState<AnalysisPeriod>("month");
@@ -361,7 +358,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
     workspace?.selectedEnvironmentId ||
     "";
 
-  const requestKey = environmentId ? `${params.episodeId}:${environmentId}` : "";
+  const requestKey = environmentId ? `${episodeId}:${environmentId}` : "";
 
   const [detail, setDetail] = useState<JournalV2EpisodeDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -376,7 +373,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
 
     fetchEpisodeDetail({
       environment_id: environmentId,
-      episode_id: params.episodeId,
+      episode_id: episodeId,
     })
       .then((res) => {
         if (!cancelled) {
@@ -392,7 +389,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
       .catch((err) => {
         if (!cancelled) {
           setDetail(null);
-          setError(err instanceof Error ? err.message : "Failed to load episode");
+          setError(err instanceof Error ? err.message : "Could not load this trade");
           setResolvedKey(requestKey);
         }
       });
@@ -413,15 +410,9 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
   const timeline = displayDetail?.timeline ?? [];
   const outcome = episode?.outcome ?? null;
 
-  const strategyLabel =
-    episode?.strategy?.display_name ||
-    episode?.strategy?.template_key ||
-    episode?.strategy?.strategy_family ||
-    null;
+  const nameOf = useStrategyName();
 
-  const backHref = environmentId
-    ? `/journal/episodes?environment_id=${encodeURIComponent(environmentId)}`
-    : "/journal/episodes";
+  const backHref = environmentId ? `/journal?environment_id=${encodeURIComponent(environmentId)}` : "/journal";
 
   return (
     <div className="flex flex-col gap-5 pb-5">
@@ -430,33 +421,21 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
       {/* No env guard */}
       {!environmentId ? (
         <Panel className="p-4 md:p-5">
-          <p className="text-sm text-foreground/70">
-            Add <span className="font-mono text-foreground/90">environment_id</span> to the URL
-            or select an environment to load this episode.
+          <p className="text-sm text-muted-foreground">
+            Add <span className="tabular-nums text-foreground/90">environment_id</span> to the address or choose an account to load this trade.
           </p>
         </Panel>
       ) : null}
 
       {/* Header panel */}
       <Panel
-        eyebrow={
-          strategyLabel
-            ? `Strategy · ${strategyLabel}`
-            : episode
-              ? `Episode ${params.episodeId}`
-              : "Episode detail"
-        }
-        title={
-          episode
-            ? `Episode ${episode.episode_id.slice(0, 8)}…`
-            : `Episode ${params.episodeId}`
-        }
+        title={episode ? nameOf(episode.strategy, "Trade") : "Trade"}
         action={
           <Link
             href={backHref}
-            className="rounded-full border border-border/70 bg-background/60 px-3 py-1.5 text-xs font-medium uppercase tracking-[0.2em] text-foreground/70 transition-colors hover:bg-background/90"
+            className="rounded-full border border-border/70 bg-background/60 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-background/90"
           >
-            ← Episodes
+            Back to journal
           </Link>
         }
         className="p-4 md:p-5"
@@ -465,7 +444,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
 
         {displayError ? (
           <Alert variant="destructive">
-            <AlertTitle>Failed to load episode</AlertTitle>
+            <AlertTitle>Could not load this trade</AlertTitle>
             <AlertDescription>{displayError}</AlertDescription>
           </Alert>
         ) : null}
@@ -475,7 +454,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
             {/* Status badges row */}
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={episodeStatusTone(episode.status)}>
-                {episode.status}
+                {plainWord(episode.status)}
               </StatusBadge>
               {episode.direction ? (
                 <StatusBadge tone="neutral">{episode.direction}</StatusBadge>
@@ -495,14 +474,14 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
             {/* Timestamps row */}
             <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
               <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-2">
-                <p className="text-[10px] uppercase tracking-[0.22em] text-foreground/40">Opened</p>
-                <p className="mt-1 font-mono text-sm text-foreground/80">
+                <p className="text-xs text-dim">Opened</p>
+                <p className="mt-1 tabular-nums text-sm text-foreground/80">
                   {fmtDt(episode.opened_at)}
                 </p>
               </div>
               <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-2">
-                <p className="text-[10px] uppercase tracking-[0.22em] text-foreground/40">Closed</p>
-                <p className="mt-1 font-mono text-sm text-foreground/80">
+                <p className="text-xs text-dim">Closed</p>
+                <p className="mt-1 tabular-nums text-sm text-foreground/80">
                   {episode.closed_at ? fmtDt(episode.closed_at) : (
                     <span className="text-amber-400">Still open</span>
                   )}
@@ -510,57 +489,18 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
               </div>
             </div>
 
-            {/* KPI grid */}
-            {outcome ? (
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                <KpiCard
-                  label="Net P&L"
-                  value={`₹${fmt(outcome.net_pnl)}`}
-                />
-                <KpiCard
-                  label="Gross P&L"
-                  value={`₹${fmt(outcome.gross_pnl)}`}
-                />
-                <KpiCard
-                  label="Total Charges"
-                  value={`₹${fmt(outcome.total_charges)}`}
-                />
-                <KpiCard
-                  label="Realized P&L"
-                  value={`₹${fmt(outcome.realized_pnl)}`}
-                />
-              </div>
-            ) : null}
-
-            {/* Cost breakdown */}
-            {outcome?.cost_breakdown ? (
-              <div className="rounded-lg border border-border/60 bg-background/30 px-4 py-3">
-                <p className="mb-2 text-[10px] uppercase tracking-[0.22em] text-foreground/40">
-                  Cost Breakdown
-                </p>
-                <div className="flex flex-wrap gap-4 text-xs text-foreground/70">
-                  {[
-                    ["Brokerage", outcome.cost_breakdown.brokerage],
-                    ["Exch TXN", outcome.cost_breakdown.exchange_txn_charge],
-                    ["STT", outcome.cost_breakdown.stt],
-                    ["Stamp Duty", outcome.cost_breakdown.stamp_duty],
-                    ["SEBI", outcome.cost_breakdown.sebi_charge],
-                    ["GST", outcome.cost_breakdown.gst],
-                    ["Total Taxes", outcome.cost_breakdown.total_taxes],
-                  ].map(([label, val]) => (
-                    <span key={label as string} className="flex gap-1.5">
-                      <span className="text-foreground/40">{label as string}</span>
-                      <span className="font-mono">₹{fmt(val as string | number)}</span>
-                    </span>
-                  ))}
-                </div>
-              </div>
+            {/* Until a trade is closed its "result" is only the money spent. */}
+            {outcome && episode.status !== "open" ? (
+              <>
+                <NetResult facts={fromEpisode(displayDetail?.environment.mode ?? "", outcome, fills)} />
+                <KpiCard label="Realized P&L" value={`₹${fmt(outcome.realized_pnl)}`} />
+              </>
             ) : null}
           </div>
         ) : null}
 
         {!isLoading && !displayError && !episode && environmentId ? (
-          <p className="text-sm text-foreground/50">Episode not found.</p>
+          <p className="text-sm text-muted-foreground">This trade was not found.</p>
         ) : null}
       </Panel>
 
@@ -579,7 +519,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
             {isLoading ? (
               <Skeleton className="h-32 w-full rounded-lg" />
             ) : (
-              <FillsTable fills={fills} />
+              <FillsTable fills={fills} practice={displayDetail?.environment.mode === "paper"} />
             )}
           </Panel>
         </div>
@@ -607,7 +547,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
               <NotesPanel
                 initialNotes={notes}
                 environmentId={environmentId}
-                episodeId={params.episodeId}
+                episodeId={episodeId}
                 onSaved={(saved) => setNotes(saved)}
               />
             )}

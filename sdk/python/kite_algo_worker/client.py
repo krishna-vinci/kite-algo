@@ -193,6 +193,16 @@ class KiteAlgoWorkerClient:
                 status_code=409,
             )
 
+        # The run detail is the authority for platform-bound state: a scheduled
+        # occurrence is recorded on the job and persisted on the run as
+        # ``runtime_state["hosted"]``. Merge it into the attach config so a child
+        # can read its bound occurrence (``config.hosted_occurrence``) instead of
+        # inventing an evaluation id. The server wins on any key it defines; the
+        # child's own extras are kept.
+        server_state = existing.get("runtime_state")
+        if isinstance(server_state, Mapping) and server_state:
+            config = config._replace(runtime_state={**config.runtime_state, **dict(server_state)})
+
         from .managed_run import ManagedRun
 
         return ManagedRun(
@@ -341,6 +351,110 @@ class KiteAlgoWorkerClient:
     def get_run_pnl_snapshot(self, strategy_run_id: str) -> WorkerRunPnlSnapshot:
         return WorkerRunPnlSnapshot.model_validate(self.get_run_pnl(strategy_run_id))
 
+    # -- proposals and frozen plans (G5) -----------------------------------
+
+    def submit_proposal(
+        self, payload: JsonDict, *, session_nonce: Optional[str] = None
+    ) -> JsonDict:
+        """Submit one evaluation's proposal (creates a frozen plan, places nothing).
+
+        A hosted child must send the session nonce it claimed: the proposal route
+        enforces session freshness and hosted-attempt authority before anything is
+        persisted, exactly like the order-mutation routes.
+        """
+        return self._request(
+            "POST",
+            "/worker/proposals",
+            json=payload,
+            headers=session_headers(session_nonce),
+        )
+
+    @property
+    def proposals(self) -> "_ProposalNamespace":
+        """Namespaced access: ``client.proposals.submit(payload)``."""
+        return _ProposalNamespace(self)
+
+    # -- governed execution (Phase 2) --------------------------------------
+
+    def request_execution(
+        self,
+        strategy_run_id: str,
+        plan_id: str,
+        *,
+        idempotency_key: str,
+        session_nonce: Optional[str] = None,
+    ) -> JsonDict:
+        """Ask the platform to execute one frozen plan of THIS run.
+
+        A proposal stays inert until execution is requested. The request is
+        recorded durably under ``idempotency_key`` and then follows the
+        strategy's authorization mode: ``approval_based`` waits for the owner's
+        decision, ``autonomous`` queues only under a matching current grant.
+        """
+        return self._request(
+            "POST",
+            "/worker/executions",
+            json={
+                "strategy_run_id": str(strategy_run_id),
+                "plan_id": str(plan_id),
+                "idempotency_key": require_idempotency_key(idempotency_key),
+            },
+            headers=session_headers(session_nonce),
+        )
+
+    def convert_position(
+        self,
+        strategy_run_id: str,
+        exchange: str,
+        tradingsymbol: str,
+        quantity: int,
+        *,
+        idempotency_key: str,
+        session_nonce: Optional[str] = None,
+    ) -> JsonDict:
+        """Keep owned MIS shares overnight as CNC under the run's standing grant."""
+        return self._request(
+            "POST",
+            f"/worker/runs/{strategy_run_id}/conversion",
+            json={"exchange": exchange, "tradingsymbol": tradingsymbol, "quantity": quantity,
+                  "idempotency_key": require_idempotency_key(idempotency_key)},
+            headers=session_headers(session_nonce),
+        )
+
+    def list_execution_requests(self, strategy_run_id: str, *, limit: int = 50) -> JsonDict:
+        """This run's execution requests, newest first."""
+        return self._request(
+            "GET",
+            "/worker/executions",
+            params={"strategy_run_id": str(strategy_run_id), "limit": int(limit)},
+        )
+
+    def get_execution_request(self, request_id: str, *, strategy_run_id: str) -> JsonDict:
+        """One execution request, scoped to this run."""
+        return self._request(
+            "GET",
+            f"/worker/executions/{request_id}",
+            params={"strategy_run_id": str(strategy_run_id)},
+        )
+
+    def get_owned_work(
+        self, strategy_run_id: str, *, include_recent_fills: bool = False, fills_since: str | None = None,
+    ) -> JsonDict:
+        """The run's canonical-strategy book plus its pending execution work.
+
+        This is the strategy's OWN attributed book (not the account net) with
+        coverage/freshness metadata, submitted and withheld steps, fills and
+        remaining quantities. An unpublished projection is reported as unknown
+        rather than as a flat book.
+        """
+        params = {"include_recent_fills": "true"} if include_recent_fills else {}
+        if include_recent_fills and fills_since:
+            params["fills_since"] = fills_since
+        return self._request(
+            "GET", f"/worker/runs/{strategy_run_id}/positions",
+            **({"params": params} if params else {}),
+        )
+
     def list_orders(self, strategy_run_id: str) -> JsonDict:
         return self._request("GET", "/worker/orders", params={"strategy_run_id": strategy_run_id})
 
@@ -375,6 +489,7 @@ class KiteAlgoWorkerClient:
         variety: str = "regular",
         session_nonce: Optional[str] = None,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request(
             "POST",
             f"/worker/orders/{order_id}/cancel",
@@ -391,6 +506,7 @@ class KiteAlgoWorkerClient:
         variety: str = "regular",
         session_nonce: Optional[str] = None,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request(
             "POST",
             f"/worker/orders/{order_id}/modify",
@@ -470,6 +586,7 @@ class KiteAlgoWorkerClient:
         metadata: Optional[Mapping[str, Any]] = None,
         session_nonce: str,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request(
             "POST",
             f"/worker/runs/{strategy_run_id}/brackets",
@@ -506,6 +623,7 @@ class KiteAlgoWorkerClient:
         return WorkerBracketIntent.model_validate(self.get_bracket(strategy_run_id, bracket_intent_id))
 
     def cancel_bracket(self, strategy_run_id: str, bracket_intent_id: str, *, session_nonce: str) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request(
             "POST",
             f"/worker/runs/{strategy_run_id}/brackets/{bracket_intent_id}/cancel",
@@ -576,6 +694,7 @@ class KiteAlgoWorkerClient:
         return RunProtectionState.model_validate(state).model_dump()
 
     def place_gtt(self, payload: Mapping[str, Any]) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request("POST", "/worker/gtt/triggers", json=dict(payload))
 
     def place_gtt_snapshot(self, payload: Mapping[str, Any]) -> WorkerGttWriteResult:
@@ -597,12 +716,14 @@ class KiteAlgoWorkerClient:
         return WorkerGttTrigger.model_validate(self.get_gtt(trigger_id))
 
     def modify_gtt(self, trigger_id: int, payload: Mapping[str, Any]) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request("PUT", f"/worker/gtt/triggers/{int(trigger_id)}", json=dict(payload))
 
     def modify_gtt_snapshot(self, trigger_id: int, payload: Mapping[str, Any]) -> WorkerGttWriteResult:
         return WorkerGttWriteResult.model_validate(self.modify_gtt(trigger_id, payload))
 
     def delete_gtt(self, trigger_id: int) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request("DELETE", f"/worker/gtt/triggers/{int(trigger_id)}")
 
     def delete_gtt_snapshot(self, trigger_id: int) -> WorkerGttWriteResult:
@@ -668,6 +789,99 @@ class KiteAlgoWorkerClient:
     def get_market_calendar_status_snapshot(self, *, exchange: str = "NSE", segment: str = "CM", schema_version: int = 1) -> WorkerMarketCalendarStatus:
         return WorkerMarketCalendarStatus.model_validate(
             self.get_market_calendar_status(exchange=exchange, segment=segment, schema_version=schema_version)
+        )
+
+    def get_market_indices(self, *, symbols: Optional[str] = None) -> JsonDict:
+        return self._request("GET", "/worker/market-data/indices", params={"symbols": symbols})
+
+    def get_market_candles(
+        self,
+        symbol: str,
+        *,
+        interval: str = "5m",
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> JsonDict:
+        return self._request(
+            "GET",
+            "/worker/market-data/candles",
+            params={"symbol": symbol, "interval": interval, "from": from_date, "to": to_date},
+        )
+
+    def get_market_movers(self, *, index: str = "NIFTY 50", period: str = "1D") -> JsonDict:
+        return self._request(
+            "GET",
+            "/worker/market-data/movers",
+            params={"index": index, "period": period},
+        )
+
+    def get_market_volatility(
+        self,
+        symbol: str,
+        *,
+        lookback_years: int = 5,
+        windows: Optional[str] = None,
+        custom_days: Optional[int] = None,
+        mode: str = "hist",
+    ) -> JsonDict:
+        return self._request(
+            "GET",
+            "/worker/market-data/volatility",
+            params={
+                "symbol": symbol,
+                "lookback_years": lookback_years,
+                "windows": windows,
+                "custom_days": custom_days,
+                "mode": mode,
+            },
+        )
+
+    def get_market_returns(
+        self,
+        *,
+        symbols: Optional[str] = None,
+        periods: Optional[str] = None,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> JsonDict:
+        return self._request(
+            "GET",
+            "/worker/market-data/returns",
+            params={"symbols": symbols, "periods": periods, "from": from_date, "to": to_date},
+        )
+
+    def get_market_options_snapshot(
+        self,
+        *,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+    ) -> JsonDict:
+        return self._request(
+            "GET",
+            "/worker/market-data/options-snapshot",
+            params={"underlying": underlying, "expiry": expiry},
+        )
+
+    def get_global_markets(self) -> JsonDict:
+        return self._request("GET", "/worker/market-data/global")
+
+    def get_economic_calendar(
+        self,
+        *,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        countries: str = "IN,US",
+        importance: str = "high,medium",
+    ) -> JsonDict:
+        return self._request(
+            "GET",
+            "/worker/market-data/calendar",
+            params={
+                "from": from_date,
+                "to": to_date,
+                "countries": countries,
+                "importance": importance,
+            },
         )
 
     def get_account_portfolio(self, *, account_scope: Optional[str] = None, schema_version: int = 1) -> JsonDict:
@@ -753,9 +967,11 @@ class KiteAlgoWorkerClient:
         session_nonce: Optional[str] = None,
         **payload: Any,
     ) -> JsonDict:
+        report = "strategy_report" in (payload.get("metadata") or {})
         return self._request(
             "POST",
             f"/worker/runs/{strategy_run_id}/decision-events",
+            **({"timeout": min(self.config.timeout, 0.5)} if report else {}),
             json=dict(payload),
             headers=session_headers(session_nonce),
         )
@@ -804,7 +1020,28 @@ class KiteAlgoWorkerClient:
         """
         return self._request("POST", "/worker/indicators", json=dict(request))
 
-    def stream_ticks(self, instruments: Iterable[str | int], mode: str = "quote") -> Iterator[JsonDict]:
+    def begin_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return self._request(
+            "POST", "/worker/decisions/begin", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    def commit_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return self._request(
+            "POST", "/worker/decisions/commit", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    def decision_checkpoint(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return self._request(
+            "POST", "/worker/decisions/checkpoint", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    def preview_cadence(self, trigger: Mapping[str, Any], day: str) -> JsonDict:
+        return self._request("POST", "/worker/market/cadence/preview", json={"trigger": dict(trigger), "day": day})
+
+    def stream_ticks(
+        self, instruments: Iterable[str | int], mode: str = "quote", *, ordered: bool = False,
+        freshness_ms: int = 5000, backlog: int = 1024, cursors: Optional[Mapping] = None,
+    ) -> Iterator[JsonDict]:
         symbols, tokens = self._split_instruments(instruments)
         return self._stream_sse(
             "GET",
@@ -813,6 +1050,8 @@ class KiteAlgoWorkerClient:
                 "symbols": ",".join(symbols),
                 "tokens": ",".join(str(token) for token in tokens),
                 "mode": mode,
+                **({"ordered": "true", "freshness_ms": freshness_ms, "backlog": backlog,
+                    "cursors": json.dumps(dict(cursors or {}))} if ordered else {}),
             },
         )
 
@@ -975,6 +1214,7 @@ class KiteAlgoWorkerClient:
         safety_token: Optional[str] = None,
         session_nonce: Optional[str] = None,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         payload = build_intent_payload(
             intent_type="place_order",
             body_key="order",
@@ -1002,6 +1242,7 @@ class KiteAlgoWorkerClient:
         safety_token: Optional[str] = None,
         session_nonce: Optional[str] = None,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         order_list: List[JsonDict] = [dict(order) for order in orders]
         payload = build_intent_payload(
             intent_type="place_basket",
@@ -1025,6 +1266,7 @@ class KiteAlgoWorkerClient:
         reason: Optional[str] = None,
         session_nonce: Optional[str] = None,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request(
             "PATCH",
             f"/worker/runs/{strategy_run_id}/risk",
@@ -1041,6 +1283,7 @@ class KiteAlgoWorkerClient:
         reset_trailing: bool = True,
         session_nonce: Optional[str] = None,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request(
             "PATCH",
             f"/worker/runs/{strategy_run_id}/protection",
@@ -1060,6 +1303,7 @@ class KiteAlgoWorkerClient:
         dry_run: bool = False,
         session_nonce: Optional[str] = None,
     ) -> JsonDict:
+        """External worker runs only; hosted strategies use ``ctx.propose(...)``."""
         return self._request(
             "POST",
             f"/worker/runs/{strategy_run_id}/exit",
@@ -1358,7 +1602,7 @@ class KiteAlgoWorkerClient:
         raise AssertionError("unreachable")
 
     def _request_url(self, method: str, url: str, **kwargs: Any) -> JsonDict:
-        response = self.session.request(method, url, timeout=self.config.timeout, **kwargs)
+        response = self.session.request(method, url, timeout=kwargs.pop("timeout", self.config.timeout), **kwargs)
         if 200 <= response.status_code < 300:
             if response.status_code == 204 or not response.content:
                 return {}
@@ -1401,3 +1645,13 @@ def _get_or_create_run_with_validation(client: KiteAlgoWorkerClient, config: Run
                 )
             return existing
     return client.create_run_from_config(config)
+
+
+class _ProposalNamespace:
+    """Thin ergonomic facade over the proposal transport."""
+
+    def __init__(self, client: "KiteAlgoWorkerClient") -> None:
+        self._client = client
+
+    def submit(self, payload: JsonDict, *, session_nonce: Optional[str] = None) -> JsonDict:
+        return self._client.submit_proposal(payload, session_nonce=session_nonce)

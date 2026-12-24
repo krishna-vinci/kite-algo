@@ -11,12 +11,17 @@ func TestServiceStatusExhaustedTakesPrecedence(t *testing.T) {
 		config:            config.Config{SystemSessionID: "system", ShardSoftLimit: 2800},
 		registry:          NewSubscriptionRegistry(),
 		allocator:         NewShardAllocator(2800, 3),
+		publisher:         &RedisPublisher{},
 		shards:            map[int]*KiteShard{},
 		currentToken:      "abc123",
+		sessionVersion:    "123",
 		exhausted:         true,
 		tokenStoreHealthy: false,
 	}
 	status := svc.Status()
+	if status.SessionVersion != "123" {
+		t.Fatal("missing system session row version")
+	}
 	if status.Status != "exhausted" {
 		t.Fatalf("expected exhausted, got %s", status.Status)
 	}
@@ -27,6 +32,7 @@ func TestServiceStatusWaitingForTokenBeatsHealthy(t *testing.T) {
 		config:            config.Config{SystemSessionID: "system", ShardSoftLimit: 2800},
 		registry:          NewSubscriptionRegistry(),
 		allocator:         NewShardAllocator(2800, 3),
+		publisher:         &RedisPublisher{},
 		shards:            map[int]*KiteShard{},
 		currentToken:      "",
 		tokenStoreHealthy: true,

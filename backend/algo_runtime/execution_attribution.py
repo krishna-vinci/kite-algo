@@ -7,6 +7,8 @@ ExecutionModeLiteral = Literal["paper", "live", "dry_run"]
 
 _LOCKED_CANONICAL_KEYS = {
     "strategy_run_id",
+    "strategy_family",
+    "strategy_name",
     "execution_mode",
     "account_ref",
     "account_scope",
@@ -15,8 +17,6 @@ _LOCKED_CANONICAL_KEYS = {
 _V2_IDENTITY_FIELDS = (
     "template_id",
     "worker_template_id",
-    "strategy_family",
-    "strategy_name",
     "scenario_key",
     "scenario_name",
     "deployment_key",

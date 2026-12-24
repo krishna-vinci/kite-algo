@@ -30,7 +30,6 @@ Run-scoped notifications: **in the minimum hosting release.** Single-child concu
 | F6 | Options `enter`/`exit` use the **paper runtime only in paper mode**; otherwise injected results or a **deterministic synthetic "filled" stub** | `backend/options/api/execution_router.py:299-373,396-452`; `runtime_instance.py:10-76` |
 | F7 | The worker options wrapper does **not propagate the run's `execution_mode`**; mode comes only from the action payload | `worker_options_router.py:149-204`; `execution_router.py:126-151` |
 | F8 | `deliveries.event_id` is a **NOT NULL FK to `signal_events.id`**; `signal_events` has nullable `subscription_id`/`workflow_id`, unique `occurrence_key`, JSON `evidence` | `notifications/repository.py:89`; `workflows/repository.py:196-208` |
-| F9 | The idle `algo_runtime` kernel has an **empty registry** and its `IntentBridge` has **no notification handler** | `backend/app/bootstrap.py:388-429`; `algo_runtime/intent_bridge.py:139-143` |
 | F10 | `exit_on_worker_stale` **auto-closes** stale paper runs and defers live stale runs to protection when enabled | `backend/api/services/runtime_recovery.py:205-255` |
 | F11 | Scheduler pattern to mirror: unique `occurrence_key` + lease + missed-run coalescing | `backend/screeners/scheduler.py:1-30,69` |
 | F12 | No in-platform executor/store/scheduler exists (`subprocess`/`runpy`/`importlib` absent from `backend/`) | repo grep |
@@ -101,7 +100,7 @@ and app is **service DNS inside the compose network, not loopback.**
 | Protection / recovery / stale policy | Yes | `protection_runtime.py:29`; `runtime_recovery.py:205-255` | active behavior (F10) |
 | Journal v2 + timeline | Yes | `worker_auth.py:216-241`; `broker_api/timeline/worker_timeline.py:12` | — |
 | Durable notification outbox | Yes | `notifications/repository.py:85-120` | FK to `signal_events` (F8) |
-| Run-scoped notify | **No** | `intent_bridge.py:139-143` | build (F8/F9) |
+| Run-scoped notify | **Yes** | `backend/api/routers/worker_execution.py` | Uses the worker notification API |
 | In-platform executor / store / scheduler | **No** | grep | build |
 
 ---
@@ -272,7 +271,6 @@ Reuse `signal_events`; extend it additively so the `deliveries` FK is unchanged:
   existing `signal_events`/delivery retention.
 - **Isolation:** an enqueue failure is returned to the caller. We do **not** promise arbitrary Python
   cannot couple an exception to a decision — that is the author's code.
-- **Optional:** wiring the idle `NotifyAction` here is later work, not v1.
 
 **Notifications independent of trading.** A notifications-only run token carries
 `notifications:publish` + `runs:read` and **no** `heartbeat` (supervisor-only), **no**
@@ -280,9 +278,7 @@ Reuse `signal_events`; extend it additively so the `deliveries` FK is unchanged:
 
 **Optional screener/alert consumption:** deferred (implementation plan §6).
 
-**Numerical consistency.** The idle kernel EMA seeds differently from alerts/pandas
-(`algo_runtime/indicators.py:59` vs `alerts/features.py:174`); do not silently unify. Hosted
-strategies use **SDK indicators**. The kernel stays **idle** — not activated, not deleted (F9).
+**Indicators.** Hosted strategies use the SDK indicators. Alert features live in `backend/alerts/features.py`.
 
 ---
 

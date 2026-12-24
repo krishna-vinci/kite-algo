@@ -35,7 +35,7 @@ export function AlertsEditPage({
         <AlertDescription>
           {workflowQuery.error instanceof Error
             ? workflowQuery.error.message
-            : "This alert does not exist in the selected scope."}
+            : "This alert was not found for this account."}
         </AlertDescription>
       </Alert>
     );

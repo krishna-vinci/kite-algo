@@ -31,9 +31,13 @@ jobs:
 
       - name: Run focused SDK tests
         env:
-          DATABASE_URL: postgresql://user:pass@localhost:5432/kite_test
+          DATABASE_URL: postgresql+psycopg2://postgres:testonly@127.0.0.1:15433/kite_test
         run: >-
           python -m pytest
+          tests/sdk/test_authoring.py
+          tests/sdk/test_capabilities.py
+          tests/sdk/test_cli.py
+          tests/sdk/test_receipts.py
           tests/sdk/test_worker_sdk.py
           tests/sdk/test_worker_sdk_async.py
           tests/sdk/test_worker_sdk_ws.py

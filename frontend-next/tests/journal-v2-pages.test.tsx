@@ -2,7 +2,6 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import JournalEpisodeDetailPage from "@/app/(app)/journal/episodes/[episodeId]/page";
-import JournalDayPage from "@/app/(app)/journal/page";
 import JournalWeekPage from "@/app/(app)/journal/week/page";
 import JournalMonthPage from "@/app/(app)/journal/month/page";
 import { EnvironmentSelector } from "@/components/journal/environment-selector";
@@ -139,90 +138,11 @@ describe("journal v2 pages", () => {
     );
 
     await waitFor(() => expect(fetchJournalEnvironmentsMock).toHaveBeenCalled());
-    const selectors = screen.getAllByRole("combobox", { name: /Environment/i });
+    const selectors = screen.getAllByRole("combobox", { name: /Account/i });
     expect(selectors).toHaveLength(2);
     for (const selector of selectors) {
       expect(selector).toHaveTextContent("Paper E2E");
     }
-  });
-
-  it("shows day view KPI cards and episodes when environment is selected", async () => {
-    window.history.pushState({}, "", "/journal?env=env-1&date=2026-05-01");
-    fetchDailyViewMock.mockResolvedValue({
-      date: "2026-05-01",
-      environment: { environment_id: "env-1", name: "Paper 1", mode: "paper" },
-      summary: {
-        open_episode_count: 1,
-        metrics: {
-          net_pnl: "1200.50",
-          gross_pnl: "1350.00",
-          total_charges: "149.50",
-          closed_episode_count: 2,
-          win_rate: "66.7",
-          cost_breakdown: {
-            brokerage: "40.00",
-            exchange_txn_charge: "30.00",
-            stt: "50.00",
-            stamp_duty: "10.00",
-            sebi_charge: "0.50",
-            gst: "9.00",
-            total_taxes: "99.50",
-            total_charges: "149.50",
-          },
-        },
-      },
-      open_episodes: [
-        {
-          episode_id: "open-ep-1",
-          strategy: { template_id: "strat-a", template_key: "iron_condor", display_name: "Iron Condor" },
-          direction: "neutral",
-          current_pnl_estimate: "220.00",
-          opened_at: "2026-05-01T09:30:00Z",
-        },
-      ],
-      strategy_groups: [
-        {
-          strategy: { template_id: "strat-a", template_key: "iron_condor", display_name: "Iron Condor" },
-          metrics: { net_pnl: "1200.50", gross_pnl: "1350.00", total_charges: "149.50", closed_episode_count: 2, win_rate: "66.7", cost_breakdown: { brokerage: "40.00", exchange_txn_charge: "30.00", stt: "50.00", stamp_duty: "10.00", sebi_charge: "0.50", gst: "9.00", total_taxes: "99.50", total_charges: "149.50" } },
-          episodes: [
-            {
-              episode_id: "ep-closed-1",
-              strategy: { template_id: "strat-a", template_key: "iron_condor", display_name: "Iron Condor" },
-              direction: "neutral",
-              outcome: { net_pnl: "800.00", gross_pnl: "900.00", total_charges: "100.00" },
-              opened_at: "2026-05-01T09:30:00Z",
-              closed_at: "2026-05-01T14:00:00Z",
-            },
-          ],
-        },
-      ],
-    });
-
-    renderWithQueryClient(
-      <JournalWorkspaceProvider>
-        <JournalDayPage />
-      </JournalWorkspaceProvider>,
-    );
-
-    await waitFor(() =>
-      expect(fetchDailyViewMock).toHaveBeenCalledWith(
-        expect.objectContaining({ environment_id: "env-1", date: expect.any(String) }),
-      ),
-    );
-
-    // KPI headings
-    expect(screen.getByText(/Net P&L/i)).toBeInTheDocument();
-    expect(screen.getByText(/Gross P&L/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/Total Charges/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/Episodes/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/Win Rate/i)).toBeInTheDocument();
-
-    // Open episodes section
-    expect(screen.getByText(/Open Episodes/i)).toBeInTheDocument();
-    // Closed episodes section
-    expect(screen.getByText(/Closed Episodes/i)).toBeInTheDocument();
-    // Cost breakdown
-    expect(screen.getByText(/Cost Breakdown/i)).toBeInTheDocument();
   });
 
   // ── Week view ────────────────────────────────────────────────────────────
@@ -253,7 +173,7 @@ describe("journal v2 pages", () => {
       hold_seconds_avg: 1440,
       win_count: 3,
       loss_count: 2,
-      win_rate: "60.0",
+      win_rate: "0.6",
       average_win: "1200.00",
       average_loss: "-600.00",
       expectancy: "480.00",
@@ -295,7 +215,7 @@ describe("journal v2 pages", () => {
           hold_seconds_avg: 1800,
           win_count: 2,
           loss_count: 0,
-          win_rate: "100.0",
+          win_rate: "1",
           average_win: "500.00",
           average_loss: null,
           expectancy: "500.00",
@@ -338,7 +258,7 @@ describe("journal v2 pages", () => {
           hold_seconds_avg: 1440,
           win_count: 3,
           loss_count: 2,
-          win_rate: "60.0",
+          win_rate: "0.6",
           average_win: "1200.00",
           average_loss: "-600.00",
           expectancy: "480.00",
@@ -382,8 +302,8 @@ describe("journal v2 pages", () => {
 
     // KPI labels
     expect(screen.getAllByText(/Net P&L/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/Gross P&L/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/Total Charges/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/P&L before charges/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/^Charges$/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/Win Rate/i).length).toBeGreaterThanOrEqual(1);
 
     // Daily breakdown section
@@ -446,7 +366,7 @@ describe("journal v2 pages", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load week view/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load the week/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Network error/i)).toBeInTheDocument();
   });
@@ -459,7 +379,7 @@ describe("journal v2 pages", () => {
       </JournalWorkspaceProvider>,
     );
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
   });
 
   // ── Month view ───────────────────────────────────────────────────────────
@@ -490,7 +410,7 @@ describe("journal v2 pages", () => {
     expect(screen.getByText(/Profit Factor/i)).toBeInTheDocument();
 
     // Weekly breakdown section
-    expect(screen.getByText(/Weekly Breakdown/i)).toBeInTheDocument();
+    expect(screen.getByText(/Weekly breakdown/i)).toBeInTheDocument();
 
     // Week link points to /journal/week
     const weekLinks = screen.getAllByRole("link");
@@ -550,7 +470,7 @@ describe("journal v2 pages", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load month view/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load the month/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Server error/i)).toBeInTheDocument();
   });
@@ -563,7 +483,7 @@ describe("journal v2 pages", () => {
       </JournalWorkspaceProvider>,
     );
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
   });
 
   // ---------------------------------------------------------------------------
@@ -650,14 +570,25 @@ describe("journal v2 pages", () => {
     notes: "Initial trade note.",
   };
 
+  /**
+   * Next 16 passes a route's params as a promise. A promise React has already seen settle (status "fulfilled")
+   * is read at once, so the page renders in the test the way it does once the router has resolved it.
+   */
+  function renderEpisodePage() {
+    const value = { episodeId: "ep-uuid-001" };
+    const params = Object.assign(Promise.resolve(value), { status: "fulfilled" as const, value });
+    const result = renderWithQueryClient(
+      <JournalWorkspaceProvider>
+        <JournalEpisodeDetailPage params={params} />
+      </JournalWorkspaceProvider>,
+    );
+    return result;
+  }
+
   it("episode detail: shows placeholder when no environment_id in URL", () => {
     window.history.pushState({}, "", "/journal/episodes/ep-uuid-001");
 
-    renderWithQueryClient(
-      <JournalWorkspaceProvider>
-        <JournalEpisodeDetailPage params={{ episodeId: "ep-uuid-001" }} />
-      </JournalWorkspaceProvider>,
-    );
+    renderEpisodePage();
 
     expect(screen.getByText(/environment_id/i)).toBeInTheDocument();
     expect(fetchEpisodeDetailMock).not.toHaveBeenCalled();
@@ -671,11 +602,7 @@ describe("journal v2 pages", () => {
     );
     fetchEpisodeDetailMock.mockResolvedValue(EPISODE_DETAIL_FIXTURE);
 
-    renderWithQueryClient(
-      <JournalWorkspaceProvider>
-        <JournalEpisodeDetailPage params={{ episodeId: "ep-uuid-001" }} />
-      </JournalWorkspaceProvider>,
-    );
+    renderEpisodePage();
 
     await waitFor(() =>
       expect(fetchEpisodeDetailMock).toHaveBeenCalledWith({
@@ -694,7 +621,7 @@ describe("journal v2 pages", () => {
     expect(screen.getByText(/Net P&L/i)).toBeInTheDocument();
     expect(screen.getAllByText(/1,250\.50/).length).toBeGreaterThan(0);
     // Gross P&L
-    expect(screen.getByText(/Gross P&L/i)).toBeInTheDocument();
+    expect(screen.getByText(/P&L before charges/i)).toBeInTheDocument();
     // Legs table symbol
     expect(screen.getByText(/NIFTY25APR24500CE/i)).toBeInTheDocument();
     // Fills table side badge
@@ -705,8 +632,8 @@ describe("journal v2 pages", () => {
     // Notes pre-populated
     expect(screen.getByDisplayValue("Initial trade note.")).toBeInTheDocument();
     // Back link — check href contains the right path segment
-    const backLink = screen.getByRole("link", { name: /← Episodes/i });
-    expect(backLink.getAttribute("href")).toContain("/journal/episodes");
+    const backLink = screen.getByRole("link", { name: /back to journal/i });
+    expect(backLink.getAttribute("href")).toContain("/journal?environment_id=");
   });
 
   it("episode detail: shows error alert when fetch fails", async () => {
@@ -717,14 +644,10 @@ describe("journal v2 pages", () => {
     );
     fetchEpisodeDetailMock.mockRejectedValue(new Error("Network timeout"));
 
-    renderWithQueryClient(
-      <JournalWorkspaceProvider>
-        <JournalEpisodeDetailPage params={{ episodeId: "ep-uuid-001" }} />
-      </JournalWorkspaceProvider>,
-    );
+    renderEpisodePage();
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load episode/i)).toBeInTheDocument(),
+      expect(screen.getByText(/could not load this trade/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Network timeout/i)).toBeInTheDocument();
   });
@@ -737,14 +660,10 @@ describe("journal v2 pages", () => {
     );
     fetchEpisodeDetailMock.mockResolvedValue(EPISODE_DETAIL_FIXTURE);
 
-    renderWithQueryClient(
-      <JournalWorkspaceProvider>
-        <JournalEpisodeDetailPage params={{ episodeId: "ep-uuid-001" }} />
-      </JournalWorkspaceProvider>,
-    );
+    renderEpisodePage();
 
     // Wait for notes textarea to appear
-    const textarea = await screen.findByRole("textbox", { name: /episode notes/i });
+    const textarea = await screen.findByRole("textbox", { name: /notes on this trade/i });
     expect(textarea).toHaveValue("Initial trade note.");
 
     const saveBtn = screen.getByRole("button", { name: /save notes/i });
@@ -760,13 +679,9 @@ describe("journal v2 pages", () => {
     fetchEpisodeDetailMock.mockResolvedValue(EPISODE_DETAIL_FIXTURE);
     patchEpisodeNotesMock.mockResolvedValue({ notes: "Updated note." });
 
-    renderWithQueryClient(
-      <JournalWorkspaceProvider>
-        <JournalEpisodeDetailPage params={{ episodeId: "ep-uuid-001" }} />
-      </JournalWorkspaceProvider>,
-    );
+    renderEpisodePage();
 
-    const textarea = await screen.findByRole("textbox", { name: /episode notes/i });
+    const textarea = await screen.findByRole("textbox", { name: /notes on this trade/i });
     fireEvent.change(textarea, { target: { value: "Updated note." } });
 
     const saveBtn = screen.getByRole("button", { name: /save notes/i });
@@ -795,13 +710,9 @@ describe("journal v2 pages", () => {
     fetchEpisodeDetailMock.mockResolvedValue(EPISODE_DETAIL_FIXTURE);
     patchEpisodeNotesMock.mockRejectedValue(new Error("Save failed"));
 
-    renderWithQueryClient(
-      <JournalWorkspaceProvider>
-        <JournalEpisodeDetailPage params={{ episodeId: "ep-uuid-001" }} />
-      </JournalWorkspaceProvider>,
-    );
+    renderEpisodePage();
 
-    const textarea = await screen.findByRole("textbox", { name: /episode notes/i });
+    const textarea = await screen.findByRole("textbox", { name: /notes on this trade/i });
     fireEvent.change(textarea, { target: { value: "Some new content." } });
     fireEvent.click(screen.getByRole("button", { name: /save notes/i }));
 

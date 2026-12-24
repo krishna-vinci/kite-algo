@@ -230,4 +230,5 @@ def auth_exempt_path(path: str) -> bool:
         "/api/auth/login",
         "/api/auth/refresh",
         "/api/auth/session-status",
+        "/api/health/ready",
     }

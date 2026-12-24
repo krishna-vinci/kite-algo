@@ -7,19 +7,19 @@ import hmac
 import os
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.algo_runtime.account_scope import parse_account_scope
-from backend.broker_api.core.redis_events import publish_event
 from backend.broker_api.timeline.worker_timeline import worker_timeline_store
 from backend.app.database import SessionLocal
-from backend.shared.serialization import _hash_token, _json_dumps, _json_loads, _row_mapping, _to_float, _to_int, _utcnow
+from backend.shared.serialization import _hash_token, _json_dumps, _json_loads, _row_mapping, _to_int, _utcnow
 
 if TYPE_CHECKING:  # pragma: no cover
+    from backend.strategies.attribution import RunBindingInput
     from backend.api.schemas.worker import WorkerHeartbeatRequest, WorkerIntentRequest, WorkerRunCreateRequest, WorkerTokenCreateRequest
 
 WORKER_SESSION_FRESHNESS_SECONDS = int(os.getenv("WORKER_SESSION_FRESHNESS_SECONDS", "60"))
@@ -180,7 +180,42 @@ class SqlAlchemyAlgoWorkerRepository:
         return await asyncio.to_thread(self._record_heartbeat_sync, token_id, payload)
 
     async def create_run(self, token: WorkerToken, payload: WorkerRunCreateRequest, *, strategy_run_id: str) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._create_run_sync, token, payload, strategy_run_id)
+        """Create a run with no strategy binding (the legacy-compatible path)."""
+        return await self.create_run_with_binding(
+            token, payload, strategy_run_id=strategy_run_id, binding=None
+        )
+
+    async def create_run_with_binding(
+        self,
+        token: WorkerToken,
+        payload: WorkerRunCreateRequest,
+        *,
+        strategy_run_id: str,
+        binding: Optional["RunBindingInput"] = None,
+    ) -> Dict[str, Any]:
+        """Insert the run and its trusted strategy binding atomically.
+
+        One session/transaction: a crash or failure leaves **neither** row.
+        ``binding=None`` is the explicit legacy-compatibility path.
+        """
+        from backend.strategies.attribution import SqlAttributionStore
+
+        store = SqlAttributionStore(session_factory=self.session_factory)
+        await asyncio.to_thread(
+            store.create_run_with_binding,
+            token=token,
+            payload=payload,
+            strategy_run_id=strategy_run_id,
+            binding=binding,
+        )
+        return await asyncio.to_thread(self._get_run_sync, strategy_run_id)
+
+    async def active_grants(self, *, token_id: str, account_id: str) -> List[Dict[str, str]]:
+        """Active token→strategy grants whose canonical account matches exactly."""
+        from backend.strategies.attribution import SqlAttributionStore
+
+        store = SqlAttributionStore(session_factory=self.session_factory)
+        return await asyncio.to_thread(store.active_grants, token_id=token_id, account_id=account_id)
 
     async def get_run(self, strategy_run_id: str) -> Optional[Dict[str, Any]]:
         return await asyncio.to_thread(self._get_run_sync, strategy_run_id)
@@ -199,6 +234,11 @@ class SqlAlchemyAlgoWorkerRepository:
 
     async def list_protection_enabled_runs(self) -> List[Dict[str, Any]]:
         return await asyncio.to_thread(self._list_protection_enabled_runs_sync)
+
+    async def list_protection_owners(self) -> List[Dict[str, Any]]:
+        """The worker runs an ACTIVE option-protection owner row names."""
+
+        return await asyncio.to_thread(self._list_protection_owners_sync)
 
     async def update_run_risk(self, strategy_run_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         return await asyncio.to_thread(self._update_run_risk_sync, strategy_run_id, patch)
@@ -236,6 +276,7 @@ class SqlAlchemyAlgoWorkerRepository:
         expected_triggered_rule: Optional[str] = None,
         expected_exit_claim_id: Optional[str] = None,
         timeline_events: Optional[List[Dict[str, Any]]] = None,
+        owner_policy_writer: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         return await asyncio.to_thread(
             self._update_run_backend_protection_with_events_sync,
@@ -246,6 +287,30 @@ class SqlAlchemyAlgoWorkerRepository:
             expected_triggered_rule,
             expected_exit_claim_id,
             timeline_events,
+        )
+
+    async def update_run_backend_protection_with_owner_policy(
+        self,
+        strategy_run_id: str,
+        protection: Dict[str, Any],
+        protection_state: Dict[str, Any],
+        *,
+        expected_generation: Optional[int] = None,
+        expected_triggered_rule: Optional[str] = None,
+        expected_exit_claim_id: Optional[str] = None,
+        timeline_events: Optional[List[Dict[str, Any]]] = None,
+        owner_policy_writer: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._update_run_backend_protection_with_owner_policy_sync,
+            strategy_run_id,
+            protection,
+            protection_state,
+            expected_generation,
+            expected_triggered_rule,
+            expected_exit_claim_id,
+            timeline_events,
+            owner_policy_writer,
         )
 
     async def update_run_backend_protection_state(
@@ -275,6 +340,7 @@ class SqlAlchemyAlgoWorkerRepository:
         expected_triggered_rule: Optional[str] = None,
         expected_exit_claim_id: Optional[str] = None,
         timeline_events: Optional[List[Dict[str, Any]]] = None,
+        owner_policy_writer: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         return await asyncio.to_thread(
             self._update_run_backend_protection_state_with_events_sync,
@@ -288,6 +354,11 @@ class SqlAlchemyAlgoWorkerRepository:
 
     async def update_run_status(self, strategy_run_id: str, status: str, *, state_patch: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         return await asyncio.to_thread(self._update_run_status_sync, strategy_run_id, status, state_patch)
+
+    async def update_live_exit_attempt(
+        self, strategy_run_id: str, status: str, *, expected: Dict[str, Any], state_patch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(self._update_run_status_sync, strategy_run_id, status, state_patch, expected)
 
     async def claim_run_session(
         self,
@@ -315,11 +386,35 @@ class SqlAlchemyAlgoWorkerRepository:
     async def list_exiting_recovery_runs(self) -> List[Dict[str, Any]]:
         return await asyncio.to_thread(self._list_exiting_recovery_runs_sync)
 
+    async def get_strategy_book_for_run(self, *, strategy_run_id: str) -> Optional[Dict[str, Any]]:
+        """The run's strategy book, or ``None`` when the run is unbound.
+
+        One helper shared by flatness, exposure display and exit sizing so a
+        strategy-bound run is never measured against the account net (R3 §10,
+        D-5). Unbound (legacy) runs return ``None`` and keep run-scoped behavior.
+        """
+        from backend.strategies.attribution import SqlAttributionStore
+
+        store = SqlAttributionStore(session_factory=self.session_factory)
+        return await asyncio.to_thread(store.open_positions_for_run, strategy_run_id=strategy_run_id)
+
     async def list_live_strategy_open_legs(self, *, strategy_run_id: str, account_id: str) -> List[Dict[str, Any]]:
         return await asyncio.to_thread(self._list_live_strategy_open_legs_sync, strategy_run_id, account_id)
 
     async def get_live_order_attribution_refs(self, *, strategy_run_id: str, account_id: str) -> Dict[str, List[str]]:
         return await asyncio.to_thread(self._get_live_order_attribution_refs_sync, strategy_run_id, account_id)
+
+    async def get_live_order_ownership(self, *, account_id: str, broker_order_id: str) -> Dict[str, Any]:
+        """Conflict-aware ownership resolution for one broker order on an account.
+
+        Returns ``{"status": "owned"|"unowned"|"conflict", "strategy_run_id": ...,
+        "source": "link"|"intent"|None}``. Links are authoritative; the placed
+        live-order intent is a fallback only when no execution link exists.
+        Multiple distinct owners within a source, or a link-versus-intent
+        disagreement, are corruption: ``status="conflict"`` so callers fail
+        closed observably. Never picks a row silently.
+        """
+        return await asyncio.to_thread(self._get_live_order_ownership_sync, account_id, broker_order_id)
 
     async def list_live_strategy_broker_positions(self, *, strategy_run_id: str, account_id: str) -> List[Dict[str, Any]]:
         return await asyncio.to_thread(self._list_live_strategy_broker_positions_sync, strategy_run_id, account_id)
@@ -544,45 +639,6 @@ class SqlAlchemyAlgoWorkerRepository:
         finally:
             db.close()
 
-    def _create_run_sync(self, token: WorkerToken, payload: WorkerRunCreateRequest, strategy_run_id: str) -> Dict[str, Any]:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text(
-                    """
-                    INSERT INTO public.algo_worker_runs (
-                        strategy_run_id, token_id, template_id, account_scope, execution_mode,
-                        status, summary_fields_json, risk_schema_json, allowed_actions_json,
-                        runtime_state_json, metadata_json
-                    ) VALUES (
-                        :strategy_run_id, :token_id, :template_id, :account_scope, :execution_mode,
-                        'open', CAST(:summary_fields_json AS JSONB), CAST(:risk_schema_json AS JSONB),
-                        CAST(:allowed_actions_json AS JSONB), CAST(:runtime_state_json AS JSONB),
-                        CAST(:metadata_json AS JSONB)
-                    )
-                    RETURNING *
-                    """
-                ),
-                {
-                    "strategy_run_id": strategy_run_id,
-                    "token_id": token.token_id,
-                    "template_id": payload.template_id,
-                    "account_scope": payload.account_scope,
-                    "execution_mode": payload.execution_mode,
-                    "summary_fields_json": _json_dumps(payload.summary_fields),
-                    "risk_schema_json": _json_dumps(payload.risk_schema),
-                    "allowed_actions_json": _json_dumps(payload.allowed_actions),
-                    "runtime_state_json": _json_dumps(payload.runtime_state),
-                    "metadata_json": _json_dumps(payload.metadata),
-                },
-            ).fetchone()
-            db.commit()
-            return self._run_view(row)
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def _get_run_sync(self, strategy_run_id: str) -> Optional[Dict[str, Any]]:
         db = self.session_factory()
@@ -687,19 +743,97 @@ class SqlAlchemyAlgoWorkerRepository:
                     SELECT
                         r.*,
                         t.name AS worker_name,
-                        t.last_heartbeat_at AS token_last_heartbeat_at,
+                        (j.handoff_at IS NOT NULL AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                         AND j.capabilities_snapshot -> 'capabilities' ->> 'trade' = 'true'
+                         AND j.execution_mode IN ('paper', 'live')) AS interval_protection,
+                        CASE WHEN j.completion_state = 'exited' AND j.exit_code = 0
+                                  AND j.process_cleanup_state = 'confirmed' AND r.worker_session_nonce IS NULL
+                                  AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                             THEN NULL ELSE t.last_heartbeat_at END AS token_last_heartbeat_at,
                         t.heartbeat_json
                     FROM public.algo_worker_runs r
                     LEFT JOIN public.algo_worker_tokens t ON t.token_id = r.token_id
+                    LEFT JOIN public.strategy_jobs j
+                      ON j.id = r.runtime_state_json -> 'hosted' ->> 'job_id'
+                     AND j.run_id = r.strategy_run_id
                     WHERE r.status IN ('open', 'exiting')
-                      AND COALESCE((r.runtime_state_json -> 'backend_protection' ->> 'enabled')::BOOLEAN, FALSE) = TRUE
+                      AND (
+                        (j.handoff_at IS NOT NULL AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                         AND j.capabilities_snapshot -> 'capabilities' ->> 'trade' = 'true'
+                         AND j.execution_mode IN ('paper', 'live'))
+                        OR ((j.handoff_at IS NOT NULL OR r.runtime_state_json -> 'hosted' ->> 'slot_expires_at' IS NULL)
+                            AND COALESCE((r.runtime_state_json -> 'backend_protection' ->> 'enabled')::BOOLEAN, FALSE))
+                      )
                     ORDER BY COALESCE(r.updated_at, r.created_at) ASC
                     """
                 )
             ).fetchall()
-            return [self._run_view_with_worker(row) for row in rows]
+            result = []
+            for row in rows:
+                run = self._run_view_with_worker(row)
+                if row._mapping["interval_protection"]:
+                    run["runtime_state"]["interval_protection"] = True
+                result.append(run)
+            return result
         finally:
             db.close()
+
+    def _list_protection_owners_sync(self) -> List[Dict[str, Any]]:
+        """Active protection owners as run views, for the protection loop (B2.4 S2a).
+
+        The owner row - not ``algo_worker_runs.status`` - is what keeps an option
+        structure protected, so this read carries NO status predicate: a
+        structure whose worker run has closed is still evaluated until the option
+        run itself reaches a terminal status and releases the row. The owner
+        identity is attached as ``protection_owner`` so the loop can attribute
+        the action it takes (and mirror it back) onto the structure that owns it.
+        """
+
+        from backend.options.protection.ownership import OptionProtectionOwnerStore
+
+        with self.session_factory() as db:
+            rows = OptionProtectionOwnerStore(session_factory=self.session_factory).list_protection_owners(db=db)
+            # The originating entry receipt survives protection owner handovers.
+            # Worker-submitted params alone cannot enable a backend expiry exit.
+            one_off_runs = set(db.execute(text("""
+                SELECT b.option_run_id
+                FROM public.strategy_plan_option_runs b
+                JOIN public.strategy_plans p ON p.plan_id = b.plan_id
+                JOIN public.strategy_idea_launches l ON l.job_id = p.job_id AND l.setup_id = b.strategy_id
+                WHERE b.phase = 'entry' AND b.option_run_id = ANY(:runs)
+            """), {"runs": [row["option_run_id"] for row in rows]}).scalars()) if rows else set()
+            # A tick can wake every protected structure. Fetch their current
+            # run states together, including closed workers with active owners.
+            owner_ids = {str(row["owner_run_id"]) for row in rows if row.get("owner_run_id")}
+            workers = {
+                str(worker.strategy_run_id): self._run_view(worker)
+                for worker in db.execute(text("""
+                    SELECT * FROM public.algo_worker_runs WHERE strategy_run_id = ANY(:ids)
+                """), {"ids": list(owner_ids)})
+            } if owner_ids else {}
+        views: List[Dict[str, Any]] = []
+        for row in rows:
+            owner_run_id = str(row.get("owner_run_id") or "")
+            if not owner_run_id:
+                # ``ck_opo_owner_present`` makes this unreachable for an active
+                # row: a row that disagrees with it is not attributable.
+                continue
+            run = workers.get(owner_run_id)
+            if run is None:
+                continue
+            view = dict(run)
+            view["protection_owner"] = {
+                "option_run_id": str(row.get("option_run_id") or ""),
+                "owner_run_id": owner_run_id,
+                "owner_epoch": int(row.get("owner_epoch") or 0),
+                "action_state": str(row.get("action_state") or "none"),
+                "policy_version": row.get("policy_version"),
+                "policy": dict(row.get("policy") or {}),
+                "option_run_status": row.get("option_run_status"),
+                "builder_one_off": row["option_run_id"] in one_off_runs,
+            }
+            views.append(view)
+        return views
 
     def _update_run_risk_sync(self, strategy_run_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         run = self._get_run_sync(strategy_run_id)
@@ -708,7 +842,6 @@ class SqlAlchemyAlgoWorkerRepository:
         state = dict(run.get("runtime_state") or {})
         risk = dict(state.get("risk") or {})
         risk.update(patch)
-        state["risk"] = risk
 
         risk_schema = []
         for field in list(run.get("risk_schema") or []):
@@ -723,7 +856,7 @@ class SqlAlchemyAlgoWorkerRepository:
                 text(
                     """
                     UPDATE public.algo_worker_runs
-                    SET runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                    SET runtime_state_json = jsonb_set(runtime_state_json, '{risk}', CAST(:risk_json AS JSONB)),
                         risk_schema_json = CAST(:risk_schema_json AS JSONB),
                         updated_at = NOW()
                     WHERE strategy_run_id = :strategy_run_id
@@ -732,7 +865,7 @@ class SqlAlchemyAlgoWorkerRepository:
                 ),
                 {
                     "strategy_run_id": strategy_run_id,
-                    "runtime_state_json": _json_dumps(state),
+                    "risk_json": _json_dumps(risk),
                     "risk_schema_json": _json_dumps(risk_schema),
                 },
             ).fetchone()
@@ -744,13 +877,13 @@ class SqlAlchemyAlgoWorkerRepository:
         finally:
             db.close()
 
-    def _update_run_status_sync(self, strategy_run_id: str, status: str, state_patch: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        run = self._get_run_sync(strategy_run_id)
-        if run is None:
-            return None
-        state = dict(run.get("runtime_state") or {})
-        if state_patch:
-            state.update(state_patch)
+    def _update_run_status_sync(
+        self, strategy_run_id: str, status: str, state_patch: Optional[Dict[str, Any]] = None,
+        expected_live_exit: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        patch = dict(state_patch or {})
+        if expected_live_exit is None:
+            patch.pop("live_exit", None)
         db = self.session_factory()
         try:
             row = db.execute(
@@ -758,17 +891,24 @@ class SqlAlchemyAlgoWorkerRepository:
                     """
                     UPDATE public.algo_worker_runs
                     SET status = :status,
-                        runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                        runtime_state_json = runtime_state_json || CAST(:state_patch AS JSONB),
                         updated_at = NOW(),
                         closed_at = CASE WHEN :status = 'closed' THEN NOW() ELSE closed_at END
                     WHERE strategy_run_id = :strategy_run_id
+                      AND (CAST(:expected AS JSONB) IS NULL OR (
+                          status IN ('open', 'paused', 'exiting')
+                          AND COALESCE(runtime_state_json -> 'live_exit', '{}'::jsonb) = CAST(:expected AS JSONB)
+                      ))
                     RETURNING *
                     """
                 ),
-                {"strategy_run_id": strategy_run_id, "status": status, "runtime_state_json": _json_dumps(state)},
+                {
+                    "strategy_run_id": strategy_run_id, "status": status, "state_patch": _json_dumps(patch),
+                    "expected": _json_dumps(expected_live_exit) if expected_live_exit is not None else None,
+                },
             ).fetchone()
             db.commit()
-            return self._run_view(row)
+            return self._run_view(row) if row is not None else None
         except Exception:
             db.rollback()
             raise
@@ -943,7 +1083,10 @@ class SqlAlchemyAlgoWorkerRepository:
                 text(
                     """
                     UPDATE public.algo_worker_runs
-                    SET runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                    SET runtime_state_json = (CAST(:runtime_state_json AS JSONB) - 'live_exit')
+                            || CASE WHEN runtime_state_json ? 'live_exit'
+                                    THEN jsonb_build_object('live_exit', runtime_state_json -> 'live_exit')
+                                    ELSE '{}'::jsonb END,
                         updated_at = NOW()
                     WHERE strategy_run_id = :strategy_run_id
                     RETURNING *
@@ -969,9 +1112,17 @@ class SqlAlchemyAlgoWorkerRepository:
         expected_triggered_rule: Optional[str] = None,
         expected_exit_claim_id: Optional[str] = None,
         timeline_events: Optional[List[Dict[str, Any]]] = None,
+        owner_policy_writer: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         db = self.session_factory()
         try:
+            interval_scope = None
+            if protection_state.get("interval_exit") and protection_state.get("exit_claim_id"):
+                from backend.strategies.interval_protection import fence_jobs, lock_strategy, worker_still_stale
+
+                interval_scope = lock_strategy(db, strategy_run_id)
+                if interval_scope is None:
+                    return None
             row = db.execute(
                 text(
                     """
@@ -990,6 +1141,10 @@ class SqlAlchemyAlgoWorkerRepository:
             run_payload = self._run_view(row)
             runtime_state = dict(run_payload.get("runtime_state") or {})
             current_state = dict(runtime_state.get("backend_protection_state") or {})
+            if (interval_scope or runtime_state.get("interval_protection") or runtime_state.get("interval_protection_released")) and (
+                run_payload["status"] not in ("open", "exiting")
+            ):
+                return None
 
             if expected_generation is not None and _to_int(current_state.get("generation"), default=0) != _to_int(expected_generation, default=0):
                 db.rollback()
@@ -1001,15 +1156,28 @@ class SqlAlchemyAlgoWorkerRepository:
                 db.rollback()
                 return None
 
+            if (interval_scope and not current_state.get("exit_claim_id")
+                    and protection_state.get("triggered_rule") == "worker_stale"
+                    and not worker_still_stale(interval_scope, run_payload, protection_state)):
+                return None
             if protection is not None:
                 runtime_state["backend_protection"] = dict(protection)
+            if runtime_state.get("interval_protection"):
+                from backend.strategies.interval_protection import preserve_extrema
+
+                protection_state = preserve_extrema(current_state, protection_state)
             runtime_state["backend_protection_state"] = dict(protection_state)
+            if interval_scope and not current_state.get("exit_claim_id"):
+                fence_jobs(db, interval_scope)
+            interval_closed = bool(interval_scope and protection_state.get("exit_submitted"))
 
             updated = db.execute(
                 text(
                     """
                     UPDATE public.algo_worker_runs
                     SET runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                        status = CASE WHEN :interval_closed THEN 'closed' ELSE status END,
+                        closed_at = CASE WHEN :interval_closed THEN NOW() ELSE closed_at END,
                         updated_at = NOW()
                     WHERE strategy_run_id = :strategy_run_id
                     RETURNING *
@@ -1018,11 +1186,17 @@ class SqlAlchemyAlgoWorkerRepository:
                 {
                     "strategy_run_id": strategy_run_id,
                     "runtime_state_json": _json_dumps(runtime_state),
+                    "interval_closed": interval_closed,
                 },
             ).fetchone()
             if updated is None:
                 db.rollback()
                 return None
+
+            if owner_policy_writer is not None:
+                # The owner CAS joins this transaction. A refusal here rolls the
+                # run config and timeline rows back before anything is visible.
+                owner_policy_writer(db)
 
             committed_events: List[Dict[str, Any]] = []
             for timeline_event in list(timeline_events or []):
@@ -1052,6 +1226,28 @@ class SqlAlchemyAlgoWorkerRepository:
             raise
         finally:
             db.close()
+
+    def _update_run_backend_protection_with_owner_policy_sync(
+        self,
+        strategy_run_id: str,
+        protection: Dict[str, Any],
+        protection_state: Dict[str, Any],
+        expected_generation: Optional[int] = None,
+        expected_triggered_rule: Optional[str] = None,
+        expected_exit_claim_id: Optional[str] = None,
+        timeline_events: Optional[List[Dict[str, Any]]] = None,
+        owner_policy_writer: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return self._persist_backend_protection_change_sync(
+            strategy_run_id=strategy_run_id,
+            protection=protection,
+            protection_state=protection_state,
+            expected_generation=expected_generation,
+            expected_triggered_rule=expected_triggered_rule,
+            expected_exit_claim_id=expected_exit_claim_id,
+            timeline_events=timeline_events,
+            owner_policy_writer=owner_policy_writer,
+        )
 
     def _update_run_backend_protection_with_events_sync(
         self,
@@ -1442,6 +1638,53 @@ class SqlAlchemyAlgoWorkerRepository:
                 "broker_order_ids": broker_order_ids,
                 "client_order_refs": client_order_refs,
             }
+        finally:
+            db.close()
+
+    def _get_live_order_ownership_sync(self, account_id: str, broker_order_id: str) -> Dict[str, Any]:
+        db = self.session_factory()
+        try:
+            link_owners = {
+                str(row[0] or "")
+                for row in db.execute(
+                    text(
+                        """
+                        SELECT DISTINCT strategy_run_id
+                        FROM public.worker_live_execution_links
+                        WHERE account_id = :account_id
+                          AND broker_order_id = :broker_order_id
+                        """
+                    ),
+                    {"account_id": account_id, "broker_order_id": broker_order_id},
+                ).fetchall()
+                if str(row[0] or "")
+            }
+            intent_owners = {
+                str(row[0] or "")
+                for row in db.execute(
+                    text(
+                        """
+                        SELECT DISTINCT strategy_run_id
+                        FROM public.live_order_intents
+                        WHERE account_id = :account_id
+                          AND broker_order_id = :broker_order_id
+                        """
+                    ),
+                    {"account_id": account_id, "broker_order_id": broker_order_id},
+                ).fetchall()
+                if str(row[0] or "")
+            }
+            if len(link_owners) > 1 or len(intent_owners) > 1:
+                return {"status": "conflict", "strategy_run_id": None, "source": None}
+            link_owner = next(iter(link_owners), None)
+            intent_owner = next(iter(intent_owners), None)
+            if link_owner is not None and intent_owner is not None and link_owner != intent_owner:
+                return {"status": "conflict", "strategy_run_id": None, "source": None}
+            if link_owner is not None:
+                return {"status": "owned", "strategy_run_id": link_owner, "source": "link"}
+            if intent_owner is not None:
+                return {"status": "owned", "strategy_run_id": intent_owner, "source": "intent"}
+            return {"status": "unowned", "strategy_run_id": None, "source": None}
         finally:
             db.close()
 

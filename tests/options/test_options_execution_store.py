@@ -10,8 +10,18 @@ def _create_request(product: Literal["MIS", "NRML"] = "MIS") -> OptionRunCreateR
         strategy_name="bull_call_spread",
         product=product,
         legs=[
-            {"leg_id": "buy_1", "transaction_type": "BUY", "quantity": 75},
-            {"leg_id": "sell_1", "transaction_type": "SELL", "quantity": 75},
+            {
+                "leg_id": "buy_1",
+                "tradingsymbol": "NIFTY26OCT25000CE",
+                "transaction_type": "BUY",
+                "quantity": 75,
+            },
+            {
+                "leg_id": "sell_1",
+                "tradingsymbol": "NIFTY26OCT26000CE",
+                "transaction_type": "SELL",
+                "quantity": 75,
+            },
         ],
         protection={"stoploss_pct": 20},
         metadata={"source": "test"},
@@ -28,8 +38,26 @@ def test_create_run_persists_canonical_state_with_product_and_defaults():
     assert run.product == "MIS"
     assert run.status == "created"
     assert run.legs == [
-        {"leg_id": "buy_1", "transaction_type": "BUY", "quantity": 75},
-        {"leg_id": "sell_1", "transaction_type": "SELL", "quantity": 75},
+        {
+            "leg_id": "buy_1",
+            "tradingsymbol": "NIFTY26OCT25000CE",
+            "transaction_type": "BUY",
+            "quantity": 75,
+            "exchange": "NFO",
+            "product": "MIS",
+            "order_type": "MARKET",
+            "metadata": {},
+        },
+        {
+            "leg_id": "sell_1",
+            "tradingsymbol": "NIFTY26OCT26000CE",
+            "transaction_type": "SELL",
+            "quantity": 75,
+            "exchange": "NFO",
+            "product": "MIS",
+            "order_type": "MARKET",
+            "metadata": {},
+        },
     ]
     assert run.protection == {"stoploss_pct": 20}
     assert run.metadata == {"source": "test"}
@@ -73,10 +101,7 @@ def test_list_get_save_roundtrip():
     assert saved.status == "entry_previewed"
     assert saved.metadata["reviewed"] is True
 
-    runs = store.list_runs()
-    assert len(runs) == 1
-    assert runs[0].strategy_run_id == run.strategy_run_id
-    assert runs[0].status == "entry_previewed"
+    assert store.get_run(run.strategy_run_id).status == "entry_previewed"
 
 
 def test_missing_run_lookup_has_clear_failure_message():
@@ -95,10 +120,11 @@ def test_get_run_rejects_empty_id_with_value_error():
 
 def test_reset_clears_store_and_resets_counter():
     store = OptionRunStore()
-    store.create_run(_create_request())
+    original = store.create_run(_create_request())
     store.reset()
 
-    assert store.list_runs() == []
+    with pytest.raises(KeyError, match="Option run not found"):
+        store.get_run(original.strategy_run_id)
 
     run = store.create_run(_create_request())
     assert run.strategy_run_id == "opt_run_000001"

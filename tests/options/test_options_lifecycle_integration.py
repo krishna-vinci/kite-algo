@@ -3,11 +3,9 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.options.api.execution_router import router as execution_router
 from backend.options.api.market_router import get_options_session_manager, router as market_router
-from backend.options.api.protection_router import router as protection_router
-from backend.options.api.strategy_router import router as strategy_router
-from backend.options.execution.store import OptionRunStore, get_option_run_store
+from backend.options.execution.store import OptionRunStore
+from tests.options.test_options_execution_routes import OPTIONS, _client as _worker_client
 
 
 class _FakeInstrumentRepo:
@@ -130,14 +128,9 @@ def _build_snapshot() -> dict:
 def _client() -> tuple[TestClient, OptionRunStore]:
     app = FastAPI()
     app.include_router(market_router)
-    app.include_router(strategy_router)
-    app.include_router(execution_router)
-    app.include_router(protection_router)
 
-    store = OptionRunStore()
-    app.dependency_overrides[get_option_run_store] = lambda: store
     app.dependency_overrides[get_options_session_manager] = lambda: _FakeOptionsSessionManager(_build_snapshot())
-    return TestClient(app), store
+    return _worker_client(app)
 
 
 def _create_run(client: TestClient, *, product: str = "MIS", protection: dict | None = None) -> str:
@@ -161,7 +154,7 @@ def _create_run(client: TestClient, *, product: str = "MIS", protection: dict | 
     }
     if protection is not None:
         payload["protection"] = protection
-    response = client.post("/api/options/runs", json=payload)
+    response = client.post(f"{OPTIONS}/runs", json=payload)
     assert response.status_code == 200
     return response.json()["strategy_run_id"]
 
@@ -170,7 +163,7 @@ def test_market_to_strategy_to_run_to_preview_entry_integration():
     client, _ = _client()
 
     mini_chain = client.get(
-        "/api/options/underlyings/NIFTY/mini-chain",
+        f"{OPTIONS}/underlyings/NIFTY/mini-chain",
         params={"expiry": "nearest", "window": 1},
     )
     assert mini_chain.status_code == 200
@@ -180,7 +173,7 @@ def test_market_to_strategy_to_run_to_preview_entry_integration():
     assert len(mini_body["contracts"]) == 3
     ce_atm = mini_body["contracts"][1]["ce"]
 
-    greeks = client.get("/api/options/underlyings/NIFTY/greeks", params={"expiry": "nearest"})
+    greeks = client.get(f"{OPTIONS}/underlyings/NIFTY/greeks", params={"expiry": "nearest"})
     assert greeks.status_code == 200
     greeks_body = greeks.json()
     assert greeks_body["underlying"] == "NIFTY"
@@ -189,7 +182,7 @@ def test_market_to_strategy_to_run_to_preview_entry_integration():
     assert greeks_body["greeks_source"] == "synthetic_forward_black76"
 
     preview = client.post(
-        "/api/options/strategies/preview",
+        f"{OPTIONS}/strategies/preview",
         json={
             "underlying": "NIFTY",
             "template_id": "bull_call_spread",
@@ -213,17 +206,17 @@ def test_market_to_strategy_to_run_to_preview_entry_integration():
     assert preview.json()["strategy"]["inferred_family"] == "directional"
 
     missing_product = client.post(
-        "/api/options/runs",
+        f"{OPTIONS}/runs",
         json={"strategy_name": "bull_call_spread", "legs": []},
     )
     assert missing_product.status_code == 422
 
     strategy_run_id = _create_run(client, product="MIS")
-    run = client.get(f"/api/options/runs/{strategy_run_id}")
+    run = client.get(f"{OPTIONS}/runs/{strategy_run_id}/state")
     assert run.status_code == 200
-    assert run.json()["product"] == "MIS"
+    assert run.json()["state"]["product"] == "MIS"
 
-    entry_preview = client.post(f"/api/options/runs/{strategy_run_id}/preview-entry", json={})
+    entry_preview = client.post(f"{OPTIONS}/runs/{strategy_run_id}/preview-entry", json={})
     assert entry_preview.status_code == 200
     entry_body = entry_preview.json()
     assert entry_body["product"] == "MIS"
@@ -235,11 +228,11 @@ def test_entry_partial_cleanup_integration_reflects_state_facts():
     client, _ = _client()
     strategy_run_id = _create_run(client)
 
-    preview = client.post(f"/api/options/runs/{strategy_run_id}/preview-entry", json={})
+    preview = client.post(f"{OPTIONS}/runs/{strategy_run_id}/preview-entry", json={})
     assert preview.status_code == 200
 
     enter = client.post(
-        f"/api/options/runs/{strategy_run_id}/enter",
+        f"{OPTIONS}/runs/{strategy_run_id}/enter",
         json={
             "order_results": [
                 {"leg_id": "buy_1", "status": "filled"},
@@ -263,7 +256,7 @@ def test_entry_partial_cleanup_integration_reflects_state_facts():
     assert enter_body["completed_legs"] == ["buy_1"]
     assert enter_body["failed_legs"] == ["sell_1"]
 
-    state = client.get(f"/api/options/runs/{strategy_run_id}/state")
+    state = client.get(f"{OPTIONS}/runs/{strategy_run_id}/state")
     assert state.status_code == 200
     state_body = state.json()["state"]
     assert state_body["status"] == "cleanup_required"
@@ -272,29 +265,27 @@ def test_entry_partial_cleanup_integration_reflects_state_facts():
 
 
 def test_preview_exit_and_exit_integration_full_fill_to_exited():
-    client, _ = _client()
+    client, store = _client()
     strategy_run_id = _create_run(client, product="NRML")
 
-    assert client.post(f"/api/options/runs/{strategy_run_id}/preview-entry", json={}).status_code == 200
-    enter = client.post(f"/api/options/runs/{strategy_run_id}/enter", json={})
+    assert client.post(f"{OPTIONS}/runs/{strategy_run_id}/preview-entry", json={}).status_code == 200
+    enter = client.post(f"{OPTIONS}/runs/{strategy_run_id}/enter", json={})
     assert enter.status_code == 200
     assert enter.json()["status"] == "entered"
 
-    exit_preview = client.post(f"/api/options/runs/{strategy_run_id}/preview-exit", json={})
+    exit_preview = client.post(f"{OPTIONS}/runs/{strategy_run_id}/preview-exit", json={})
     assert exit_preview.status_code == 200
     assert exit_preview.json()["strategy_run_id"] == strategy_run_id
 
-    exit_response = client.post(f"/api/options/runs/{strategy_run_id}/exit", json={})
+    exit_response = client.post(f"{OPTIONS}/runs/{strategy_run_id}/exit", json={})
     assert exit_response.status_code == 200
     assert exit_response.json()["status"] == "exited"
 
-    state = client.get(f"/api/options/runs/{strategy_run_id}/state")
-    orders = client.get(f"/api/options/runs/{strategy_run_id}/orders")
-    trades = client.get(f"/api/options/runs/{strategy_run_id}/trades")
+    state = client.get(f"{OPTIONS}/runs/{strategy_run_id}/state")
     assert state.status_code == 200
     assert state.json()["state"]["status"] == "exited"
-    assert orders.status_code == 200 and len(orders.json()["orders"]) >= 4
-    assert trades.status_code == 200 and len(trades.json()["trades"]) >= 4
+    assert len(store.get_run(strategy_run_id).orders) >= 4
+    assert len(store.get_run(strategy_run_id).trades) >= 4
 
 
 def test_protection_triggered_grouped_exit_uses_run_product_and_open_legs_only():
@@ -314,9 +305,9 @@ def test_protection_triggered_grouped_exit_uses_run_product_and_open_legs_only()
         },
     )
 
-    assert client.post(f"/api/options/runs/{strategy_run_id}/preview-entry", json={}).status_code == 200
+    assert client.post(f"{OPTIONS}/runs/{strategy_run_id}/preview-entry", json={}).status_code == 200
     enter = client.post(
-        f"/api/options/runs/{strategy_run_id}/enter",
+        f"{OPTIONS}/runs/{strategy_run_id}/enter",
         json={
             "order_results": [
                 {"leg_id": "buy_1", "status": "filled"},
@@ -336,7 +327,7 @@ def test_protection_triggered_grouped_exit_uses_run_product_and_open_legs_only()
     assert enter.status_code == 200
     assert enter.json()["status"] == "partial_entry"
 
-    protection_state = client.get(f"/api/options/runs/{strategy_run_id}/protection/state")
+    protection_state = client.get(f"{OPTIONS}/runs/{strategy_run_id}/protection/state")
     assert protection_state.status_code == 200
     state_body = protection_state.json()
     assert state_body["triggered"] is True
@@ -347,7 +338,7 @@ def test_protection_triggered_grouped_exit_uses_run_product_and_open_legs_only()
     assert state_body["recommended_exit_orders"][0]["market_protection"] == -1
 
     replay = client.post(
-        f"/api/options/runs/{strategy_run_id}/protection/replay",
+        f"{OPTIONS}/runs/{strategy_run_id}/protection/replay",
         json={"metric_snapshots": [{"open_quantity": 0}, {"open_quantity": 2}]},
     )
     assert replay.status_code == 200

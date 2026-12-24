@@ -19,8 +19,8 @@ type ModeToggleProps = {
 // ---------------------------------------------------------------------------
 
 const MODES: { value: WorkspaceMode; label: string }[] = [
-  { value: "live", label: "Live" },
-  { value: "paper", label: "Paper" },
+  { value: "live", label: "Real money" },
+  { value: "paper", label: "Practice" },
 ];
 
 /**
@@ -52,7 +52,7 @@ export function ModeToggle({ value, onValueChange, disabled = false, className }
         <ToggleGroupItem
           key={mode.value}
           value={mode.value}
-          aria-label={`${mode.label} mode`}
+          aria-label={mode.label}
         >
           {mode.label}
         </ToggleGroupItem>

@@ -20,9 +20,9 @@ class StrategyFamily(str, Enum):
 
 
 class MetricKind(str, Enum):
-    INDEX_PRICE = "index_price"
-    COMBINED_PREMIUM_POINTS = "combined_premium_points"
-    BASKET_MTM_RUPEES = "basket_mtm_rupees"
+    INDEX_LTP = "index_ltp"
+    COMBINED_PREMIUM = "combined_premium"
+    STRATEGY_MTM = "strategy_mtm"
 
 
 class RuleRole(str, Enum):
@@ -87,6 +87,17 @@ class StrategyProtectionPreferences(BaseModel):
     combined_premium_stoploss: Optional[float] = None
     basket_mtm_target: Optional[float] = None
     basket_mtm_stoploss: Optional[float] = None
+    # Percent forms: a share of the entry combined premium, turned into points
+    # by the compiler. The points form wins when both are present.
+    combined_premium_target_pct: Optional[float] = None
+    combined_premium_stoploss_pct: Optional[float] = None
+    # Trailing stop on strategy MTM (rupees): arms at ``activate_at``, then exits
+    # when MTM falls ``trail_by`` below the best value seen.
+    trailing_metric: Literal["strategy_mtm"] = "strategy_mtm"
+    trailing_activate_at: Optional[float] = None
+    trailing_trail_by: Optional[float] = None
+    # Input keys the caller switched off, so no default fills them back in.
+    disabled_inputs: List[str] = Field(default_factory=list)
 
     @classmethod
     def from_payload(cls, payload: Optional[Dict[str, Any]]) -> "StrategyProtectionPreferences":
@@ -124,6 +135,10 @@ class NormalizedRule(BaseModel):
     threshold: float
     required: bool = False
     source: Literal["backend_default", "backend_required", "user_input"]
+    # Trailing stop only: ``threshold`` repeats ``activate_at`` so the rule keeps
+    # the generic shape.
+    activate_at: Optional[float] = None
+    trail_by: Optional[float] = None
 
 
 class RuntimeManagedOptionStrategyConfig(BaseModel):
@@ -161,8 +176,8 @@ class CanonicalOptionStrategyPreview(BaseModel):
         default_factory=lambda: [
             RuleRole.EMERGENCY_GUARD,
             RuleRole.HARD_STOP,
-            RuleRole.PROFIT_TARGET,
             RuleRole.TRAILING_STOP,
+            RuleRole.PROFIT_TARGET,
         ]
     )
     inputs: Dict[str, RuleInputDescriptor] = Field(default_factory=dict)

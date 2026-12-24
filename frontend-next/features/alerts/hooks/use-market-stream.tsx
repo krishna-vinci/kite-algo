@@ -59,13 +59,21 @@ const StreamContext = createContext<AlertsMarketStream | null>(null);
 
 export function AlertsMarketStreamProvider({
   scope,
+  stream: injected,
   children,
 }: {
   scope: string | null;
+  /** For tests: a stream built over a fake socket. */
+  stream?: AlertsMarketStream;
   children: ReactNode;
 }) {
-  const stream = useMemo(() => streamFor(scope), [scope]);
+  const stream = useMemo(() => injected ?? streamFor(scope), [injected, scope]);
   return <StreamContext.Provider value={stream}>{children}</StreamContext.Provider>;
+}
+
+/** The stream when a provider is above, otherwise null: pages that can run without live prices use this. */
+export function useOptionalMarketStream(): AlertsMarketStream | null {
+  return useContext(StreamContext);
 }
 
 function useStream(): AlertsMarketStream {
@@ -107,39 +115,6 @@ export function useMarketQuote(key: string | null | undefined): {
   }, [stream, key]);
 
   return { quote: stream.getQuote(key) ?? snapshot, status };
-}
-
-/** Live quotes for a bounded set of instruments (detail page member list). */
-export function useMarketQuotes(keys: string[]): Record<string, MarketQuote | undefined> {
-  const stream = useStream();
-  const joined = keys.join(",");
-  const [quotes, setQuotes] = useState<Record<string, MarketQuote | undefined>>({});
-
-  useEffect(() => {
-    const list = joined ? joined.split(",") : [];
-    const refresh = () => {
-      const next: Record<string, MarketQuote | undefined> = {};
-      for (const key of list) next[key] = stream.getQuote(key);
-      setQuotes(next);
-    };
-    const unregister = list.map((key) => stream.register(key));
-    const off = list.map((key) => stream.subscribeQuote(key, refresh));
-    const offStatus = stream.subscribeStatus(refresh);
-    return () => {
-      off.forEach((fn) => fn());
-      offStatus();
-      unregister.forEach((fn) => fn());
-    };
-  }, [stream, joined]);
-
-  return quotes;
-}
-
-export function useMarketStreamStatus(): StreamStatus {
-  const stream = useStream();
-  const [status, setStatus] = useState<StreamStatus>(() => stream.getStatus());
-  useEffect(() => stream.subscribeStatus(setStatus), [stream]);
-  return status;
 }
 
 /**
@@ -195,10 +170,10 @@ export function presentQuote(
   if (status.state === "reconnecting" || status.state === "connecting") {
     // We cannot know the price is still live while the socket is down, whatever
     // the last frame said.
-    return { label: "RECONNECTING", tone: "warning", price, fresh: false };
+    return { label: "Reconnecting", tone: "warning", price, fresh: false };
   }
   if (status.state === "closed" || status.state === "idle") {
-    return { label: quote ? "STALE" : "NO DATA", tone: "neutral", price, fresh: false };
+    return { label: quote ? "Old price" : "No price", tone: "neutral", price, fresh: false };
   }
   const label = (quote?.freshness ?? "NO DATA") as QuoteFreshness;
   const toneByLabel: Record<QuoteFreshness, Presentation["tone"]> = {
@@ -208,5 +183,12 @@ export function presentQuote(
     "MARKET CLOSED": "neutral",
     "NO DATA": "neutral",
   };
-  return { label, tone: toneByLabel[label], price, fresh: label === "LIVE" };
+  const words: Record<QuoteFreshness, string> = {
+    LIVE: "Live",
+    DELAYED: "Delayed",
+    STALE: "Old price",
+    "MARKET CLOSED": "Market closed",
+    "NO DATA": "No price",
+  };
+  return { label: words[label], tone: toneByLabel[label], price, fresh: label === "LIVE" };
 }

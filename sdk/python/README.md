@@ -4,17 +4,264 @@ Kite Algo is a self-hosted algorithmic trading platform for Zerodha/Kite workflo
 
 **The contract:** strategy code owns decisions. Kite Algo owns execution, attribution, grouped accounting, protection state, and journal-visible truth.
 
+## Write a strategy on your PC
+
+Python 3.9+ with the base package supports authoring, static checks and exporting a file for review. It needs no broker login. Start in an empty directory.
+
+```sh
+python -m pip install kite-algo-worker==0.15.1
+kite-algo status --target hosted --json
+kite-algo init etf --skills
+kite-algo validate strategy.py --target hosted
+kite-algo upload strategy.py --schema schema.json --trade
+```
+
+- **Choose a starter.** Use `etf` for a 50-session moving average, `portfolio` for monthly ranking of five stocks or `spread` for a finite NIFTY bull call spread. All three refuse live operation. Read the file and change the example settings before use. For the spread, also review `risk.json` and pass `--risk-policy risk.json` to upload. The portfolio needs a saved universe matching its names. On each monthly check it resolves that universe and verifies the revision.
+- **Understand the checks.** `status` reports the local SDK, operation signatures, report bounds and optional packages. Without fresh evidence, deployment support and grants remain unknown. Both status and validate accept `--profile profile.json` with target, target_id, checked_at (ISO timestamp), operations, permissions and packages. Use the app to confirm. Static checks cannot prove arbitrary Python safe or predict every runtime import. They do not execute the strategy.
+- **Review the file.** Despite its name, `upload` writes only `strategy.kite.json` locally. It includes the source, schema, permissions and version risk policy. It excludes local params and datasets. Check for credentials yourself even when the scanner passes. The SHA-256 digest detects changes and provides no proof of authorship. The trade flag requests a version capability. It does not grant execution authority.
+- **Save separately.** In a compatible app, open Strategies → New code strategy → Import from your computer. Check the source, settings and digest. Save to a new Practice setup and keep the version receipt. Nothing runs on save. A name conflict requires owner review. If a response is lost, look up the saved setup and version before retrying. Never duplicate a run to recover a receipt. Older apps can use their existing Python editor once their runner supports the imported helpers.
+- **Operate separately.** Copy the intended parameter values into the app. The ETF and portfolio use an NSE market session. Run the spread once on a fresh Practice setup. An external worker needs its own available machine. A hosted file needs only the dependencies already on the runner.
+- **Use a coding assistant if useful.** `--skills` copies four guides to this project's `.agents/skills`. No agent software or credentials are installed. Existing files are preserved. For new projects omit the flag when no copy is needed. The CLI also exposes Python functions in `kite_algo_worker.cli`.
+
+### Optional daily research on a separate machine
+
+```sh
+python -m pip install "kite-algo-worker[research]==0.15.1"
+kite-algo validate strategy.py --data bars.csv
+kite-algo backtest strategy.py --data bars.csv --params params.json --capital 10000 --output result.json
+```
+
+Only backtest executes your Python file. Run trusted code in an isolated environment without credentials. The SDK does not sandbox arbitrary Python. A CSV needs `session,symbol,open,close` and optionally volume. Use ISO session dates and exact symbols such as `NSE:NIFTYBEES`. Pass `--mapping columns.json` with a reviewed source-to-field map such as `{"date":"session","tradingsymbol":"symbol"}`. Parquet reads use PyArrow. A Quant ML India root uses `raw/cash_prices.parquet` and strips the NSE prefix for lookup. Use a bounded `--start` and `--end` and include enough warm-up history. The NIFTY 500 cash roster may lack the ETF.
+
+The daily runner calls the same `targets(inputs)` as the starter. It reads confirmed closes and attempts whole units at the next observed open. The monthly example uses the first observed close of each month. Missing prices, a changing roster, corporate actions and publication times need separate verification. Prices need consistent adjustments. Gross-only is the default. Supply a reviewed `--fees fees.json` object with buy_bps, sell_bps, buy_fixed and sell_fixed as appropriate. The Python runner also accepts dated schedules. Sale proceeds normally become available after the fill session. Simulated outcomes cannot qualify Practice, prove live fills or establish options execution.
+
+Use `research.data.load_data` with a path or reader, `point_in_time` with dated effective and known-at evidence, `research.results.first_divergence` to explain changed results, and `research.experiments.walk_forward` for bounded comparisons. Each is under `kite_algo_worker`. Inspect the daily timeline, data fingerprint, trial count and limitations before comparing returns.
+
+## Hosted strategies
+
+[Create a strategy in the app](../../documents/code-strategies.md) to check a price, save your Python file and try it in Practice. No local SDK installation is needed for that walkthrough.
+
+A hosted strategy is one Python file with `def main(ctx)`. It reads market
+data and proposes targets. The platform checks the proposal, governs execution
+and tracks fills and protection. Enable the version's data and trade
+capabilities for the two paper examples below.
+Confirm the installed SDK and the hosted runner both provide the required helpers.
+
+```sh
+python -c 'from kite_algo_worker.hosted import ChildContext; from kite_algo_worker.practice import compare_replay; print(ChildContext.ready_book, compare_replay)'
+```
+
+| Need | Call |
+| --- | --- |
+| Parameters | `ctx.params` |
+| Market data | `ctx.quotes([...])`, `ctx.candles(instrument, interval, lookback)`, `ctx.option_chain("NIFTY")` |
+| One finite evaluation | `ctx.propose_and_execute_once(target_kind, payload)` builds the proposal from your hosted binding and requests execution of the frozen plan |
+| Running market session | `ctx.cadence(trigger)` drives durable callbacks. `ctx.request_decision_execution(decision)` requests a validated plan. |
+| Check execution | `ctx.wait_for_execution(request_id)` polls the request with a timeout. `ctx.owned_work()` reads the verified strategy book. |
+| Explain | `ctx.log_decision(decision_type="note", action="observe", summary="...")`, `ctx.progress("...")` |
+
+- **One paper options spread.** Use [`h1_paper_spread.py`](../../examples/hosted_platform/autonomy/h1_paper_spread.py) and its [parameter schema](../../examples/hosted_platform/autonomy/h1_paper_spread.schema.json) in a fresh paper setup. Use **Run now** with a finite job during the verified session and before its time exit. Set `enter_above` to your NIFTY entry level and optionally set `lots` (default 1) and `expiry` (default `next_week`). The version needs an options risk policy with `allowed_structure_families: ["vertical_spread"]`, `expiry_policy: ["exit_before_cutoff"]` and `naked_permitted: false`. The ready-made preview selects and prices a bull call spread. The server keeps its exits, including the example's 20% premium stop and time exit, after the worker finishes.
+- **One monthly paper ETF purchase.** Use [`monthly_etf.py`](../../examples/hosted_platform/autonomy/monthly_etf.py) and its [parameter schema](../../examples/hosted_platform/autonomy/monthly_etf.schema.json) in a paper NSE market-session schedule with **finite** jobs starting at the open. Set `units_per_month` to the number of NIFTYBEES units to add. It uses the first verified NSE session on or after the first of each month. The decision is due five minutes after the open with a 15-minute catch-up window. It requires a fresh quote and a known strategy book without pending work. The callback proposes the current owned CNC units plus the new units as an absolute target. A skipped purchase is logged. The example does not try again later in the month.
+
+Paper requests require owner approval by default. Set the spread's job duration
+to at least two minutes. Approve only while the child is waiting and before
+the time exit. Reject late approvals. The examples stop starting polls after
+90 seconds or sooner for the spread near its exit. In-flight HTTP calls retain
+their own timeout. A timeout does not cancel the request. Check the strategy
+book or option run for fills before retrying. Use the hosted paper runtime.
+Local replay does not cover the options preview or the ETF's custom clock reader.
+
+Raw order, bracket, GTT and exit calls on the client are restricted to external
+worker runs. The hosted API refuses them with `HOSTED_RAW_MUTATION_FORBIDDEN`.
+
+### Compare two versions offline
+
+From the checkout, use trusted strategy files only. Replay imports Python into
+your process. This example uses synthetic quotes and a temporary recording.
+It advances on recorded timestamps without waiting for the market clock.
+
+```sh
+export PYTHONPATH=sdk/python:.
+demo=$(mktemp -d)
+src=examples/hosted_platform/autonomy/recipes.py
+.venv/bin/python -m examples.hosted_platform.autonomy.demo opening_range --record "$demo/opening.ndjson"
+.venv/bin/python -m kite_algo_worker.practice "$src" "$demo/opening.ndjson" --compare "$src" --slippage-bps 5
+.venv/bin/python -m kite_algo_worker.practice "$src" "$demo/opening.ndjson" --fault worker --at 2
+```
+
+Replace the second `"$src"` with a new version to compare its decisions. Read
+`first_divergence`, `candidate.pending` and `candidate.blockers` first. The last
+command deliberately returns 1 because the worker stops at evaluation two.
+`network` and `reject` simulate an unavailable response and a refusal at the
+selected request. The original must pass integrity and coverage checks.
+Historical paper decisions bind their state and proposals. A changed version
+stops when the original observations can no longer support it. Simulated
+prices, costs and fills do not establish broker execution quality.
+
+### Rotate a small paper portfolio monthly
+
+1. Under the same owner, resolve a fixed NSE equity universe named `rotation-pool`.
+   Save [the scan](../../examples/hosted_platform/autonomy/monthly_rotation.scan.json)
+   as `quality-momentum`. Note its **workflow revision ID**.
+2. Create a screener universe named `rotation-ranked` with
+   `{"workflow":"quality-momentum"}` and no top-N cap. Enable the daily close
+   scan. Wait for a complete run and its resolved dependent universe.
+3. Use [the strategy](../../examples/hosted_platform/autonomy/monthly_rotation.py)
+   and [its parameter schema](../../examples/hosted_platform/autonomy/monthly_rotation.schema.json)
+   in a paper NSE market session with data and trading enabled and an existing
+   CNC allocation. Supply `workflow_revision_id`. Start at the open.
+
+On the first NSE session of the month the example targets 50% each in the
+two highest weekly returns among members with ROCE above 15%. The return
+uses the two preceding completed weeks. All other pool members get explicit
+zero targets, so inspect the proposed exits. Change the sample rules in code
+and the saved scan as needed and pin the new revision. A failed or unverified
+fundamentals check, changed pool, stale quote, missing exchange timestamp,
+unknown ownership or fewer than two qualifiers should leave the setup idle.
+Use a small pool with liquid stocks. The receipt shows request progress.
+Check actual fills in the run before assuming that the portfolio changed.
+
+### Four hosted triggers
+
+Use a bound paper market session with data and trade capabilities. Pick one
+`main` below and include this shared callback and imports in the same file.
+The callback records a count in session state without proposing trades.
+
+```python
+from kite_algo_worker.cadence import Lookback, Trigger
+
+symbol = "NSE:NIFTYBEES"
+
+def observe(inputs):
+    count = inputs["state"].get("count", 0) + 1
+    return {"next_state": {"count": count}, "proposal": None}
+```
+
+**Tick.** Observe ordered live ticks until the session cutoff. A feed gap
+without a reconstruction callback stops this example.
+
+```python
+def main(ctx):
+    ticks = ctx.cadence(Trigger(1, "received_tick", "NSE", instruments=(symbol,)))
+    for decision in ticks.stream(observe):
+        print(decision["status"])
+```
+
+**Timed.** Check a fresh quote every five minutes. The lookback loads
+completed bars and waits for a ready 20-bar moving average. A signal can
+read the indicator from `inputs["snapshot"]["series"][0]["indicator"]`.
+
+```python
+def main(ctx):
+    average = Lookback(symbol, "5minute", 20, indicator={"name": "sma", "period": 20})
+    timer = Trigger(1, "minutes", "NSE", every=5, source="latest_quote", instruments=(symbol,))
+    for decision in ctx.cadence(timer, lookbacks=[average]).run_clock(observe):
+        print(decision["status"])
+```
+
+**Calendar.** Count the first eligible session of each month. See the
+monthly ETF above for a quote-based target and an explicit catch-up window.
+
+```python
+def main(ctx):
+    monthly = Trigger(1, "monthly", "NSE", holiday="next", open_offset_seconds=300)
+    for decision in ctx.cadence(monthly).run_clock(observe):
+        print(decision["status"])
+```
+
+**Event.** Dispatch one fresh price event supplied in `ctx.params["event"]`.
+The producer supplies `kind` (`price`), a stable `producer` and `event_id`,
+and a timezone-aware `occurred_at`. This example needs an existing event
+source. It does not subscribe to a feed.
+
+```python
+def main(ctx):
+    events = ctx.cadence(Trigger(1, "event", "NSE", event_kind="price"))
+    print(events.dispatch(observe, data=ctx.params["event"])["status"])
+```
+
+Cadence derives trigger keys and filters duplicates. Keep callbacks pure
+so a retry can use the frozen snapshot and state. See the recovery steps
+below for an interrupted decision.
+
+### Entry and request checks
+
+- `ctx.positive_int("lots", default=1)` and `ctx.positive_number("enter_above")`
+  validate setup values. Both reject booleans.
+- `ctx.entry_deadline("NFO", exit_by="15:10", close_buffer_seconds=300)`
+  returns the earlier verified cutoff or chosen IST time during the entry
+  window. Otherwise it prints the reason and returns `None`.
+- `ctx.ready_book()` returns the book only for known ownership without
+  pending work. Pass `require_fresh=True` to exclude positions with open
+  quantities, unresolved rows and any option run, including a prior exit.
+- `ctx.owned_cnc_quote(symbol)` returns an EQ quote with verified long
+  units, including zero on a known flat book. A failed check returns
+  `None`. Use a latest-quote cadence for freshness. `cnc_target(quote, quantity)`
+  builds an absolute proposal from the frozen input.
+- `ctx.report_execution(request, exit_at=deadline)` prints request status,
+  waits up to 90 seconds or the optional earlier deadline and returns a
+  child exit code. Zero means the request reached `executed`. Verify actual
+  fills separately in the strategy book or option run.
+  A polling timeout raises `TimeoutError`. Inspect that same request with
+  `ctx.run.execution_request(request_id)` before considering another action.
+
+### Durable session decisions
+
+For a hosted market session with the trade capability, choose one proposal
+path for the whole session. The decision ledger assigns evaluation IDs.
+Mixing it with direct `ctx.propose` calls in that session is refused.
+
+```python
+from kite_algo_worker.decisions import checkpoint, decide, request_decision_execution
+
+def process_slot(ctx, slot, frozen_input):
+    def compute(observation):
+        count = observation["state"].get("count", 0)
+        # A target has target_kind and payload. A missing target records a no-op.
+        return {"next_state": {"count": count + 1},
+                "proposal": observation["snapshot"].get("target")}
+
+    return decide(ctx, trigger_key=f"slot:{slot}", snapshot=frozen_input,
+                  watermark={"slot": slot}, callback=compute)
+
+def request_if_validated(ctx, decision):
+    if (decision.get("proposal_result") or {}).get("status") == "validated":
+        return request_decision_execution(ctx, decision)
+```
+
+Keep `compute` side-effect free. It can run again after a crash. The server
+retains the original inputs, decision time and state revision. Version 1
+accepts JSON objects up to 64 KiB for state, 256 KiB each for input and
+proposal, and 8 KiB for the watermark. Use stable trigger keys of 1–256
+printable ASCII characters without spaces. Never include credentials.
+
+On restart, inspect `checkpoint(ctx)`. A pending trigger blocks new decisions.
+Retry `decide` with the original trigger, snapshot and watermark only while
+the input and hosted authority remain valid. An incompatible version or
+changed attempt requires reconciliation. The backend never mints another
+run to deliver pending work.
+
+Request execution separately when the strategy intends it. If the response
+is lost, repeating `request_decision_execution(ctx, decision)` uses the
+same evaluation and plan key. A request may await approval. Check
+`ctx.owned_work()` for confirmed fills.
+
+## External workers
+
+A process you run yourself (`create_run` / `attach_run`, then the order
+helpers below). Everything after this point documents the full client.
+
 ## Package status and install
 
 ```bash
-python3 -m pip install kite-algo-worker==0.13.0
+python3 -m pip install kite-algo-worker==0.15.1
 ```
 
 Extras:
 
 ```bash
-python3 -m pip install "kite-algo-worker[dataframe]==0.13.0"
-python3 -m pip install "kite-algo-worker[indicators]==0.13.0"
+python3 -m pip install "kite-algo-worker[dataframe]==0.15.1"
+python3 -m pip install "kite-algo-worker[indicators]==0.15.1"
 ```
 
 - base SDK: HTTP/WebSocket clients, typed models, order helpers
@@ -22,6 +269,52 @@ python3 -m pip install "kite-algo-worker[indicators]==0.13.0"
 - `indicators` extra: adds dataframe dependencies plus the indicator stack and optional `numba`
 
 Pin to an immutable version in production.
+
+### Hosted runner profile
+
+Code pasted into the hosted strategy runner does not pick its own dependencies. It
+runs under exactly one documented profile, `hosted-python-dataframe-indicators`
+(Python 3.14, `python:3.14-slim`), which has the base SDK plus the `dataframe` and
+`indicators` extras installed at image build time — that is, `pandas`, `numpy` and
+`numba` are importable, and `kite_algo_worker.indicators` works. There is no
+runtime `pip install`.
+
+The same profile is what `POST /api/strategies/readiness` reports: a `main(ctx)`
+compatibility check plus a static import check against that package list, with
+guarded optional imports and dynamic imports reported as `unknown` rather than as
+a pass. Server-side indicators (`POST /worker/indicators`) need no local
+numerical stack at all.
+
+### Governed execution (hosted strategies)
+
+A hosted strategy's proposal is inert until execution is requested, and the
+strategy's **authorization mode** decides what happens next:
+
+```python
+plan = ctx.propose(payload)["plan"]                        # frozen, places nothing
+request = ctx.request_execution(plan["plan_id"],           # durable + idempotent
+                                idempotency_key="eval-42-attempt-1")
+if request["status"] == "awaiting_approval":
+    ...  # the account owner reviews it in the app; nothing executes meanwhile
+```
+
+- `request_execution(plan_id, idempotency_key=...)` records one durable request
+  per `(plan, key)`. Repeating the same call returns the same request; reusing
+  the key for different content is refused.
+- `approval_based` (the default) waits for the owner's decision.
+  `autonomous` queues immediately **only** under a current owner-issued grant
+  bound to this strategy's version, source, account, environment and recorded
+  policy. The child cannot create or widen that grant.
+- `list_execution_requests(...)` / `get_execution_request(...)` report the
+  durable state (`awaiting_approval`, `queued`, `dispatching`, `executed`,
+  `refused`, `rejected`, `dispatch_unresolved`) with a named refusal reason.
+- `get_owned_work(...)` returns the strategy's own filled book plus its pending
+  execution work with coverage/freshness; use it before sending an adjustment
+  again. An unpublished book is reported as unknown, never as flat.
+- On the hosted raw surface (`place_order`, `place_basket`, brackets, order
+  cancel/modify, `exit_run`) a hosted child is refused with
+  `HOSTED_RAW_MUTATION_FORBIDDEN`: those are governed actions now. External
+  worker runs keep the existing contract unchanged.
 
 ## Quick reference
 
@@ -44,6 +337,7 @@ Pin to an immutable version in production.
 | Options namespace | `client.options.*`, resolver helpers, options run lifecycle |
 | GTT helpers | `place_gtt(...)`, `list_gtts()`, `get_gtt(...)`, `modify_gtt(...)`, `delete_gtt(...)` |
 | Exits + recovery | `exit_run(...)`, `wait_for_history(...)`, `warmup_history(...)`, polling helpers |
+| Governed execution | `submit_proposal(...)`, `request_execution(...)`, `list_execution_requests(...)`, `get_execution_request(...)`, `get_owned_work(...)` |
 
 ## Connection and authentication
 
@@ -791,7 +1085,12 @@ Status is per source list: success for `Nifty500` implies nothing about `Nifty50
 ```python
 portfolio = client.get_account_portfolio_snapshot()  # or account_scope="kite:paper-a"
 print(portfolio.coherent, portfolio.coherence_skew_ms, len(portfolio.holdings), len(portfolio.net_positions))
+funds = portfolio.mutual_funds  # holdings, sips, orders
+if funds.get("available"):
+    print(sum(row["value"] for row in funds["holdings"]))
 ```
+
+Mutual fund data is view-only and up to five minutes old. `available: False` means Kite did not answer, not that there are no funds.
 
 A portfolio snapshot is evidence about the broker account at a point in time. It is not strategy ownership, not durable P&L history, and not an execution capability.
 

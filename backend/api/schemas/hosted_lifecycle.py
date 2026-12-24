@@ -31,7 +31,7 @@ class ClaimJobRequest(BaseModel):
 
 
 class PrepareLaunchRequest(_Authority):
-    pass
+    child_isolation: Optional[str] = None
 
 
 class HeartbeatRequest(_Authority):
@@ -39,11 +39,26 @@ class HeartbeatRequest(_Authority):
 
 
 class ReleaseRequest(_Authority):
-    pass
+    #: How the supervised child ended, as observed by the runner. This is a
+    #: *report*, not an assertion of safety: the server still derives every
+    #: terminal decision from persisted evidence. It exists because the release
+    #: path is shared by a clean exit, an operator stop and an observation
+    #: timeout, and only a clean exit may be continued automatically.
+    completion: Optional[str] = Field(default=None, max_length=32)
+    #: The trusted, runner-observed process exit code when the child ended.
+    #: ``None`` means the runner did not observe a normal exit (or could not read
+    #: one). Automatic evaluation continuation requires ``0``.
+    exit_code: Optional[int] = None
+    child_isolation: Optional[str] = None
 
 
 class FenceRequest(_Authority):
     reason: Optional[str] = Field(default=None, max_length=200)
+
+
+class RecoverRequest(FenceRequest):
+    #: For an orphan, lease_owner identifies the supervisor reporting cleanup.
+    orphan_cleanup_confirmed: bool = False
 
 
 class ChildLaunchConfigResponse(BaseModel):
@@ -71,6 +86,7 @@ class ChildLaunchConfigResponse(BaseModel):
     stale_exit_policy: str
     version_id: Optional[str] = None
     source_sha256: Optional[str] = None
+    slot_expires_at: Optional[str] = None
 
 
 class JobStateResponse(BaseModel):
@@ -124,6 +140,9 @@ class ProcessLogsRequest(BaseModel):
     lease_epoch: int = Field(ge=0)
     attempt: int = Field(ge=1)
     chunks: List[str] = Field(min_length=1, max_length=64)
+    #: True when the chunks were captured while the child was still running.
+    #: Marks the attempt's logs as streamed live rather than post-termination.
+    live: bool = False
 
 
 class ProcessLogsResponse(BaseModel):
@@ -148,6 +167,9 @@ class ActionResponse(BaseModel):
     #: True when the terminal transition leaves the replacement block in place
     #: (open exposure may remain); False when replacement is safe.
     replacement_blocked: Optional[bool] = None
+    #: Present on a release that ran the automatic evaluation-continuation: the
+    #: named verdict (``continued`` false with a reason code when it refused).
+    continuation: Optional[Dict[str, Any]] = None
 
 
 class JobSummaryResponse(BaseModel):
@@ -160,6 +182,7 @@ class JobSummaryResponse(BaseModel):
     attempt: int
     status: str
     execution_mode: str
+    session_job: bool = False
     lease_epoch: int
     created_at: Optional[str] = None
 
@@ -168,6 +191,16 @@ class JobListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     jobs: List[JobSummaryResponse] = Field(default_factory=list)
+
+
+class OrphanCandidate(BaseModel):
+    job_id: str
+    lease_epoch: int
+    attempt: int
+
+
+class OrphanCandidateListResponse(BaseModel):
+    jobs: List[OrphanCandidate]
 
 
 class JobSourceResponse(BaseModel):

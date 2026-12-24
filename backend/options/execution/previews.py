@@ -135,26 +135,20 @@ def _estimate_preview_costs(
             current_margin_total += margin_delta
             if current_margin_total > peak_margin_total:
                 peak_margin_total = current_margin_total
-            estimated_charges = charges_calculator.estimate(
+            cost = charges_calculator.estimate_contract(
                 price=reference_price,
                 quantity=quantity,
-                instrument_type=instrument_type,
-                exchange=str(order.get("exchange") or ""),
-                product=str(order.get("product") or ""),
+                instrument_type=instrument_type or leg.get("option_type"),
+                exchange=str(order.get("exchange") or leg.get("exchange") or ""),
+                product=str(order.get("product") or leg.get("product") or ""),
+                side=str(order.get("transaction_type") or leg.get("transaction_type") or ""),
             )
+            charges_contract = cost.journal_payload()
+            estimated_charges = cost.total_charges
             charges_total += estimated_charges
         else:
+            charges_contract = None
             missing_references.append(leg_id or str(order.get("tradingsymbol") or "unknown"))
-
-        charges_contract = None
-        if reference_price is not None and quantity > 0:
-            charges_contract = charges_calculator.estimate_contract(
-                price=reference_price,
-                quantity=quantity,
-                instrument_type=instrument_type,
-                exchange=str(order.get("exchange") or ""),
-                product=str(order.get("product") or ""),
-            ).model_dump(mode="json")
 
         per_leg.append(
             {

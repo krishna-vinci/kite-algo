@@ -1,0 +1,14 @@
+# Optional overlay after compose.assistant.yml. Only the API can read the token.
+services:
+  finance-app:
+    environment:
+      KITE_ASSISTANT_MEMORY_ENABLED: "1"
+      KITE_ASSISTANT_MEMORY_REVIEWED: ${KITE_ASSISTANT_MEMORY_REVIEWED:?review the Hindsight provider and retention first}
+      KITE_ASSISTANT_MEMORY_URL: ${KITE_ASSISTANT_MEMORY_URL:?provide the trusted Hindsight service root}
+      KITE_ASSISTANT_MEMORY_TOKEN: ""
+      KITE_ASSISTANT_MEMORY_TOKEN_FILE: /run/secrets/hindsight
+    secrets:
+      - hindsight
+secrets:
+  hindsight:
+    file: ${KITE_ASSISTANT_MEMORY_TOKEN_FILE:?path to the private Hindsight service token}

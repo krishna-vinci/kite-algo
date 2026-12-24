@@ -235,3 +235,9 @@ export type JournalV2StrategyListResponse = {
   anchor_date: string | null;
   items: JournalV2StrategySummaryItem[];
 };
+
+/** GET /api/journal/v2/episodes: one page of trade cards. */
+export type JournalV2EpisodeListResponse = {
+  items: JournalV2EpisodeCard[];
+  count: number;
+};

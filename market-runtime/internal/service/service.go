@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -13,7 +14,6 @@ import (
 	"kitealgo/market-runtime/internal/instruments"
 
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
-	kitemodels "github.com/zerodha/gokiteconnect/v4/models"
 )
 
 type Service struct {
@@ -25,6 +25,7 @@ type Service struct {
 	mu                  sync.Mutex
 	shards              map[int]*KiteShard
 	currentToken        string
+	sessionVersion      string
 	lastRotateAt        *time.Time
 	exhausted           bool
 	tokenStoreHealthy   bool
@@ -35,29 +36,31 @@ type Service struct {
 	statusSignals       chan struct{}
 	instruments         *instruments.Store
 	instrumentsMu       sync.RWMutex
+	orderSeenMu         sync.Mutex
+	orderSeen           map[string]*orderPublication
 }
 
 func New(ctx context.Context, cfg config.Config) (*Service, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	publisher, err := NewRedisPublisher(cfg.RedisURL, cfg.TickKeyTTL)
+	publisher, err := NewRedisPublisher(cfg.RedisURL, cfg.TickKeyTTL, cfg.HTTPAuth != nil)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("redis publisher: %w", err)
+		return nil, fmt.Errorf("redis publisher: %T", err)
 	}
 	if err := publisher.Ping(ctx); err != nil {
 		cancel()
 		_ = publisher.Close()
-		return nil, fmt.Errorf("redis ping: %w", err)
+		return nil, fmt.Errorf("redis ping: %T", err)
 	}
 	tokenStore, err := NewTokenStore(ctx, cfg.PostgresDSN, cfg.SystemSessionID)
 	if err != nil {
 		cancel()
 		_ = publisher.Close()
-		return nil, fmt.Errorf("token store: %w", err)
+		return nil, fmt.Errorf("token store: %T", err)
 	}
-	token, err := tokenStore.CurrentToken(ctx)
+	token, version, err := tokenStore.CurrentToken(ctx)
 	if err != nil {
-		log.Printf("market-runtime initial token read failed: %v", err)
+		log.Printf("market-runtime initial token read failed: %T", err)
 	}
 
 	// Load instrument metadata for tick enrichment (best-effort; graceful
@@ -70,7 +73,7 @@ func New(ctx context.Context, cfg config.Config) (*Service, error) {
 			instrumentsStore = instStore
 			break
 		}
-		log.Printf("instrument store load attempt %d/5 failed: %v", attempt, err)
+		log.Printf("instrument store load attempt %d/5 failed: %T", attempt, err)
 		if attempt < 5 {
 			select {
 			case <-ctx.Done():
@@ -81,14 +84,18 @@ func New(ctx context.Context, cfg config.Config) (*Service, error) {
 		}
 	}
 
+	if os.Getenv("MARKET_RUNTIME_ORDERED_FEED") == "1" {
+		publisher.replay = newReplayWriter(ctx, publisher.client, cfg.MaxShards)
+	}
 	s := &Service{
 		config:              cfg,
 		registry:            NewSubscriptionRegistry(),
-		allocator:           NewShardAllocator(cfg.ShardSoftLimit, cfg.MaxShards),
+		allocator:           NewPriorityShardAllocator(cfg.ShardSoftLimit, cfg.MaxShards, cfg.PriorityShardLimit),
 		publisher:           publisher,
 		tokenStore:          tokenStore,
 		shards:              map[int]*KiteShard{},
 		currentToken:        strings.TrimSpace(token),
+		sessionVersion:      version,
 		tokenStoreHealthy:   err == nil,
 		lastTokenStoreError: errorString(err),
 		cancel:              cancel,
@@ -192,7 +199,13 @@ func (s *Service) Status() RuntimeStatus {
 	if !lastTickAt.IsZero() {
 		lastTickAtPtr = &lastTickAt
 	}
+	var replayDropped uint64
+	if s.publisher.replay != nil {
+		replayDropped = s.publisher.replay.dropped.Load()
+	}
 	return RuntimeStatus{
+		ReplayEnabled:       s.publisher.replay != nil,
+		ReplayDropped:       replayDropped,
 		Status:              overall,
 		SystemSessionID:     s.config.SystemSessionID,
 		ActiveShards:        active,
@@ -201,6 +214,7 @@ func (s *Service) Status() RuntimeStatus {
 		Owners:              s.registry.OwnerCount(),
 		EffectiveTokens:     len(s.registry.Effective()),
 		TokenStoreAvailable: s.tokenStoreHealthy,
+		SessionVersion:      s.sessionVersion,
 		LastTokenRotateAt:   s.lastRotateAt,
 		Shards:              shards,
 		Exhausted:           s.exhausted,
@@ -212,7 +226,7 @@ func (s *Service) Status() RuntimeStatus {
 
 func (s *Service) reconcile() error {
 	effective := s.registry.Effective()
-	allocation, err := s.allocator.Reconcile(effective)
+	allocation, err := s.allocator.Reconcile(effective, s.priorityTokens(effective))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exhausted = allocation.Exhausted
@@ -241,16 +255,46 @@ func (s *Service) reconcile() error {
 	return err
 }
 
+// priorityTokens are the tokens that belong on the priority connection: everything held by a
+// configured priority owner (exact id or prefix) plus every index instrument.
+func (s *Service) priorityTokens(effective OwnerSubscriptions) map[uint32]struct{} {
+	owners := s.config.PriorityOwners
+	held := s.registry.TokensHeldBy(func(owner string) bool {
+		for _, want := range owners {
+			if owner == want || strings.HasPrefix(owner, strings.TrimSuffix(want, ":")+":") {
+				return true
+			}
+		}
+		return false
+	})
+	s.instrumentsMu.RLock()
+	store := s.instruments
+	s.instrumentsMu.RUnlock()
+	if store != nil {
+		for token := range effective {
+			if meta := store.ByToken(token); meta != nil && meta.Segment == "INDICES" {
+				held[token] = struct{}{}
+			}
+		}
+	}
+	return held
+}
+
 func (s *Service) ensureShardLocked(shardID int) *KiteShard {
 	if shard := s.shards[shardID]; shard != nil {
 		return shard
 	}
-	shard := NewKiteShard(
+	var shard *KiteShard
+	shard = NewKiteShard(
 		shardID,
 		s.config.KiteAPIKey,
 		s.config.TickerReconnectMaxRetries,
 		nil,
-		s.handleTick,
+		func(tick NormalizedTick) {
+			if s.handleTick(tick) {
+				shard.published(tick)
+			}
+		},
 		s.handleOrderUpdate,
 		s.triggerStatusSignal,
 	)
@@ -258,8 +302,7 @@ func (s *Service) ensureShardLocked(shardID int) *KiteShard {
 	return shard
 }
 
-func (s *Service) handleTick(tick kitemodels.Tick, shardID int) {
-	normalized := normalizeTick(tick, shardID)
+func (s *Service) handleTick(normalized NormalizedTick) bool {
 
 	// Enrich with instrument metadata (best-effort, no allocation on miss).
 	s.instrumentsMu.RLock()
@@ -283,14 +326,64 @@ func (s *Service) handleTick(tick kitemodels.Tick, shardID int) {
 	}
 
 	if err := s.publisher.PublishTick(context.Background(), normalized); err != nil {
-		log.Printf("publish tick shard=%d token=%d: %v", shardID, normalized.InstrumentToken, err)
+		log.Printf("publish tick shard=%d token=%d: %T", normalized.ShardID, normalized.InstrumentToken, err)
+		return false
 	}
+	return true
+}
+
+// Identical postbacks arrive on every connection. Keep one spare while Redis
+// is busy so a failing publication cannot discard the other shard's copy.
+type orderPublication struct {
+	sentAt time.Time
+	spare  *OrderUpdateEnvelope
 }
 
 func (s *Service) handleOrderUpdate(order kiteconnect.Order, shardID int) {
 	update := OrderUpdateEnvelope{ShardID: shardID, ReceivedAt: time.Now().UTC(), Order: order}
-	if err := s.publisher.PublishOrderUpdate(context.Background(), update); err != nil {
-		log.Printf("publish order update shard=%d order=%s: %v", shardID, order.OrderID, err)
+	key := fmt.Sprintf("%s|%s|%s|%v|%d|%v|%v|%v|%v", order.AccountID, order.OrderID,
+		order.Status, order.FilledQuantity, order.ExchangeUpdateTimestamp.Time.UnixNano(),
+		order.Quantity, order.Price, order.TriggerPrice, order.AveragePrice)
+	s.orderSeenMu.Lock()
+	if s.orderSeen == nil {
+		s.orderSeen = make(map[string]*orderPublication)
+	}
+	for k, entry := range s.orderSeen {
+		if !entry.sentAt.IsZero() && update.ReceivedAt.Sub(entry.sentAt) > 30*time.Second {
+			delete(s.orderSeen, k)
+		}
+	}
+	if existing := s.orderSeen[key]; existing != nil {
+		if existing.sentAt.IsZero() {
+			existing.spare = &update
+		}
+		s.orderSeenMu.Unlock()
+		return
+	}
+	entry := &orderPublication{}
+	s.orderSeen[key] = entry
+	s.orderSeenMu.Unlock()
+
+	for {
+		err := s.publisher.PublishOrderUpdate(context.Background(), update)
+		s.orderSeenMu.Lock()
+		if err == nil {
+			entry.sentAt, entry.spare = time.Now(), nil
+			s.orderSeenMu.Unlock()
+			log.Printf("published order update shard=%d order=%s status=%s", update.ShardID, order.OrderID, order.Status)
+			return
+		}
+		spare := entry.spare
+		entry.spare = nil
+		if spare == nil {
+			delete(s.orderSeen, key)
+		}
+		s.orderSeenMu.Unlock()
+		log.Printf("publish order update shard=%d order=%s status=%s: %T", update.ShardID, order.OrderID, order.Status, err)
+		if spare == nil {
+			return
+		}
+		update = *spare
 	}
 }
 
@@ -302,13 +395,13 @@ func (s *Service) tokenWatcher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			token, err := s.tokenStore.CurrentToken(ctx)
+			token, version, err := s.tokenStore.CurrentToken(ctx)
 			if err != nil {
 				s.mu.Lock()
 				s.tokenStoreHealthy = false
 				s.lastTokenStoreError = err.Error()
 				s.mu.Unlock()
-				log.Printf("token watcher read failed: %v", err)
+				log.Printf("token watcher read failed: %T", err)
 				s.triggerStatusSignal()
 				continue
 			}
@@ -316,6 +409,7 @@ func (s *Service) tokenWatcher(ctx context.Context) {
 			s.mu.Lock()
 			s.tokenStoreHealthy = true
 			s.lastTokenStoreError = ""
+			s.sessionVersion = version
 			if token == s.currentToken {
 				s.mu.Unlock()
 				continue
@@ -365,7 +459,7 @@ func (s *Service) ownerJanitor(ctx context.Context) {
 			}
 			log.Printf("market-runtime owner lease cleanup removed %d owners", len(deleted))
 			if err := s.reconcile(); err != nil {
-				log.Printf("owner janitor reconcile failed: %v", err)
+				log.Printf("owner janitor reconcile failed: %T", err)
 			}
 			s.triggerStatusSignal()
 		}
@@ -382,7 +476,7 @@ func (s *Service) triggerStatusSignal() {
 func (s *Service) triggerStatusPublish() {
 	status := s.Status()
 	if err := s.publisher.PublishStatus(context.Background(), status); err != nil {
-		log.Printf("publish status: %v", err)
+		log.Printf("publish status: %T", err)
 	}
 }
 

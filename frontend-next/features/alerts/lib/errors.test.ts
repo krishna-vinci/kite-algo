@@ -41,10 +41,10 @@ describe("alertsErrorMessage", () => {
 
   it("falls back to status-specific copy when the detail is empty", () => {
     expect(alertsErrorMessage(new ApiClientError(404, null, "Not Found"), "fallback")).toBe(
-      "Not found in the selected scope.",
+      "Not found for this account.",
     );
     expect(alertsErrorMessage(new ApiClientError(503, null, "Service Unavailable"), "fallback")).toBe(
-      "A required dependency (catalog or source) is unavailable. This is retryable.",
+      "Something the app needs is not available. Try again in a minute.",
     );
   });
 

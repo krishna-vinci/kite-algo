@@ -1,8 +1,6 @@
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-import sys
-import types
 
 from fastapi import HTTPException
 
@@ -10,33 +8,18 @@ from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
 
-if "broker_api.broker_api" not in sys.modules:
-    broker_api_stub = types.ModuleType("broker_api.broker_api")
-    broker_api_stub.headless_login = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.logout = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.profile = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.holdings = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.get_margins = lambda *args, **kwargs: {"ok": True}
-    sys.modules["broker_api.broker_api"] = broker_api_stub
-
-from backend.algo_runtime.models import AlgoInstance, AlgoLifecycleState, DependencySpec, ExecutionMode  # noqa: E402
 from backend.api.routers.auth import (  # noqa: E402
     PaperAccountResetRequest,
     PaperAccountUpsertRequest,
+    PaperPracticeMoneyRequest,
     PaperStrategyExitRequest,
     exit_paper_strategy,
     list_paper_strategies,
     reset_paper_account,
+    runtime_status,
+    set_paper_practice_money,
     upsert_paper_account,
 )
-
-
-class _FakeAlgoRepository:
-    def __init__(self, instances):
-        self.instances = list(instances)
-
-    async def list_active_instances(self):
-        return list(self.instances)
 
 
 class _FakePaperRuntimeService:
@@ -49,6 +32,10 @@ class _FakePaperRuntimeService:
     async def reset_account(self, account_scope, *, starting_balance=None):
         self.reset_calls.append({"account_scope": account_scope, "starting_balance": starting_balance})
         return {"ok": True, "account_scope": account_scope}
+
+    async def set_practice_cash(self, account_scope, *, amount):
+        self.practice_calls = getattr(self, "practice_calls", []) + [(account_scope, amount)]
+        return {"changed": True, "available_funds": float(amount), "blocked_funds": 0.0}
 
     async def ensure_account(self, account_scope, *, starting_balance=None):
         self.ensure_calls.append({"account_scope": account_scope, "starting_balance": starting_balance})
@@ -69,69 +56,44 @@ class _FakePaperMarketEngine:
     async def sync_subscriptions(self):
         self.sync_calls += 1
 
+    def status(self):
+        return {"status": "running"}
+
 
 class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reset_blocked_when_active_paper_instance_uses_scope(self):
-        paper_service = _FakePaperRuntimeService()
-        active_instances = [
-            AlgoInstance(
-                instance_id="paper-1",
-                algo_type="demo",
-                status=AlgoLifecycleState.ENABLED,
-                execution_mode=ExecutionMode.PAPER,
-                dependency_spec=DependencySpec(account_scope="kite:paper-a"),
-            ),
-            AlgoInstance(
-                instance_id="live-1",
-                algo_type="demo",
-                status=AlgoLifecycleState.ENABLED,
-                execution_mode=ExecutionMode.LIVE,
-                dependency_spec=DependencySpec(account_scope="kite:paper-a"),
-            ),
-        ]
+    async def test_runtime_status_keeps_paper_fields_without_an_evaluator(self):
         request = SimpleNamespace(
             app=SimpleNamespace(
                 state=SimpleNamespace(
-                    paper_runtime_service=paper_service,
-                    algo_runtime_service=SimpleNamespace(kernel=SimpleNamespace(repository=_FakeAlgoRepository(active_instances))),
-                    paper_market_engine=None,
+                    paper_runtime_service=_FakePaperRuntimeService(),
+                    paper_market_engine=_FakePaperMarketEngine(),
                 )
             )
         )
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
-            with self.assertRaises(HTTPException) as ctx:
-                await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=250000, force=False))
+        with patch("backend.api.routers.auth.require_app_user"):
+            status = await runtime_status(request)
 
-        self.assertEqual(ctx.exception.status_code, 409)
-        self.assertEqual(ctx.exception.detail["account_scope"], "kite:paper-a")
-        self.assertEqual(ctx.exception.detail["active_instance_ids"], ["paper-1"])
-        self.assertEqual(paper_service.reset_calls, [])
+        self.assertIsNone(status["algo_runtime"])
+        self.assertEqual(
+            status["paper_runtime"],
+            {"available": True, "market_engine": {"status": "running"}},
+        )
 
-    async def test_reset_allows_force_even_with_active_paper_instance(self):
+    async def test_reset_succeeds_without_an_evaluator_and_syncs_subscriptions(self):
         paper_service = _FakePaperRuntimeService()
         market_engine = _FakePaperMarketEngine()
-        active_instances = [
-            AlgoInstance(
-                instance_id="paper-1",
-                algo_type="demo",
-                status=AlgoLifecycleState.RUNNING,
-                execution_mode=ExecutionMode.PAPER,
-                dependency_spec=DependencySpec(account_scope="kite:paper-a"),
-            )
-        ]
         request = SimpleNamespace(
             app=SimpleNamespace(
                 state=SimpleNamespace(
                     paper_runtime_service=paper_service,
-                    algo_runtime_service=SimpleNamespace(kernel=SimpleNamespace(repository=_FakeAlgoRepository(active_instances))),
                     paper_market_engine=market_engine,
                 )
             )
         )
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
-            result = await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=500000, force=True))
+        with patch("backend.api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
+            result = await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=500000))
 
         self.assertEqual(result["ok"], True)
         self.assertEqual(len(paper_service.reset_calls), 1)
@@ -142,23 +104,12 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
         paper_service = _FakePaperRuntimeService()
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service)))
 
-        with patch("api.routers.auth.require_app_user", side_effect=HTTPException(status_code=401, detail="Unauthorized")):
+        with patch("backend.api.routers.auth.require_app_user", side_effect=HTTPException(status_code=401, detail="Unauthorized")):
             with self.assertRaises(HTTPException) as ctx:
                 await upsert_paper_account(request, "kite:paper-a", PaperAccountUpsertRequest(starting_balance=150000))
 
         self.assertEqual(ctx.exception.status_code, 401)
         self.assertEqual(paper_service.ensure_calls, [])
-
-    async def test_reset_blocked_when_runtime_visibility_is_unavailable(self):
-        paper_service = _FakePaperRuntimeService()
-        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service, algo_runtime_service=None, paper_market_engine=None)))
-
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
-            with self.assertRaises(HTTPException) as ctx:
-                await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=250000, force=False))
-
-        self.assertEqual(ctx.exception.status_code, 503)
-        self.assertEqual(paper_service.reset_calls, [])
 
     async def test_list_paper_strategies_exposes_exit_capabilities_for_manual_and_tracked_groups(self):
         paper_service = _FakePaperRuntimeService()
@@ -184,7 +135,7 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
         store = SimpleNamespace(get_run=lambda run_id: {"execution_mode": "paper", "canonical_strategy": {}, "algo_instance_id": "algo-1"} if run_id == "run-1" else None)
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service, option_strategy_store=store, journal_service=None)))
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
+        with patch("backend.api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
             result = await list_paper_strategies(request, account_scope="default")
 
         tracked = next(item for item in result["strategies"] if item["strategy_id"] == "run-1")
@@ -202,9 +153,19 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
         paper_service = _FakePaperRuntimeService()
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service, option_strategy_store=SimpleNamespace(get_run=lambda _run_id: None), journal_service=None)))
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
+        with patch("backend.api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
             with self.assertRaises(HTTPException) as ctx:
                 await exit_paper_strategy(request, "default", PaperStrategyExitRequest(strategy_id="manual:256265:MIS"))
 
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertEqual(paper_service.exit_calls, [])
+
+    async def test_practice_money_route_passes_the_amount_to_the_paper_service(self):
+        service = _FakePaperRuntimeService()
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=service)))
+        with patch("backend.api.routers.auth.require_app_user"):
+            result = await set_paper_practice_money(request, "kite:paper-a", PaperPracticeMoneyRequest(amount=200000))
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(service.practice_calls[0][0], "kite:paper-a")
+        self.assertEqual(float(service.practice_calls[0][1]), 200000.0)

@@ -43,13 +43,13 @@ describe("deriveFreshness", () => {
     expect(deriveFreshness(null)).toEqual({ state: "unknown", label: "unknown", tone: "neutral" });
   });
 
-  it("renders stale === null as 'not evaluated yet' — NOT as fresh", () => {
+  it("renders stale === null as 'not checked yet' — NOT as fresh", () => {
     // This is the load-bearing case: the API returns null (not false) when a
     // workflow has never been evaluated, and showing that as healthy is exactly
     // the dead-alert-looks-alive failure the platform is built to avoid.
     const view = deriveFreshness(freshness({ stale: null }));
     expect(view.state).toBe("no_data");
-    expect(view.label).toBe("not evaluated yet");
+    expect(view.label).toBe("not checked yet");
     expect(view.tone).not.toBe("positive");
   });
 

@@ -30,7 +30,7 @@ type UniverseTargetingEditorProps = Readonly<{
 
 const KIND_HELP: Record<UniverseRefKind, string> = {
   universe: "a saved universe (explicit members, a screener's output, or a portfolio)",
-  index: "an index constituent list resolved from the ingested catalog",
+  index: "the companies in an index",
   watchlist: "alias of a saved universe",
 };
 
@@ -136,8 +136,8 @@ function RefRow({
             value={refValue.name}
             placeholder={
               refValue.kind === "index"
-                ? "no index lists are ingested yet"
-                : "no saved universes yet — create one first"
+                ? "no index lists yet"
+                : "no saved lists yet. Create one first"
             }
             onChange={(event) => onChange({ ...refValue, name: event.target.value })}
           />

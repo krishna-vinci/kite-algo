@@ -1,38 +1,9 @@
-import sys
-import importlib.util
-from pathlib import Path
-
-import pytest
-
-
-SDK_ROOT = Path(__file__).resolve().parents[1] / "sdk" / "python"
-if str(SDK_ROOT) not in sys.path:
-    sys.path.insert(0, str(SDK_ROOT))
-
-MODULE_PATH = SDK_ROOT / "kite_algo_worker" / "live_protection_certification.py"
-
-if not MODULE_PATH.exists():
-    # The module this file covers no longer ships (removed in 914152c while
-    # reorganising tests). Loading it at import time raised FileNotFoundError,
-    # which is a COLLECTION error — it aborted the entire tests/integration
-    # directory rather than failing one file, so every certification run lost
-    # the rest of the suite. Skipping loudly is the honest degradation: the
-    # coverage is genuinely gone, and a skip records that instead of hiding it.
-    pytest.skip(
-        f"SDK module {MODULE_PATH.name} is absent; its helper coverage was removed in 914152c",
-        allow_module_level=True,
-    )
-
-SPEC = importlib.util.spec_from_file_location("live_protection_certification_testmod", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-MODULE = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
-
-choose_immediate_threshold = MODULE.choose_immediate_threshold
-flatten_result_succeeded = MODULE.flatten_result_succeeded
-normalize_leg_side = MODULE.normalize_leg_side
-summarize_scenario_verdict = MODULE.summarize_scenario_verdict
+from kite_algo_worker.live_protection_certification import (
+    choose_immediate_threshold,
+    flatten_result_succeeded,
+    normalize_leg_side,
+    summarize_scenario_verdict,
+)
 
 
 def test_choose_immediate_threshold_for_stoploss_uses_current_loss_magnitude():

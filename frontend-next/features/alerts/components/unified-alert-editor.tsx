@@ -250,7 +250,7 @@ export function UnifiedAlertEditor({
           session: "",
           exchange: "",
           error:
-            "This universe spans more than one exchange, so it cannot be evaluated in one session. Use a universe from a single exchange.",
+            "This list covers more than one exchange, so it cannot be checked in one trading session. Use a list from a single exchange.",
         };
       }
       return { session: "", exchange: "", error: null };
@@ -578,7 +578,7 @@ export function UnifiedAlertEditor({
           <CheckIcon className="size-4" />
           <AlertTitle>Draft saved</AlertTitle>
           <AlertDescription>
-            Nothing is evaluating yet.{" "}
+            Nothing is being checked yet.{" "}
             <Link className="underline" href={`/alerts/${outcome.workflowId}`}>
               Open it and switch it on
             </Link>{" "}
@@ -589,7 +589,7 @@ export function UnifiedAlertEditor({
       {outcome?.kind === "activation-failed" ? (
         <Alert variant="destructive" role="alert">
           <AlertCircleIcon className="size-4" />
-          <AlertTitle>Saved as a draft — activation failed</AlertTitle>
+          <AlertTitle>Saved as a draft. Turning it on failed</AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
             <span>{outcome.reason}</span>
             <Link className="underline" href={`/alerts/${outcome.workflowId}`}>
@@ -717,7 +717,7 @@ export function UnifiedAlertEditor({
                 </p>
               ) : inference.session ? (
                 <p className="text-xs text-muted-foreground">
-                  {`Evaluated in the ${sessionLabel(inference.session)} session, taken from the instrument's exchange.`}
+                  {`Checked in the ${sessionLabel(inference.session)} session, taken from the instrument's exchange.`}
                 </p>
               ) : null}
             </Panel>
@@ -1046,7 +1046,7 @@ export function UnifiedAlertEditor({
       )}
 
       {/* ---------------------------------------------------------- save bar */}
-      <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border/60 bg-background/95 px-4 py-3 backdrop-blur">
+      <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border/60 bg-background/95 px-4 py-3 ">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-3">
           <Button
             type="button"
@@ -1183,8 +1183,7 @@ function CodeViewCreate({
         <span className="text-sm font-medium">Definition (JSON or YAML)</span>
       </div>
       <p className="text-xs text-muted-foreground">
-        This is the stored document. JSON is the canonical form; paste YAML if you prefer it and the
-        server validates it the same way.
+        This is the saved definition. Use JSON, or paste YAML if you prefer it. Both are checked the same way.
       </p>
       <textarea
         aria-label="Alert definition"

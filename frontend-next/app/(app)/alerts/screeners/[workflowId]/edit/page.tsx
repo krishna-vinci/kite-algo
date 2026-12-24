@@ -54,7 +54,7 @@ function EditScreenerContent({
         <AlertTitle>{notFound ? "Screener not found" : "Could not load this screener"}</AlertTitle>
         <AlertDescription>
           {notFound
-            ? "This screener does not exist in the selected scope."
+            ? "This screener was not found for this account."
             : alertsErrorMessage(workflowQuery.error, "The request failed.")}
         </AlertDescription>
       </Alert>

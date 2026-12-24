@@ -30,6 +30,8 @@ from __future__ import annotations
 import os
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -51,6 +53,13 @@ PHASE4_TABLES = (
 
 def _engine(url):
     return create_engine(url, poolclass=NullPool)
+
+
+def _assert_at_head(engine) -> None:
+    expected = ScriptDirectory.from_config(Config("backend/alembic.ini")).get_current_head()
+    with engine.connect() as conn:
+        head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+    assert head == expected, f"database is at {head}, expected Alembic head {expected}"
 
 
 def _constraint_definition(engine) -> str:
@@ -110,9 +119,7 @@ def test_upgraded_database_admits_screener_universes():
     """An EXISTING database migrated to head: the ALTER path fixes it."""
     engine = _engine(UPGRADED_URL)
     try:
-        with engine.connect() as conn:
-            head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert head >= "20260911_000016", f"database is at {head}, not at Phase 4 head"
+        _assert_at_head(engine)
         _assert_check_admits_screener(engine)
         _assert_screener_universe_works(engine)
     finally:
@@ -134,9 +141,7 @@ def test_fresh_database_upgrade_to_head_creates_the_full_schema():
     """
     engine = _engine(FRESH_URL)
     try:
-        with engine.connect() as conn:
-            head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert head == "20260911_000016", f"fresh database is at {head}, not at Phase 4 head"
+        _assert_at_head(engine)
 
         with engine.connect() as conn:
             missing = [
@@ -175,13 +180,9 @@ def test_schema_sql_database_admits_screener_universes():
 
     A fresh Alembic run does NOT verify this file, so it is checked separately.
 
-    The file is NOT standalone: it is a delta that assumes the alerts-platform
-    core tables exist (it ALTERs ``signal_events``, which only migration
-    20260908_000011 creates), so applying it to an empty database still reports
-    those few pre-existing failures before reaching the Phase 4 section. That is
-    why the frozen baseline exists separately: migrations build a database from
-    zero, and this file is the reference DDL for the platform tables. The
-    assertions below check that the Phase 4 section itself landed correctly.
+    Prepare this database through Alembic revision 20260909_000013, then
+    apply backend/schema.sql. The revision provides the alert and catalog
+    tables that schema.sql builds on and leaves universe creation to the DDL.
     """
     engine = _engine(SCHEMA_URL)
     try:

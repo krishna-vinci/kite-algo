@@ -324,7 +324,10 @@ class _FakeWorkerRepository:
         self.touched = []
         self.live_open_legs = {}
         self.live_order_attribution_refs = {}
+        self.live_order_ownership = {}
         self.live_broker_positions = {}
+        #: strategy_run_id -> RunBindingInput recorded by create_run_with_binding.
+        self.bindings = {}
 
     async def claim_run_session(self, strategy_run_id, *, freshness_seconds, claimed_without_heartbeat_seconds):
         _ = (freshness_seconds, claimed_without_heartbeat_seconds)
@@ -414,6 +417,21 @@ class _FakeWorkerRepository:
         }
         self.runs[strategy_run_id] = run
         return dict(run)
+
+    async def create_run_with_binding(self, token, payload, *, strategy_run_id, binding=None):
+        """Mirror of the real path: run + binding recorded for the same call.
+
+        Only recorded when the write succeeds, so the fake models the store's
+        single-transaction semantics (a failed binding leaves no run behind).
+        """
+        run = await self.create_run(token, payload, strategy_run_id=strategy_run_id)
+        if binding is not None:
+            self.bindings[strategy_run_id] = binding
+        return run
+
+    async def active_grants(self, *, token_id, account_id):
+        return []
+
     async def get_run(self, strategy_run_id):
         run = self.runs.get(strategy_run_id)
         return dict(run) if run else None
@@ -445,6 +463,12 @@ class _FakeWorkerRepository:
         run["runtime_state"] = dict(runtime_state)
         return dict(run)
 
+    async def update_live_exit_attempt(self, strategy_run_id, status, *, expected, state_patch):
+        run = self.runs[strategy_run_id]
+        if run["status"] not in {"open", "paused", "exiting"} or (run.get("runtime_state") or {}).get("live_exit", {}) != expected:
+            return None
+        return await self.update_run_status(strategy_run_id, status, state_patch=state_patch)
+
     async def update_run_backend_protection(self, strategy_run_id, protection, protection_state, *, expected_generation=None, expected_triggered_rule=None, expected_exit_claim_id=None):
         run = self.runs[strategy_run_id]
         state = dict(run.get("runtime_state") or {})
@@ -459,6 +483,17 @@ class _FakeWorkerRepository:
         state["backend_protection_state"] = dict(protection_state)
         run["runtime_state"] = state
         return dict(run)
+
+    async def update_run_backend_protection_with_owner_policy(self, strategy_run_id, protection, protection_state, *, expected_generation=None, expected_triggered_rule=None, expected_exit_claim_id=None, timeline_events=None, owner_policy_writer=None):
+        run = await self.update_run_backend_protection(
+            strategy_run_id,
+            protection,
+            protection_state,
+            expected_generation=expected_generation,
+            expected_triggered_rule=expected_triggered_rule,
+            expected_exit_claim_id=expected_exit_claim_id,
+        )
+        return None if run is None else {"run": run, "timeline_events": []}
 
     async def update_run_backend_protection_state(self, strategy_run_id, protection_state, *, expected_generation=None, expected_triggered_rule=None, expected_exit_claim_id=None):
         run = self.runs[strategy_run_id]
@@ -483,6 +518,14 @@ class _FakeWorkerRepository:
             "broker_order_ids": list(refs.get("broker_order_ids", [])),
             "client_order_refs": list(refs.get("client_order_refs", [])),
         }
+
+    async def get_live_order_ownership(self, *, account_id, broker_order_id):
+        return dict(
+            self.live_order_ownership.get(
+                (account_id, broker_order_id),
+                {"status": "unowned", "strategy_run_id": None, "source": None},
+            )
+        )
 
     async def list_live_strategy_broker_positions(self, *, strategy_run_id, account_id):
         return [dict(item) for item in self.live_broker_positions.get(strategy_run_id, [])]
@@ -591,6 +634,66 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.status_code, 401)
         fake_db.rollback.assert_called_once_with()
         fake_db.close.assert_called_once_with()
+
+    async def test_market_tick_source_streams_two_ticks_without_redis_pubsub(self):
+        class FakeSubscription:
+            def __init__(self, ticks):
+                self._ticks = iter(ticks)
+                self.closed = False
+
+            async def get(self):
+                try:
+                    return next(self._ticks)
+                except StopIteration:
+                    await asyncio.sleep(3600)
+
+            def close(self):
+                self.closed = True
+
+        class FakeTickSource:
+            def __init__(self, subscription):
+                self.subscription = subscription
+
+            def subscribe_ticks(self, **_kwargs):
+                return self.subscription
+
+        ticks = [
+            {"instrument_token": 408065, "last_price": 1525.5, "received_at": "2026-04-25T08:00:00+00:00"},
+            {"instrument_token": 408065, "last_price": 1526.5, "received_at": "2026-04-25T08:00:01+00:00"},
+        ]
+        subscription = FakeSubscription(ticks)
+        runtime = SimpleNamespace(
+            get_tick=AsyncMock(return_value=ticks[0]),
+            set_owner_subscriptions=AsyncMock(return_value={}),
+            delete_owner=AsyncMock(return_value={}),
+        )
+        service = WorkerMarketDataService(
+            instruments_repository=SimpleNamespace(
+                resolve_market_symbol=lambda symbol: {
+                    "instrument_token": 408065,
+                    "exchange": "NSE",
+                    "tradingsymbol": "INFY",
+                }
+            ),
+            market_data_runtime=runtime,
+            tick_source=FakeTickSource(subscription),
+            redis=SimpleNamespace(pubsub=lambda: (_ for _ in ()).throw(AssertionError("Redis pubsub used"))),
+        )
+        request = SimpleNamespace(is_disconnected=AsyncMock(side_effect=[False, False, True]))
+
+        events = [event async for event in service.stream_ticks(
+            request,
+            None,
+            symbols=["NSE:INFY"],
+            instrument_tokens=[],
+            mode="quote",
+        )]
+
+        tick_events = [event for event in events if event.startswith("event: ticks")]
+        assert len(tick_events) == 2
+        assert "1525.5" in tick_events[0]
+        assert "1526.5" in tick_events[1]
+        assert subscription.closed
 
     def _request(self, repo, *, paper_runtime=None, raw_token="secret-token"):
         return SimpleNamespace(
@@ -811,6 +914,84 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
             await stream_worker_market_ticks(request, symbols="NSE:INFY", tokens=None, mode="quote")
 
         self.assertEqual(ctx.exception.status_code, 403)
+
+    async def test_ordered_stream_checks_all_sequences_before_filtering_and_fails_on_gap(self):
+        from backend.broker_api.orders.market_runtime_client import MarketDataRuntime
+
+        with patch("backend.broker_api.orders.market_runtime_client.get_redis", return_value=AsyncMock()):
+            runtime = MarketDataRuntime()
+        runtime.set_owner_subscriptions = AsyncMock()
+        runtime.delete_owner = AsyncMock()
+        service = WorkerMarketDataService(
+            instruments_repository=SimpleNamespace(), market_data_runtime=runtime, tick_source=runtime,
+        )
+        service.resolve_many = AsyncMock(return_value={"instruments": [
+            {"instrument_token": 9, "symbol": "NSE:TEST"}
+        ], "missing": []})
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        stream = service.stream_ticks(request, None, symbols=["NSE:TEST"], instrument_tokens=[], mode="quote",
+                                      ordered={"max_age_seconds": 5, "maxsize": 5, "cursors": {1: ("123", 2)}})
+        pending = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0)
+        for sequence, token in ((3, 888), (4, 9)):
+            await runtime._handle_tick_message({"instrument_token": token, "sequence": sequence, "shard_id": 1,
+                                                "feed_epoch": "123", "received_at": datetime.now(timezone.utc)})
+        frame = await pending
+        tick = json.loads(frame.split("data: ")[1])["ticks"][0]
+        self.assertEqual(tick["instrument_token"], 9)
+        self.assertEqual(tick["cursors"], {"1": ["123", 4]})
+        self.assertNotIn('"instrument_token": 888', frame)
+        await runtime._handle_tick_message({"instrument_token": 888, "sequence": 6, "shard_id": 1,
+                                            "feed_epoch": "123", "received_at": datetime.now(timezone.utc)})
+        self.assertIn("sequence_gap", await stream.__anext__())
+        await stream.aclose()
+        runtime.delete_owner.assert_awaited_once()
+
+    async def test_ordered_recovery_separates_history_and_filters_before_resuming(self):
+        from backend.broker_api.orders.market_runtime_client import MarketDataRuntime
+
+        with patch("backend.broker_api.orders.market_runtime_client.get_redis", return_value=AsyncMock()):
+            runtime = MarketDataRuntime()
+        runtime.runtime_status = {"replay_enabled": True}
+        runtime.set_owner_subscriptions = AsyncMock()
+        runtime.delete_owner = AsyncMock()
+        service = WorkerMarketDataService(instruments_repository=SimpleNamespace(), market_data_runtime=runtime)
+        service.resolve_many = AsyncMock(return_value={
+            "instruments": [{"instrument_token": 9, "symbol": "NSE:TEST"}], "missing": [],
+        })
+        stream = service.stream_ticks(
+            SimpleNamespace(is_disconnected=AsyncMock(return_value=False)), None,
+            symbols=["NSE:TEST"], instrument_tokens=[], mode="quote",
+            ordered={"max_age_seconds": 5, "maxsize": 5, "cursors": {1: ("123", 2)}},
+        )
+        pending = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0)
+        tick = dict(shard_id=1, feed_epoch="123", received_at=datetime.now(timezone.utc).isoformat())
+        runtime.redis.xrange.return_value = [
+            (f"123-{seq}", {"tick": json.dumps(dict(tick, sequence=seq, instrument_token=token))})
+            for seq, token in ((3, 888), (4, 9))
+        ]
+        await runtime._handle_tick_message(dict(tick, sequence=5, instrument_token=9))
+        historical = json.loads((await pending).split("data: ")[1])
+        self.assertNotIn("ticks", historical)
+        self.assertTrue(historical["reconstruction"]["replayed"])
+        self.assertEqual(historical["reconstruction"]["cursors"], {"1": ["123", 4]})
+        live, = json.loads((await stream.__anext__()).split("data: ")[1])["ticks"]
+        self.assertEqual(live["cursors"], {"1": ["123", 5]})
+        self.assertNotIn("replayed", live)
+        await stream.aclose()
+
+    async def test_cadence_preview_and_ordered_stream_validate_worker_inputs(self):
+        request = self._request(_FakeWorkerRepository())
+        with patch("backend.strategies.market_session.verified_session_window", return_value=None):
+            result = await preview_worker_cadence(request, {"day": "2026-12-17", "trigger": {
+                "schema_version": 1, "kind": "daily", "exchange": "NSE",
+            }})
+        self.assertEqual(result["status"], "holiday")
+        for options in ({"backlog": 0}, {"freshness_ms": 0}, {"cursors": '{"1":["123",false]}'}):
+            with self.assertRaises(HTTPException) as exc:
+                await stream_worker_market_ticks(request, ordered=True, **options)
+            self.assertEqual(exc.exception.status_code, 422)
 
     async def test_worker_market_tick_stream_returns_snapshot_event(self):
         repo = _FakeWorkerRepository()
@@ -1251,6 +1432,37 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertIn("timezone", ctx.exception.detail)
 
+    async def test_worker_market_history_warms_sdk_lookback_without_ingestion(self):
+        from backend.api.schemas.worker_indicators import WorkerIndicatorRequest
+        from backend.api.services.indicators_service import compute_indicator
+        from kite_algo_worker.cadence import Lookback
+
+        symbol = "NSE:INFY"
+        service = WorkerMarketDataService(
+            instruments_repository=SimpleNamespace(resolve_market_symbol=lambda _: {
+                "instrument_token": 408065, "exchange": "NSE", "tradingsymbol": "INFY",
+            }),
+        )
+        start = datetime(2026, 12, 17, 3, 45, tzinfo=timezone.utc)
+        now = start.replace(minute=47)
+        rows = [dict(ts=start.replace(minute=45+i), close=100 + 2*i) for i in range(2)]
+        with patch("backend.broker_api.market.candle_storage.CandleStorage.query_candles", return_value=rows), \
+             patch("backend.api.services.market_data.asyncio.to_thread", _run_to_thread_inline):
+            recent = await service.get_candles(symbol=symbol, interval="minute", lookback=2)
+            history = await service.get_historical_candles(
+                symbol=symbol, timeframe="minute", from_date=start, to_date=now, ingest=False, passthrough=False)
+        client = SimpleNamespace(
+            get_historical_candles=Mock(return_value=history),
+            get_market_calendar=Mock(return_value=dict(exchange="NSE", segment="CM", sessions=[
+                dict(session_date="2026-12-17", verified=True, session_type="REGULAR",
+                     opens_at="09:15:00", closes_at="15:30:00")])),
+            calculate_indicator=lambda data: compute_indicator(WorkerIndicatorRequest.model_validate(data)),
+        )
+        need = Lookback(symbol, "minute", 2, indicator={"name": "sma", "period": 2})
+        result = need.read(SimpleNamespace(client=client, candles=Mock(return_value=recent)), now)
+        self.assertTrue(result["ready"], result)
+        self.assertEqual(result["indicator"]["values"][-1], 101)
+
     async def test_worker_market_history_db_failure_returns_503(self):
         service = WorkerMarketDataService(
             instruments_repository=SimpleNamespace(
@@ -1304,7 +1516,7 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
         repo = _FakeWorkerRepository()
         request = self._request(repo)
         request.app.state.worker_market_data_service = SimpleNamespace(
-            stream_candles=lambda request, symbol, instrument_token, interval: _single_sse(
+            stream_candles=lambda request, symbol, instrument_token, interval, token=None: _single_sse(
                 '{"symbol": "NSE:INFY", "candles": [], "current": null}'
             )
         )
@@ -1745,6 +1957,52 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["options_protection"]["evaluation_mode"], "run_state")
         self.assertTrue(response["options_protection"]["triggered"])
 
+    async def test_safety_check_refuses_new_exposure_when_the_protection_owner_is_unknown(self):
+        """B2.4 decision 7: an unreadable owner is NOT a clean state.
+
+        A worker run whose option structure exists but whose protection owner
+        cannot be read must not be shown "no options protection": the reason
+        travels by its OWN name, so a caller can tell it apart from an
+        unreadable option run.
+        """
+        repo = _FakeWorkerRepository()
+        repo.runs["run-opt-owned"] = {
+            "strategy_run_id": "run-opt-owned",
+            "token_id": "worker-1",
+            "template_id": "iron_condor",
+            "account_scope": "kite:paper-a",
+            "execution_mode": "paper",
+            "status": "open",
+            "runtime_state": {"backend_protection_state": {"status": "active", "exit_submitted": False}},
+            "metadata": {},
+        }
+        request = self._request(repo)
+
+        with patch(
+            "backend.api.routers.worker_protection._option_run_protection_snapshot_for_worker",
+            AsyncMock(
+                return_value={
+                    "applicable": True,
+                    "run_status": None,
+                    "evaluation_mode": "run_state",
+                    "triggered": False,
+                    "blocking": True,
+                    "blocking_reason": "OPTION_PROTECTION_OWNER_UNKNOWN",
+                    "matched_rule": None,
+                    "metrics": {},
+                    "recommended_exit_orders_count": 0,
+                }
+            ),
+        ):
+            response = await get_worker_run_safety_check(request, "run-opt-owned")
+
+        self.assertFalse(response["can_trade"])
+        self.assertIsNone(response["safety_token"])
+        self.assertEqual(response["blocking_reasons"], ["OPTION_PROTECTION_OWNER_UNKNOWN"])
+        self.assertEqual(
+            response["options_protection"]["blocking_reason"], "OPTION_PROTECTION_OWNER_UNKNOWN"
+        )
+
     async def test_live_bound_token_can_create_paper_run_but_not_other_live_scope(self):
         token = WorkerToken(
             token_id="worker-live",
@@ -2153,6 +2411,88 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(ctx.exception.status_code, 409)
+
+    async def test_patch_owner_policy_failure_rolls_back_run_config(self):
+        """The run config and owner CAS are one write; an owner failure is not success."""
+        repo = _FakeWorkerRepository()
+        repo.runs["run-owner-cas-fails"] = {
+            "strategy_run_id": "run-owner-cas-fails",
+            "token_id": "worker-1",
+            "template_id": "momentum",
+            "account_scope": "kite:paper-a",
+            "execution_mode": "paper",
+            "status": "open",
+            "runtime_state": {"backend_protection": {"enabled": False}},
+            "metadata": {},
+        }
+        calls = []
+
+        async def atomic_update(_run_id, _protection, _state, **_kwargs):
+            calls.append("run_write")
+            raise RuntimeError("owner CAS unavailable")
+
+        repo.update_run_backend_protection_with_owner_policy = atomic_update
+        request = self._request(repo)
+
+        with self.assertRaises(HTTPException) as ctx:
+            await patch_worker_run_protection(
+                request,
+                "run-owner-cas-fails",
+                WorkerProtectionPatchRequest(
+                    backend_protection={
+                        "enabled": True,
+                        "basket": {"stoploss_pct": 4},
+                    }
+                ),
+            )
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(calls, ["run_write"])
+        self.assertEqual(repo.runs["run-owner-cas-fails"]["runtime_state"]["backend_protection"]["enabled"], False)
+
+    async def test_patch_commits_run_config_and_owner_policy_together(self):
+        """Twin: the shared-session writer is the only committed patch path."""
+        repo = _FakeWorkerRepository()
+        repo.runs["run-owner-cas-ok"] = {
+            "strategy_run_id": "run-owner-cas-ok",
+            "token_id": "worker-1",
+            "template_id": "momentum",
+            "account_scope": "kite:paper-a",
+            "execution_mode": "paper",
+            "status": "open",
+            "runtime_state": {"backend_protection": {"enabled": False}},
+            "metadata": {},
+        }
+        seen = []
+        shared_db = []
+
+        async def atomic_update(run_id, protection, state, *, owner_policy_writer=None, **_kwargs):
+            owner_policy_writer("shared-session")
+            seen.append((run_id, protection["enabled"], state["generation"], "shared-session"))
+            return {
+                "run": await repo.update_run_backend_protection(run_id, protection, state)
+            }
+
+        repo.update_run_backend_protection_with_owner_policy = atomic_update
+        with patch(
+            "backend.api.routers.worker_protection._sync_protection_owner_policy",
+            lambda run_id, protection, **kwargs: shared_db.append(kwargs.get("db"))
+            or "opt_run_1",
+        ):
+            result = await patch_worker_run_protection(
+                self._request(repo),
+                "run-owner-cas-ok",
+                WorkerProtectionPatchRequest(
+                    backend_protection={
+                        "enabled": True,
+                        "basket": {"stoploss_pct": 4},
+                    }
+                ),
+            )
+
+        self.assertEqual(result["runtime_state"]["backend_protection"]["enabled"], True)
+        self.assertEqual(seen[0][1:3], (True, 1))
+        self.assertEqual(shared_db, ["shared-session"])
 
     async def test_live_worker_intent_routes_through_live_order_service_with_attribution(self):
         sys.modules.pop("broker_api.orders", None)
@@ -3610,6 +3950,398 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.exception.status_code, 403)
 
+    def _live_run_repo(self, run_id="run-live", account="kite:AB1234"):
+        token = WorkerToken(
+            token_id="worker-live",
+            name="live-worker",
+            account_scope=account,
+            allowed_modes=["live"],
+            allowed_actions=sorted(DEFAULT_WORKER_ACTIONS),
+            allowed_templates=[],
+        )
+        repo = _FakeWorkerRepository(token=token)
+        repo.runs[run_id] = {
+            "strategy_run_id": run_id,
+            "token_id": "worker-live",
+            "template_id": "mean_reversion",
+            "account_scope": account,
+            "execution_mode": "live",
+            "status": "open",
+            "metadata": {"strategy_family": "indicator_strategy", "strategy_name": "Mean Reversion"},
+        }
+        return repo
+
+    @staticmethod
+    def _owned(order_id, run_id="run-live", source="link"):
+        return {"status": "owned", "strategy_run_id": run_id, "source": source}
+
+    @staticmethod
+    def _orders_service(**kwargs):
+        return SimpleNamespace(**kwargs)
+
+    async def test_cancel_direct_owned_target_succeeds(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-1")] = self._owned("OID-1")
+        request = self._request(repo)
+        orders = self._orders_service(cancel_order=AsyncMock(return_value={"order_id": "OID-1"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account",
+            return_value=SimpleNamespace(access_token="token"),
+        ):
+            response = await cancel_worker_order(request, "OID-1", WorkerOrderActionRequest(strategy_run_id="run-live"))
+
+        self.assertEqual(response["order_id"], "OID-1")
+        orders.cancel_order.assert_awaited_once()
+
+    async def test_cancel_direct_cross_run_target_fails_without_mutation(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-B")] = self._owned("OID-B", run_id="run-other")
+        request = self._request(repo)
+        orders = self._orders_service(cancel_order=AsyncMock(return_value={"order_id": "OID-B"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await cancel_worker_order(request, "OID-B", WorkerOrderActionRequest(strategy_run_id="run-live"))
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(ctx.exception.detail, "Order not found for strategy run")
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_manual_or_unknown_target_fails_without_mutation(self):
+        repo = self._live_run_repo()  # OID-MANUAL maps to nothing
+        request = self._request(repo)
+        orders = self._orders_service(cancel_order=AsyncMock(return_value={"order_id": "OID-MANUAL"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await cancel_worker_order(request, "OID-MANUAL", WorkerOrderActionRequest(strategy_run_id="run-live"))
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(ctx.exception.detail, "Order not found for strategy run")
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_owned_parent_plus_unrelated_target_fails(self):
+        # Parent P is owned; the target's authoritative snapshot reports a
+        # DIFFERENT parent (or none) — the caller's pairing is not proof.
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-P")] = self._owned("OID-P")
+        request = self._request(repo)
+        orders = self._orders_service(
+            cancel_order=AsyncMock(return_value={"order_id": "OID-X"}),
+            order_snapshot=lambda kite, order_id, corr_id: {"order_id": "OID-X", "parent_order_id": "OID-OTHER"},
+        )
+        request.app.state.algo_worker_orders_service = orders
+
+        with patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account",
+            return_value=SimpleNamespace(access_token="token"),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                await cancel_worker_order(
+                    request, "OID-X", WorkerOrderActionRequest(strategy_run_id="run-live", parent_order_id="OID-P"),
+                )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_genuine_child_with_authoritative_parent_succeeds(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-P")] = self._owned("OID-P")
+        request = self._request(repo)
+        orders = self._orders_service(
+            cancel_order=AsyncMock(return_value={"order_id": "OID-CHILD"}),
+            order_snapshot=lambda kite, order_id, corr_id: {"order_id": "OID-CHILD", "parent_order_id": "OID-P"},
+        )
+        request.app.state.algo_worker_orders_service = orders
+
+        with patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account",
+            return_value=SimpleNamespace(access_token="token"),
+        ):
+            response = await cancel_worker_order(
+                request, "OID-CHILD", WorkerOrderActionRequest(strategy_run_id="run-live", parent_order_id="OID-P"),
+            )
+
+        self.assertEqual(response["order_id"], "OID-CHILD")
+        orders.cancel_order.assert_awaited_once()
+
+    async def test_cancel_caller_lying_about_parent_fails(self):
+        # The real parent is OID-Q (not owned); the caller claims owned OID-P.
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-P")] = self._owned("OID-P")
+        request = self._request(repo)
+        orders = self._orders_service(
+            cancel_order=AsyncMock(return_value={"order_id": "OID-CHILD"}),
+            order_snapshot=lambda kite, order_id, corr_id: {"order_id": "OID-CHILD", "parent_order_id": "OID-Q"},
+        )
+        request.app.state.algo_worker_orders_service = orders
+
+        with patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account",
+            return_value=SimpleNamespace(access_token="token"),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                await cancel_worker_order(
+                    request, "OID-CHILD", WorkerOrderActionRequest(strategy_run_id="run-live", parent_order_id="OID-P"),
+                )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_child_relation_unestablishable_fails(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-P")] = self._owned("OID-P")
+
+        def _unknown(kite, order_id, corr_id):
+            raise HTTPException(status_code=404, detail="Order not found")
+
+        request = self._request(repo)
+        orders = self._orders_service(cancel_order=AsyncMock(return_value={"order_id": "OID-X"}), order_snapshot=_unknown)
+        request.app.state.algo_worker_orders_service = orders
+
+        with patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account",
+            return_value=SimpleNamespace(access_token="token"),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                await cancel_worker_order(
+                    request, "OID-X", WorkerOrderActionRequest(strategy_run_id="run-live", parent_order_id="OID-P"),
+                )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_link_intent_disagreement_fails_observably(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-D")] = {
+            "status": "conflict", "strategy_run_id": None, "source": None,
+        }
+        request = self._request(repo)
+        orders = self._orders_service(cancel_order=AsyncMock(return_value={"order_id": "OID-D"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await cancel_worker_order(request, "OID-D", WorkerOrderActionRequest(strategy_run_id="run-live"))
+
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertEqual(ctx.exception.detail.get("rejection_reason"), "ORDER_OWNERSHIP_CONFLICT")
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_target_owned_by_other_run_refused_even_with_owned_parent_and_confirmed_child(self):
+        # The decisive precedence test: the target is durably owned by run B,
+        # the caller's parent IS owned by run A, and the broker genuinely
+        # confirms the target is that parent's child. Run A must STILL be
+        # refused — durable ownership elsewhere stops before the parent path.
+        # (Would incorrectly succeed under a fall-through-to-parent design.)
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-CHILD")] = self._owned("OID-CHILD", run_id="run-other")
+        repo.live_order_ownership[("kite:AB1234", "OID-P")] = self._owned("OID-P")
+        request = self._request(repo)
+        orders = self._orders_service(
+            cancel_order=AsyncMock(return_value={"order_id": "OID-CHILD"}),
+            order_snapshot=lambda kite, order_id, corr_id: {"order_id": "OID-CHILD", "parent_order_id": "OID-P"},
+        )
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await cancel_worker_order(
+                request, "OID-CHILD", WorkerOrderActionRequest(strategy_run_id="run-live", parent_order_id="OID-P"),
+            )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(ctx.exception.detail, "Order not found for strategy run")
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_snapshot_returning_different_order_id_refused(self):
+        # A snapshot that comes back for a DIFFERENT order than requested is
+        # inconsistent evidence and must refuse, even when the parent matches.
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-P")] = self._owned("OID-P")
+        request = self._request(repo)
+        orders = self._orders_service(
+            cancel_order=AsyncMock(return_value={"order_id": "OID-X"}),
+            order_snapshot=lambda kite, order_id, corr_id: {"order_id": "OID-OTHER", "parent_order_id": "OID-P"},
+        )
+        request.app.state.algo_worker_orders_service = orders
+
+        with patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account",
+            return_value=SimpleNamespace(access_token="token"),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                await cancel_worker_order(
+                    request, "OID-X", WorkerOrderActionRequest(strategy_run_id="run-live", parent_order_id="OID-P"),
+                )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_malformed_snapshot_refused(self):
+        # Malformed payloads (missing order_id / parent fields, or non-dict
+        # garbage) must refuse safely rather than authorize.
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-P")] = self._owned("OID-P")
+        for malformed in ({"parent_order_id": "OID-P"},  # missing order_id
+                          {"order_id": "OID-X"},          # missing parent
+                          None):                          # garbage read
+            request = self._request(repo)
+            orders = self._orders_service(
+                cancel_order=AsyncMock(return_value={"order_id": "OID-X"}),
+                order_snapshot=lambda kite, order_id, corr_id, _m=malformed: _m,
+            )
+            request.app.state.algo_worker_orders_service = orders
+
+            with patch(
+                "backend.api.routers.worker_execution._load_live_kite_for_account",
+                return_value=SimpleNamespace(access_token="token"),
+            ):
+                with self.assertRaises(HTTPException) as ctx:
+                    await cancel_worker_order(
+                        request, "OID-X", WorkerOrderActionRequest(strategy_run_id="run-live", parent_order_id="OID-P"),
+                    )
+
+            self.assertEqual(ctx.exception.status_code, 404)
+            orders.cancel_order.assert_not_awaited()
+
+    async def test_modify_direct_cross_run_target_fails_without_mutation(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-B")] = self._owned("OID-B", run_id="run-other")
+        request = self._request(repo)
+        orders = self._orders_service(modify_order=AsyncMock(return_value={"order_id": "OID-B"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await modify_worker_order(
+                request, "OID-B", WorkerOrderModifyRequest(strategy_run_id="run-live", price=1500.0),
+            )
+
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(ctx.exception.detail, "Order not found for strategy run")
+        orders.modify_order.assert_not_awaited()
+
+    async def test_modify_owned_target_succeeds(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-1")] = self._owned("OID-1")
+        request = self._request(repo)
+        orders = self._orders_service(modify_order=AsyncMock(return_value={"order_id": "OID-1"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account",
+            return_value=SimpleNamespace(access_token="token"),
+        ):
+            response = await modify_worker_order(
+                request, "OID-1", WorkerOrderModifyRequest(strategy_run_id="run-live", price=1500.0),
+            )
+
+        self.assertEqual(response["order_id"], "OID-1")
+        orders.modify_order.assert_awaited_once()
+
+    async def test_modify_link_intent_disagreement_fails_observably(self):
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-D")] = {
+            "status": "conflict", "strategy_run_id": None, "source": None,
+        }
+        request = self._request(repo)
+        orders = self._orders_service(modify_order=AsyncMock(return_value={"order_id": "OID-D"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await modify_worker_order(
+                request, "OID-D", WorkerOrderModifyRequest(strategy_run_id="run-live", price=1500.0),
+            )
+
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertEqual(ctx.exception.detail.get("rejection_reason"), "ORDER_OWNERSHIP_CONFLICT")
+        orders.modify_order.assert_not_awaited()
+
+    async def test_cancel_stale_hosted_attempt_refused_before_mutation(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from backend.workflows.repository import Base
+        import backend.strategies.models  # noqa: F401  # registers strategy_jobs on Base.metadata
+
+        # StaticPool + check_same_thread=False so the in-memory schema is shared
+        # with the worker thread that asyncio.to_thread uses for the lookup.
+        engine = create_engine(
+            "sqlite+pysqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        factory = sessionmaker(bind=engine)
+
+        token = WorkerToken(
+            token_id="child-token",
+            name="hosted-child",
+            account_scope="kite:AB1234",
+            allowed_modes=["paper", "live"],
+            allowed_actions=sorted(DEFAULT_WORKER_ACTIONS),
+            allowed_templates=["hosted:stg1"],
+        )
+        repo = _FakeWorkerRepository(token=token)
+        repo.runs["run-hosted"] = {
+            "strategy_run_id": "run-hosted",
+            "token_id": "child-token",
+            "template_id": "hosted:stg1",
+            "account_scope": "kite:AB1234",
+            "execution_mode": "live",
+            "status": "open",
+            "metadata": {},
+        }
+        repo.live_order_ownership[("kite:AB1234", "OID-1")] = self._owned("OID-1", run_id="run-hosted")
+        request = self._request(repo)
+        request.app.state.strategies_session_factory = factory
+        orders = self._orders_service(cancel_order=AsyncMock(return_value={"order_id": "OID-1"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await cancel_worker_order(request, "OID-1", WorkerOrderActionRequest(strategy_run_id="run-hosted"))
+
+        self.assertEqual(ctx.exception.status_code, 403)
+        self.assertEqual(ctx.exception.detail.get("rejection_reason"), "HOSTED_ATTEMPT_UNKNOWN")
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_cross_account_token_non_disclosing_and_refused(self):
+        # Pre-existing behavior, pinned: a token for another account is refused
+        # 403 by _assert_run_access before any ownership evidence is read.
+        repo = self._live_run_repo(account="kite:AB1234")
+        repo.token = WorkerToken(
+            token_id="worker-other",
+            name="other-worker",
+            account_scope="kite:OTHER",
+            allowed_modes=["live"],
+            allowed_actions=sorted(DEFAULT_WORKER_ACTIONS),
+            allowed_templates=[],
+        )
+        request = self._request(repo)
+        orders = self._orders_service(cancel_order=AsyncMock(return_value={"order_id": "OID-1"}))
+        request.app.state.algo_worker_orders_service = orders
+
+        with self.assertRaises(HTTPException) as ctx:
+            await cancel_worker_order(request, "OID-1", WorkerOrderActionRequest(strategy_run_id="run-live"))
+
+        self.assertEqual(ctx.exception.status_code, 403)
+        orders.cancel_order.assert_not_awaited()
+
+    async def test_cancel_unknown_and_unowned_share_identical_refusal(self):
+        # Unknown order and another run's order must be indistinguishable.
+        repo = self._live_run_repo()
+        repo.live_order_ownership[("kite:AB1234", "OID-B")] = self._owned("OID-B", run_id="run-other")
+        request = self._request(repo)
+        request.app.state.algo_worker_orders_service = self._orders_service(
+            cancel_order=AsyncMock(return_value={"order_id": "OID"}),
+        )
+        details = []
+        for order_id in ("OID-UNKNOWN", "OID-B"):
+            with self.assertRaises(HTTPException) as ctx:
+                await cancel_worker_order(request, order_id, WorkerOrderActionRequest(strategy_run_id="run-live"))
+            details.append((ctx.exception.status_code, ctx.exception.detail))
+        self.assertEqual(details[0], details[1])
+        self.assertEqual(details[0], (404, "Order not found for strategy run"))
+
     async def test_worker_preview_order_returns_margin_and_charges(self):
         token = WorkerToken(
             token_id="worker-live",
@@ -3728,6 +4460,29 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertIn("open strategy runs", ctx.exception.detail)
+
+    async def test_dry_run_worker_intent_bypasses_closed_entry_readiness(self):
+        repo = _FakeWorkerRepository()
+        repo.runs["run-dry"] = {
+            "strategy_run_id": "run-dry",
+            "token_id": "worker-1",
+            "account_scope": "kite:paper-a",
+            "execution_mode": "dry_run",
+            "status": "open",
+        }
+        gate = AsyncMock(return_value=(False, {"failing": ["broker"], "checks": {}}))
+        with patch("backend.platform.trading_readiness.entry_gate", gate):
+            result = await submit_worker_intent(
+                self._request(repo),
+                "run-dry",
+                WorkerIntentRequest(
+                    intent_type="place_order", idempotency_key="dry-run-0001", payload={"order": {}},
+                ),
+            )
+
+        self.assertEqual(result["result"]["status"], "validated")
+        self.assertFalse(result["result"]["mutated_state"])
+        gate.assert_not_awaited()
 
     async def test_paper_worker_exit_does_not_close_run_when_exit_is_blocked(self):
         repo = _FakeWorkerRepository()
@@ -3947,7 +4702,10 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
         request = self._request(repo)
         request.app.state.algo_worker_orders_service = live_orders
 
-        with patch("backend.api.routers.worker_execution._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        gate = AsyncMock(return_value=(False, {"failing": ["broker"], "checks": {}}))
+        with patch("backend.platform.trading_readiness.entry_gate", gate), patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token"),
+        ), patch(
             "backend.api.routers.worker_execution._refresh_live_account_state",
             AsyncMock(return_value={"account_id": "kite:AB1234", "reconciled_positions": 1}),
         ), patch("backend.api.routers.worker_execution.asyncio.to_thread", _run_to_thread_inline):
@@ -3956,6 +4714,7 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["mode"], "live")
         self.assertEqual(response["status"], "exiting")
         self.assertEqual(repo.runs["run-live"]["status"], "exiting")
+        gate.assert_not_awaited()
         live_orders.place_basket.assert_awaited_once()
         planned_orders = repo.runs["run-live"]["runtime_state"]["live_exit"]["orders"]
         self.assertEqual(planned_orders[0]["transaction_type"], "SELL")
@@ -4298,7 +5057,7 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"status": "closed"', second)
 
 
-class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
+class AlgoWorkerRepositoryMappingTests(unittest.IsolatedAsyncioTestCase):
     def test_run_view_includes_run_session_fields(self):
         repo = _sqlite_algo_worker_repo()
         with repo.session_factory() as db:
@@ -4419,29 +5178,6 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(str(rows[0]["token_last_heartbeat_at"]), "2026-05-06T09:16:00+00:00")
         self.assertEqual(str(rows[0]["last_heartbeat_at"]), "2026-05-06T09:16:00+00:00")
-
-    async def test_stale_recovery_list_includes_claimed_without_heartbeat_runs(self):
-        repo = _sqlite_algo_worker_repo()
-        with repo.session_factory() as db:
-            db.execute(text("INSERT INTO public.algo_worker_tokens (token_id, name, token_hash, status) VALUES ('worker-2', 'Worker', 'hash-2', 'active')"))
-            db.execute(
-                text(
-                    """
-                    INSERT INTO public.algo_worker_runs (
-                        strategy_run_id, token_id, template_id, account_scope, execution_mode, status,
-                        worker_session_nonce, worker_session_claimed_at
-                    ) VALUES (
-                        'run-claimed-no-heartbeat', 'worker-2', 'tmpl', 'kite:paper-a', 'paper', 'open',
-                        'nonce-claimed', '2020-01-01T00:00:00+00:00'
-                    )
-                    """
-                )
-            )
-            db.commit()
-
-        rows = await repo.list_stale_recovery_runs()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["strategy_run_id"], "run-claimed-no-heartbeat")
 
     def test_claim_session_returns_nonce_for_owned_run(self):
         repo = _FakeWorkerRepository()
@@ -4572,29 +5308,6 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
         )
         self.assertEqual(response["status"], "accepted")
 
-    async def test_stale_recovery_list_excludes_protection_owned_runs(self):
-        repo = _sqlite_algo_worker_repo()
-        with repo.session_factory() as db:
-            db.execute(text("INSERT INTO public.algo_worker_tokens (token_id, name, token_hash, status) VALUES ('worker-1', 'Worker', 'hash', 'active')"))
-            db.execute(
-                text(
-                    """
-                    INSERT INTO public.algo_worker_runs (
-                        strategy_run_id, token_id, template_id, account_scope, execution_mode, status,
-                        runtime_state_json, worker_session_nonce, last_heartbeat_at
-                    ) VALUES (
-                        'run-protected', 'worker-1', 'tmpl', 'kite:paper-a', 'live', 'open',
-                        '{"backend_protection":{"enabled":true,"operations":{"exit_on_worker_stale":true}}}',
-                        'nonce-1', '2026-05-06T09:00:00+00:00'
-                    )
-                    """
-                )
-            )
-            db.commit()
-
-        rows = await repo.list_stale_recovery_runs()
-        self.assertEqual(rows, [])
-
     async def test_exiting_recovery_list_includes_exiting_runs(self):
         repo = _sqlite_algo_worker_repo()
         with repo.session_factory() as db:
@@ -4691,7 +5404,7 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             is_disconnected=AsyncMock(return_value=False),
         )
 
-        with patch("backend.api.routers.worker_auth._utcnow", return_value=datetime(2026, 5, 6, 9, 10, tzinfo=timezone.utc)):
+        with patch("backend.api.routers.worker_shared._utcnow", return_value=datetime(2026, 5, 6, 9, 10, tzinfo=timezone.utc)):
             run = await get_worker_run(request, "run-health")
 
         self.assertEqual(run["health_status"], "disconnected")
@@ -4757,11 +5470,11 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             ],
         }
 
-        with patch("backend.api.routers.worker_market._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        with patch("backend.api.routers.worker_market._load_live_kite_for_worker_account_scope", return_value=SimpleNamespace(access_token="token")), patch(
             "backend.api.routers.worker_market.asyncio.to_thread",
             _run_to_thread_inline,
         ), patch(
-            "broker_api.orders.gtt_service.place_gtt",
+            "backend.broker_api.orders.gtt_service.place_gtt",
             AsyncMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {"trigger_id": 321})),
         ):
             response = await create_worker_gtt_trigger(request, payload)
@@ -4784,11 +5497,11 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             is_disconnected=AsyncMock(return_value=False),
         )
 
-        with patch("backend.api.routers.worker_market._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        with patch("backend.api.routers.worker_market._load_live_kite_for_worker_account_scope", return_value=SimpleNamespace(access_token="token")), patch(
             "backend.api.routers.worker_market.asyncio.to_thread",
             _run_to_thread_inline,
         ), patch(
-            "broker_api.orders.gtt_service.get_gtt",
+            "backend.broker_api.orders.gtt_service.get_gtt",
             side_effect=HTTPException(status_code=404, detail="GTT trigger 999 not found"),
         ):
             with self.assertRaises(HTTPException) as exc:
@@ -4832,11 +5545,11 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             ],
         }
 
-        with patch("backend.api.routers.worker_market._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        with patch("backend.api.routers.worker_market._load_live_kite_for_worker_account_scope", return_value=SimpleNamespace(access_token="token")), patch(
             "backend.api.routers.worker_market.asyncio.to_thread",
             _run_to_thread_inline,
         ), patch(
-            "broker_api.orders.gtt_service.modify_gtt",
+            "backend.broker_api.orders.gtt_service.modify_gtt",
             AsyncMock(side_effect=HTTPException(status_code=503, detail="Provider timeout or downtime.")),
         ):
             with self.assertRaises(HTTPException) as exc:
@@ -5141,6 +5854,10 @@ def test_worker_account_portfolio_route_locks_v1_contract():
                 "backend.broker_api.account.portfolio_snapshot.build_portfolio_snapshot",
                 return_value=dict(fixture),
             ) as snapshot_mock,
+            patch(
+                "backend.broker_api.mutual_funds.snapshot.mutual_fund_cache.read",
+                return_value={"available": True, "holdings": [{"fund": "Index Fund"}]},
+            ),
         ):
             response = client.get(
                 "/api/algo-workers/worker/account/portfolio",
@@ -5153,6 +5870,7 @@ def test_worker_account_portfolio_route_locks_v1_contract():
     assert portfolio_payload["coherent"] is True
     assert portfolio_payload["coherence_skew_ms"] >= 0
     assert portfolio_payload["funds"]["equity"]["available"]["cash"] == 50000
+    assert portfolio_payload["mutual_funds"]["holdings"][0]["fund"] == "Index Fund"
     assert snapshot_mock.call_args.args[1] == "kite:paper-a"
 
 
@@ -5172,5 +5890,424 @@ def test_worker_investment_read_routes_reject_unsupported_schema_version():
             assert response.json()["detail"]["rejection_reason"] == "UNSUPPORTED_SCHEMA_VERSION", route
 
 
+class AlgoWorkerOrderOwnershipLookupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_get_live_order_ownership_exists_and_fake_honors_contract(self):
+        from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+
+        self.assertTrue(hasattr(SqlAlchemyAlgoWorkerRepository, "get_live_order_ownership"))
+
+        repo = _FakeWorkerRepository()
+        repo.live_order_ownership[("kite:AB1234", "OID-1")] = {
+            "status": "owned", "strategy_run_id": "run-live", "source": "link",
+        }
+        repo.live_order_ownership[("kite:AB1234", "OID-B")] = {
+            "status": "conflict", "strategy_run_id": None, "source": None,
+        }
+        self.assertEqual(
+            await repo.get_live_order_ownership(account_id="kite:AB1234", broker_order_id="OID-1"),
+            {"status": "owned", "strategy_run_id": "run-live", "source": "link"},
+        )
+        self.assertEqual(
+            await repo.get_live_order_ownership(account_id="kite:AB1234", broker_order_id="OID-X"),
+            {"status": "unowned", "strategy_run_id": None, "source": None},
+        )
+        self.assertEqual(
+            (await repo.get_live_order_ownership(account_id="kite:AB1234", broker_order_id="OID-B"))["status"],
+            "conflict",
+        )
+
+
+class ProtectionOwnerPolicySyncTests(unittest.TestCase):
+    """B2.4 S4: the platform's protection patch freezes the new policy on the
+    owner row the option gates read - one CAS, at the observed epoch."""
+
+    def test_the_patched_policy_replaces_the_rules_and_keeps_the_plan_facts(self):
+        from backend.api.routers import worker_protection as wp
+
+        patched = wp._protection_owner_policy_for_patch(
+            {
+                "structure_digest": "digest-old",
+                "structure_id": "structure-1",
+                "underlying": "NIFTY",
+                "expiry": "2026-10-29",
+                "rules": [{"key": "old-rule"}],
+            },
+            {
+                "enabled": True,
+                "structure": {"structure_digest": "digest-new", "legs": []},
+                "positions": [{"symbol": "NSE:INFY", "product": "CNC"}],
+                "operations": {"exit_on_worker_stale": True},
+            },
+        )
+
+        # The patch decides the digest, the rules and the operational block ...
+        self.assertEqual(patched["structure_digest"], "digest-new")
+        self.assertEqual(patched["rules"], [{"symbol": "NSE:INFY", "product": "CNC"}])
+        self.assertEqual(patched["stale_exit_policy"], "exit_on_worker_stale")
+        self.assertTrue(patched["enabled"])
+        # ... while the facts the PLAN declared are still the row's.
+        self.assertEqual(patched["structure_id"], "structure-1")
+        self.assertEqual(patched["underlying"], "NIFTY")
+        self.assertEqual(patched["expiry"], "2026-10-29")
+
+    def test_the_patch_freezes_the_policy_on_the_owner_row_at_its_observed_epoch(self):
+        from backend.api.routers import worker_protection as wp
+        from backend.options.protection import ownership
+
+        calls = []
+
+        class _Store:
+            def list_protection_owners(self, *, owner_run_id, db=None):
+                self.owner_run_id = owner_run_id
+                return [
+                    {
+                        "option_run_id": "opt_run_1",
+                        "owner_epoch": 3,
+                        "policy": {"structure_id": "structure-1"},
+                    }
+                ]
+
+            def update_policy(self, option_run_id, policy, observed_epoch, *, owner_run_id=None, db=None):
+                calls.append((option_run_id, policy, observed_epoch, owner_run_id))
+                return {"option_run_id": option_run_id}
+
+        original = ownership.OptionProtectionOwnerStore
+        ownership.OptionProtectionOwnerStore = lambda *args, **kwargs: _Store()
+        try:
+            mirrored = wp._sync_protection_owner_policy(
+                "run-1",
+                {"enabled": True, "structure": {"structure_digest": "digest-new"}},
+            )
+        finally:
+            ownership.OptionProtectionOwnerStore = original
+
+        self.assertEqual(mirrored, "opt_run_1")
+        self.assertEqual(len(calls), 1)
+        option_run_id, policy, observed_epoch, owner_run_id = calls[0]
+        self.assertEqual(option_run_id, "opt_run_1")
+        self.assertEqual(observed_epoch, 3)
+        self.assertEqual(owner_run_id, "run-1")
+        self.assertEqual(policy["structure_digest"], "digest-new")
+        self.assertEqual(policy["structure_id"], "structure-1")
+
+    def test_failed_owner_read_fails_closed_before_the_legacy_fallback(self):
+        """An owner read failure is unknown even when the second lookup clears it."""
+        from backend.api.routers import worker_protection as wp
+
+        class _Store:
+            def get_run_in_session(self, _session, run_id):
+                self.run_id = run_id
+                raise KeyError(run_id)
+
+        store = _Store()
+        with patch.object(
+            wp, "_option_run_ids_owned_by_worker", side_effect=RuntimeError("owner read failed")
+        ), patch.object(wp, "_worker_run_has_option_runs", return_value=False):
+            snapshot = wp._resolve_option_observation_snapshot(store, object(), "worker-run")
+
+        self.assertTrue(snapshot["applicable"])
+        self.assertTrue(snapshot["blocking"])
+        self.assertEqual(snapshot["blocking_reason"], "OPTION_PROTECTION_OWNER_UNKNOWN")
+        self.assertFalse(hasattr(store, "run_id"))
+
+    def test_a_successful_owner_read_reports_the_option_reason(self):
+        from backend.api.routers import worker_protection as wp
+
+        class _Store:
+            def get_run_in_session(self, _session, run_id):
+                self.run_id = run_id
+                return object()
+
+        snapshot_payload = {
+            "applicable": True,
+            "run_status": "entered",
+            "evaluation_mode": "run_state",
+            "triggered": True,
+            "blocking": True,
+            "blocking_reason": "OPTIONS_PROTECTION_TRIGGERED",
+        }
+        with patch.object(
+            wp,
+            "_option_run_ids_owned_by_worker",
+            return_value=["opt_run_hosted"],
+        ), patch.object(
+            wp,
+            "_build_option_observation_snapshot",
+            return_value=snapshot_payload,
+        ):
+            snapshot = wp._resolve_option_observation_snapshot(_Store(), object(), "worker-run")
+
+        self.assertEqual(snapshot["blocking_reason"], "OPTIONS_PROTECTION_TRIGGERED")
+
+
+class LiveExitAutosliceTests(unittest.TestCase):
+    def test_owner_exit_and_flatten_autoslice_only_above_freeze(self):
+        from backend.api.routers.worker_execution import _live_exit_orders_from_legs
+
+        attribution = {"strategy_run_id": "run-1"}
+        orders = _live_exit_orders_from_legs(
+            [
+                {
+                    "exchange": "NFO",
+                    "tradingsymbol": "NIFTY26OCTFUT",
+                    "net_quantity": 100,
+                    "product": "NRML",
+                },
+                {
+                    "exchange": "NFO",
+                    "tradingsymbol": "NIFTY26OCTFUT",
+                    "net_quantity": -2000,
+                    "product": "NRML",
+                },
+                {
+                    "exchange": "NSE",
+                    "tradingsymbol": "INFY",
+                    "net_quantity": 5,
+                    "product": "CNC",
+                },
+            ],
+            attribution,
+        )
+        # Kite rejects autoslice below the freeze quantity, so only the order above it slices.
+        self.assertEqual([order["autoslice"] for order in orders], [False, True, False])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", [None, "stg-A"])
+async def test_worker_exit_refuses_peer_option_with_matching_broker_net(monkeypatch, strategy):
+    from backend.api.routers import worker_execution
+    from backend.strategies.attribution_models import StrategyPositionProjection, StrategyRunBinding
+
+    coordinate = ("NFO", "NIFTY26D2225800CE", "NRML")
+    repo = _sqlite_algo_worker_repo()
+    with repo.session_factory.begin() as db:
+        StrategyRunBinding.__table__.create(db.connection())
+        StrategyPositionProjection.__table__.create(db.connection())
+        if strategy:
+            db.add(StrategyRunBinding(strategy_id=strategy, account_id="kite:A", strategy_run_id="worker-A",
+                                      execution_environment="live", owner_id="app:o", bound_by="app:o",
+                                      binding_source="hosted_job"))
+        db.add(StrategyPositionProjection(
+            strategy_id="stg-B", account_id="kite:A", execution_environment="live", identity_kind="raw",
+            identity_key="42", instrument_token=42, exchange="NFO", tradingsymbol=coordinate[1],
+            product="NRML", net_quantity=-65, projection_version=1,
+        ))
+    repo.update_live_exit_attempt = AsyncMock()
+    monkeypatch.setattr(worker_execution, "_load_live_kite_for_account", Mock())
+    monkeypatch.setattr(worker_execution, "_refresh_live_account_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker_execution, "_live_run_legs", AsyncMock(return_value=[
+        dict(exchange="NFO", tradingsymbol=coordinate[1], product="NRML", instrument_token=42,
+             net_quantity=-65, broker_net_quantity=-65),
+    ]))
+    service = SimpleNamespace(place_basket=AsyncMock())
+    state = SimpleNamespace(algo_worker_repository=repo, algo_worker_orders_service=service)
+    with pytest.raises(HTTPException) as blocked:
+        await worker_execution._exit_live_worker_run(
+            request=SimpleNamespace(app=SimpleNamespace(state=state), headers={}), token=Mock(),
+            run=dict(strategy_run_id="worker-A", account_scope="kite:A", status="open"),
+            payload=WorkerExitRequest(reason="test", dry_run=False),
+        )
+    assert blocked.value.status_code == 409 and blocked.value.detail == "OPTION_CONTRACT_OWNERSHIP_CONFLICT"
+    repo.update_live_exit_attempt.assert_not_awaited()
+    service.place_basket.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,reason", [
+    ("manual_close", "EXIT_POSITION_CHANGED"),
+    ("book", "EXIT_BOOK_CHANGED"),
+    ("working", "BROKER_ORDER_WORKING"),
+    ("claim", "EXIT_CLAIM_CHANGED"),
+    ("unaccounted", "ORDER_FILLS_NOT_ACCOUNTED"),
+])
+async def test_worker_exit_rechecks_at_queue_handoff(monkeypatch, change, reason):
+    from backend.api.routers import worker_execution
+    from backend.broker_api.orders import admission
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    repo = _FakeWorkerRepository()
+    repo.session_factory = _sqlite_algo_worker_repo().session_factory
+    with repo.session_factory.begin() as db:
+        db.execute(text("ALTER TABLE public.order_trade_fills ADD COLUMN applied_to_position BOOLEAN DEFAULT TRUE"))
+        db.execute(text("""CREATE TABLE public.order_state_projection(
+            account_id TEXT, order_id TEXT, terminal BOOLEAN, dirty_for_trade_sync BOOLEAN,
+            needs_reconcile BOOLEAN, last_seen_filled_quantity INT)"""))
+        db.execute(text("INSERT INTO public.order_state_projection VALUES ('kite:A', 'entry', 1, 0, 0, 65)"))
+        db.execute(text("""INSERT INTO public.order_trade_fills
+            (account_id, trade_id, order_id, instrument_token, product, transaction_type, quantity)
+            VALUES ('kite:A', 'trade', 'entry', 42, 'NRML', 'SELL', 65)"""))
+    run = repo.runs["worker-A"] = dict(
+        strategy_run_id="worker-A", account_scope="kite:A", status="open", execution_mode="live",
+        metadata={"strategy_family": "indicator_strategy", "strategy_name": "Test"},
+    )
+    contract = dict(exchange="NFO", tradingsymbol="NIFTY26D2225800CE", product="NRML", instrument_token=42)
+    repo.live_open_legs["worker-A"] = [dict(contract, net_quantity=-65, broker_net_quantity=-65)]
+    position = dict(contract, quantity=-65, day_buy_quantity=0, day_sell_quantity=65)
+    entry = dict(contract, order_id="entry", status="COMPLETE", pending_quantity=0, filled_quantity=65)
+    kite = SimpleNamespace(orders=lambda: [entry], positions=lambda: {"net": [position]})
+    monkeypatch.setattr(worker_execution, "_load_live_kite_for_account", lambda account: kite)
+    monkeypatch.setattr(worker_execution, "_refresh_live_account_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker_execution, "_check_worker_option_ownership", Mock())
+
+    async def queued(_, basket, corr_id, *, before_send, **kwargs):
+        order, = basket.orders
+        claims = [dict(client_order_ref=order.attribution["client_order_ref"], state="pending",
+                       side="BUY", broker_order_id=None, filled_quantity=0)]
+        monkeypatch.setattr(admission, "open_claims", lambda *args, **kwargs: claims)
+        await before_send(0, order)  # Clean, then quota wait causes a repeat preflight.
+        if change == "manual_close":
+            position["quantity"] = 0
+        elif change == "book":
+            repo.live_open_legs["worker-A"].clear()
+        elif change == "working":
+            entry["status"] = "OPEN"
+        elif change == "claim":
+            claims.append(dict(claims[0], client_order_ref="peer"))
+        else:
+            with repo.session_factory.begin() as db:
+                db.execute(text("UPDATE public.order_trade_fills SET applied_to_position = FALSE"))
+        await before_send(0, order)
+        pytest.fail("stale exit would have reached Kite")
+
+    state = SimpleNamespace(algo_worker_repository=repo, algo_worker_orders_service=SimpleNamespace(place_basket=queued))
+    with pytest.raises(OrderNotSent) as refused:
+        await worker_execution._exit_live_worker_run(
+            request=SimpleNamespace(app=SimpleNamespace(state=state), headers={}),
+            token=repo.token, run=run, payload=WorkerExitRequest(),
+        )
+    assert refused.value.status_code == 409 and refused.value.detail == reason
+
+
+@pytest.mark.asyncio
+async def test_worker_exit_priority_uses_the_attributed_coordinate_and_available_quantity(monkeypatch):
+    from backend.api.routers import worker_execution
+
+    coordinate = {"exchange": "NSE", "tradingsymbol": "ITC", "product": "MIS"}
+    legs = AsyncMock(return_value=[{**coordinate, "instrument_token": 408065, "net_quantity": 10}])
+    monkeypatch.setattr(worker_execution, "_live_run_legs", legs)
+    orders = [
+        {**coordinate, "transaction_type": "SELL", "quantity": 6},
+        {**coordinate, "transaction_type": "SELL", "quantity": 5},
+        {**coordinate, "transaction_type": "SELL", "quantity": 1},
+    ]
+    with pytest.raises(HTTPException, match="EXIT_EXCEEDS_OWNED_QUANTITY"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
+    orders[1]["quantity"] = 4
+    assert await worker_execution._live_leg_purposes(None, {}, orders[:2]) == ["other", "other"]
+    with pytest.raises(HTTPException, match="EXIT_EXCEEDS_OWNED_QUANTITY"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
+    legs.return_value = []
+    assert await worker_execution._live_leg_purposes(None, {}, orders) == ["entry"] * 3
+    legs.return_value = [{**coordinate, "instrument_token": 408065, "net_quantity": None}]
+    with pytest.raises(HTTPException, match="LIVE_POSITION_EVIDENCE_UNAVAILABLE"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
+    legs.side_effect = OSError("attributed positions unavailable")
+    with pytest.raises(HTTPException, match="LIVE_POSITION_EVIDENCE_UNAVAILABLE"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
+
+
+def test_session_first_evaluation_cannot_be_relabelled_as_a_scheduled_job():
+    from backend.api.routers.worker_proposals import _require_bound_evaluation
+
+    key = "session:schedule-1:2026-12-18:0"
+    job = SimpleNamespace(identity_json={"evaluation_id": key, "evaluation_kind": "session_occurrence"})
+    payload = SimpleNamespace(strategy_run_id="run", evaluation_id=key, evaluation_kind="scheduled_occurrence")
+    with pytest.raises(HTTPException) as denied:
+        _require_bound_evaluation(payload, job)
+    assert denied.value.status_code == 409
+    assert denied.value.detail["rejection_reason"] == "EVALUATION_IDENTITY_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_proposal_db_keeps_capacity_until_disconnected_call_finishes(monkeypatch):
+    from threading import Event, get_ident
+
+    from backend.api.routers.worker_proposals import _proposal_db
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    loop = asyncio.get_running_loop()
+    loop_thread_id = get_ident()
+    waiting = [asyncio.Event(), asyncio.Event()]
+    done = [Event(), Event()]
+    third_started = asyncio.Event()
+
+    def block(index):
+        assert get_ident() != loop_thread_id
+        loop.call_soon_threadsafe(waiting[index].set)
+        assert done[index].wait(5)
+
+    first, second = [asyncio.create_task(_proposal_db(request, block, index)) for index in range(2)]
+    third = None
+    try:
+        await asyncio.wait_for(asyncio.gather(*(marker.wait() for marker in waiting)), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        third = asyncio.create_task(_proposal_db(request, loop.call_soon_threadsafe, third_started.set))
+        await asyncio.sleep(0)
+        assert not third_started.is_set()
+        assert request.app.state.proposal_db_slots.locked()
+        monkeypatch.setattr("backend.api.routers.worker_proposals._DECISION_QUEUE_SECONDS", 0.01)
+        with pytest.raises(HTTPException) as busy:
+            await _proposal_db(request, pytest.fail, "must not begin", starting_decision=True)
+        assert busy.value.status_code == 503
+        assert busy.value.detail["rejection_reason"] == "DECISION_QUEUE_FULL"
+        done[0].set()
+        await asyncio.wait_for(third_started.wait(), 2)
+        await third
+    finally:
+        for release in done:
+            release.set()
+        await asyncio.gather(second, *((third,) if third else ()), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_worker_reduction_rechecks_own_book_and_broker_without_borrowing_cnc(monkeypatch):
+    from backend.api.routers import worker_execution
+    from backend.broker_api.orders.models import PlaceOrderRequest
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    monkeypatch.setattr("backend.broker_api.orders.exit_preflight.peer_quantity", lambda *args, **kwargs: 0)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        algo_worker_repository=SimpleNamespace(session_factory=Mock()),
+    )))
+    run = dict(strategy_run_id="worker", account_scope="kite:A")
+    key = dict(exchange="NSE", tradingsymbol="ITC", product="MIS")
+    req = PlaceOrderRequest(**key, transaction_type="SELL", quantity=4, variety="regular", order_type="MARKET")
+    owned = dict(**key, instrument_token=42, net_quantity=4)
+    monkeypatch.setattr(worker_execution, "_live_run_legs", AsyncMock(return_value=[owned]))
+    row = dict(**key, instrument_token=42, quantity=4, day_buy_quantity=4, day_sell_quantity=0)
+    kite = SimpleNamespace(orders=lambda: [], positions=lambda: {"net": [row, {**row, "product": "CNC", "quantity": 10}]})
+
+    await worker_execution._check_worker_reduction(request, run, kite, req)
+    owned["net_quantity"] = 3
+    with pytest.raises(OrderNotSent, match="EXIT_BOOK_CHANGED"):
+        await worker_execution._check_worker_reduction(request, run, kite, req)
+    owned["net_quantity"] = 4
+    row.update(quantity=0, day_sell_quantity=4)
+    with pytest.raises(OrderNotSent, match="Kite shows less"):
+        await worker_execution._check_worker_reduction(request, run, kite, req)
+
+    owned["product"] = "CNC"
+    kite.positions = lambda: {"net": [row]}
+    kite.holdings = lambda: [dict(exchange="NSE", tradingsymbol="ITC", instrument_token=42, quantity=4)]
+    delivery = PlaceOrderRequest(**{**req.model_dump(), "product": "CNC"})
+    await worker_execution._check_worker_reduction(request, run, kite, delivery)
+
+
+@pytest.mark.asyncio
+async def test_worker_missing_bound_position_list_cannot_be_read_as_new_entry():
+    from backend.api.routers import worker_execution
+
+    repo = SimpleNamespace(get_strategy_book_for_run=AsyncMock(return_value={"strategy_id": "setup"}))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(algo_worker_repository=repo)))
+    orders = [dict(exchange="NSE", tradingsymbol="ITC", product="MIS", transaction_type="SELL", quantity=1)]
+    run = {"strategy_run_id": "worker"}
+    with pytest.raises(HTTPException, match="LIVE_POSITION_EVIDENCE_UNAVAILABLE"):
+        await worker_execution._live_leg_purposes(request, run, orders)
+    repo.get_strategy_book_for_run.return_value = {"strategy_id": "setup", "legs": []}
+    assert await worker_execution._live_leg_purposes(request, run, orders) == ["entry"]

@@ -9,7 +9,6 @@ from typing import Any
 from backend.execution_accounting.contracts import ExecutionCostContract
 from backend.journaling.models import DecisionActorType, DecisionType, JournalDecisionEvent, JournalSourceLink, SourceType
 from backend.journaling.service import JournalService
-from scripts.backfill_journal_v2 import run_backfill
 
 
 ENV_ID = "00000000-0000-4000-8000-000000001001"
@@ -267,51 +266,6 @@ class _FakeV2FillRepository:
     def list_unresolved_items(self, *, environment_id: str, limit: int = 200, offset: int = 0):
         items = [item for item in self.unresolved_items if str(item.get("environment_id")) == str(environment_id)]
         return items[offset : offset + limit]
-
-
-def test_v2_backfill_dry_run_does_not_write():
-    repo = _FakeProjectionRepository()
-    service = JournalService(repository=repo)  # type: ignore[arg-type]
-
-    result = service.backfill_v1_review_notes_to_v2(apply=False, limit=10, mode="paper")
-
-    assert result["apply"] is False
-    assert result["scanned"] == 1
-    assert result["created"] == 0
-    assert result["updated"] == 0
-    assert repo.created_notes == []
-    assert repo.timeline_events == []
-
-
-def test_v2_backfill_apply_writes_notes_and_timeline():
-    repo = _FakeProjectionRepository()
-    service = JournalService(repository=repo)  # type: ignore[arg-type]
-
-    result = service.backfill_v1_review_notes_to_v2(apply=True, limit=10)
-
-    assert result["apply"] is True
-    assert result["created"] == 1
-    assert result["updated"] == 1
-    assert repo.created_notes[0]["note_type"] == "post_exit_review"
-    assert repo.created_notes[0]["metadata"]["source"] == "v1_review_notes"
-    assert repo.created_notes[0]["metadata"]["identity_rule_version"] == "v1_legacy_backfill"
-    assert any(item["event_type"] == "legacy_decision_event_backfilled" for item in repo.timeline_events)
-
-
-def test_backfill_script_entrypoint_uses_service(monkeypatch):
-    fake_result = {"apply": False, "scanned": 2}
-
-    class _FakeService:
-        def backfill_v1_review_notes_to_v2(self, **kwargs):
-            assert kwargs["apply"] is False
-            assert kwargs["limit"] == 5
-            assert kwargs["mode"] == "paper"
-            assert kwargs["account_scope"] == "kite:paper-e2e"
-            return fake_result
-
-    monkeypatch.setattr("scripts.backfill_journal_v2.JournalService", lambda: _FakeService())
-    result = run_backfill(apply=False, limit=5, mode="paper", account_scope="kite:paper-e2e")
-    assert result == fake_result
 
 
 def test_live_and_paper_with_same_strategy_run_id_separate_environments_and_episodes():

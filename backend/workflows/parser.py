@@ -23,7 +23,7 @@ Dependency-free: stdlib + PyYAML only.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Optional
 
 import yaml
 

@@ -31,7 +31,8 @@ Environment:
 
 This module imports cleanly WITHOUT backend.app dependencies: every heavy
 import (SQLAlchemy engine, repositories, redis, market-runtime client) happens
-inside :func:`main`. Compose/service wiring is deliberately deferred.
+inside :func:`build_alerts_components`. Compose/service wiring is deliberately
+deferred.
 """
 
 from __future__ import annotations
@@ -40,9 +41,11 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import signal
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -134,7 +137,8 @@ def resolve_catalog_instrument_tokens(
     session_factory: Callable[[], Any],
     *,
     fallback_tokens: Optional[Dict[str, int]] = None,
-) -> Dict[str, int]:
+    canonical_only: bool = False,
+) -> tuple[Dict[str, int], Dict[str, str]]:
     """Resolve active alert symbols through the shared catalog.
 
     Rejection classes (C2):
@@ -159,13 +163,14 @@ def resolve_catalog_instrument_tokens(
         CatalogUnavailableError,
         InstrumentCatalog,
         InstrumentNotFoundError,
+        MissingExchangeError,
     )
 
     fallback_tokens = {
         str(key).strip().upper(): int(token)
         for key, token in (fallback_tokens or {}).items()
     }
-    policy = os.environ.get("ALERTS_INSTRUMENT_TOKEN_FALLBACK", "").strip().lower()
+    policy = "" if canonical_only else os.environ.get("ALERTS_INSTRUMENT_TOKEN_FALLBACK", "").strip().lower()
     catalog = InstrumentCatalog(db=session_factory)
     resolved: Dict[str, int] = {}
     rejected: Dict[str, str] = {}
@@ -183,6 +188,8 @@ def resolve_catalog_instrument_tokens(
     def _fallback_allowed() -> bool:
         return policy == "always"
 
+    if instrument_keys and canonical_only and not _initialized():
+        raise CatalogUnavailableError("No published catalog for active standalone alerts")
     for instrument_key in sorted({str(key).strip().upper() for key in instrument_keys if str(key).strip()}):
         try:
             descriptor = catalog.resolve_public_key(instrument_key)
@@ -203,7 +210,15 @@ def resolve_catalog_instrument_tokens(
             )
             rejected[instrument_key] = "ambiguous"
             continue
+        except MissingExchangeError:
+            if not canonical_only:
+                raise
+            rejected[instrument_key] = "missing_exchange"
+            continue
         except InstrumentNotFoundError:
+            if canonical_only:
+                rejected[instrument_key] = "not_found"
+                continue
             lifecycle = None
             try:
                 lifecycle = catalog.lifecycle_for_public_key(instrument_key)
@@ -270,6 +285,90 @@ def resolve_catalog_instrument_tokens(
             continue
         resolved[instrument_key] = descriptor.broker_token
     return resolved, rejected
+
+
+def _active_instrument_keys(workflow_repo: Any) -> set[str]:
+    return {
+        str(sub.instrument_key).strip().upper()
+        for sub in workflow_repo.list_active_subscriptions()
+        if str(sub.instrument_key).strip()
+    }
+
+
+def _standalone_refresh_interval_s() -> float:
+    from backend.workflows.runtime import MARKET_RUNTIME_OWNER_LEASE_TTL_S
+
+    try:
+        ttl = float(os.environ.get("MARKET_RUNTIME_OWNER_LEASE_TTL_SEC", MARKET_RUNTIME_OWNER_LEASE_TTL_S))
+    except ValueError:
+        ttl = MARKET_RUNTIME_OWNER_LEASE_TTL_S
+    if not math.isfinite(ttl) or ttl <= 0:
+        ttl = MARKET_RUNTIME_OWNER_LEASE_TTL_S
+    return min(10.0, ttl / 3.0)
+
+
+async def run_standalone_market_subscriptions(
+    session_factory: Any,
+    stop: asyncio.Event,
+    *,
+    interval_s: Optional[float] = None,
+    report: Optional[Callable[[str, str], Any]] = None,
+) -> None:
+    """Trusted finance-app bridge for a standalone worker with no signing key."""
+    from backend.broker_api.orders.market_runtime_client import get_market_runtime_client
+    from backend.workflows.repository import SqlAlchemyWorkflowRepository
+
+    if os.environ.get("MARKET_RUNTIME_REQUIRE_AUTH") != "1":
+        raise RuntimeError("Standalone subscription delegation requires signed market-runtime calls")
+    interval_s = _standalone_refresh_interval_s() if interval_s is None else interval_s
+    repo = SqlAlchemyWorkflowRepository(session_factory)
+    owner_id = f"finance-app-alerts:standalone:{uuid.uuid4()}"
+    client = None
+    owner_may_exist = False
+
+    def load():
+        return resolve_catalog_instrument_tokens(
+            _active_instrument_keys(repo), session_factory, canonical_only=True,
+        )
+
+    def status(state: str, detail: str) -> None:
+        if report is not None:
+            report(state, detail)
+
+    try:
+        while not stop.is_set():
+            try:
+                tokens, rejected = await asyncio.to_thread(load)
+                if stop.is_set():
+                    break
+                if tokens:
+                    client = await get_market_runtime_client()
+                    # A failed reply can still leave an owner on the remote.
+                    owner_may_exist = True
+                    await client.set_owner_subscriptions(owner_id, {int(token): "full" for token in tokens.values()})
+                elif owner_may_exist:
+                    await client.delete_owner(owner_id)
+                    owner_may_exist = False
+                if rejected:
+                    status("degraded", f"{len(rejected)} active alert binding(s) unavailable in the catalog")
+                else:
+                    status("healthy", f"{len(tokens)} standalone alert binding(s) synchronized")
+            except Exception as exc:
+                # Keep the remote lease until it expires. An unavailable
+                # database does not prove either an empty or a fresh snapshot.
+                logger.warning("Standalone alert subscription refresh failed (%s)", type(exc).__name__)
+                status("degraded", "Standalone alert subscription refresh failed")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval_s)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        if owner_may_exist and client is not None:
+            try:
+                await client.delete_owner(owner_id)
+            except Exception as exc:
+                logger.warning("Standalone alert subscription cleanup failed (%s)", type(exc).__name__)
+        status("stopped", "Standalone alert subscription refresh stopped")
 
 
 def delivery_enabled() -> bool:
@@ -416,6 +515,148 @@ class _SupervisedTask:
     required: bool = True
 
 
+@dataclass
+class AlertsComponents:
+    worker: Any
+    delivery_worker: Any
+    screener_scheduler: Any
+    engine: Any
+    owns_engine: bool
+    redis_client: Any
+    owner_lock: Any
+    start_owner: Any
+    release_owner: Any
+    stats_extras: Callable[[], Dict[str, Any]]
+    embedded: bool = False
+
+
+class AlertsEngineOwnerLock:
+    """Redis lease and a PostgreSQL guard held until the engine drains."""
+
+    KEY = "alerts:engine:owner"
+    DATABASE_LOCK_KEY = 700100202
+
+    def __init__(
+        self,
+        redis_client: Any,
+        *,
+        ttl_s: int = 30,
+        refresh_s: float = 10.0,
+        token: Optional[str] = None,
+        engine: Any = None,
+    ) -> None:
+        self.redis = redis_client
+        self.ttl_s = max(3, int(ttl_s))
+        self.refresh_s = max(1.0, float(refresh_s))
+        self.token = token or str(uuid.uuid4())
+        self.lost_reason: Optional[str] = None
+        self.engine = engine
+        self._owner_connection = None
+
+    async def acquire(self) -> bool:
+        if self._owner_connection is not None:
+            return False
+        if self.engine is not None:
+            from backend.shared.advisory_lock import try_session_lock
+
+            # A Redis TTL can expire before the previous engine has observed
+            # the loss and drained. The database session spans that gap.
+            claim = asyncio.create_task(asyncio.to_thread(
+                try_session_lock, self.engine, self.DATABASE_LOCK_KEY,
+            ))
+            try:
+                self._owner_connection = await asyncio.shield(claim)
+            except asyncio.CancelledError:
+                connection = await claim
+                if connection is not None:
+                    connection.close()
+                raise
+            if self._owner_connection is None:
+                return False
+        acquired = False
+        try:
+            acquired = bool(await asyncio.wait_for(
+                self.redis.set(self.KEY, self.token, nx=True, ex=self.ttl_s),
+                timeout=self.refresh_s,
+            ))
+            if acquired:
+                self.lost_reason = None
+            return acquired
+        finally:
+            if not acquired:
+                self._release_database_lock()
+
+    def _release_database_lock(self) -> None:
+        if self._owner_connection is not None:
+            self._owner_connection.close()
+            self._owner_connection = None
+
+    async def wait_acquire(self, stop: asyncio.Event, retry_s: float = 5.0) -> bool:
+        """Retry until the lease is ours or ``stop`` is set.
+
+        On a redeploy the new process can start while the old lease is still
+        live (up to ``ttl_s``), and a standalone worker may hold it on purpose.
+        Waiting instead of giving up means the engine takes over as soon as the
+        other holder is gone. Returns False only when stopped.
+        """
+        while not stop.is_set():
+            try:
+                if await self.acquire():
+                    return True
+            except Exception:
+                logger.debug("alerts engine owner lock retry failed", exc_info=True)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=retry_s)
+            except asyncio.TimeoutError:
+                pass
+        return False
+
+    async def refresh(self) -> bool:
+        result = await self.redis.eval(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end",
+            1,
+            self.KEY,
+            self.token,
+            self.ttl_s,
+        )
+        return bool(result)
+
+    async def release(self) -> None:
+        try:
+            await asyncio.wait_for(
+                self.redis.eval(
+                    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    "return redis.call('del', KEYS[1]) else return 0 end",
+                    1,
+                    self.KEY,
+                    self.token,
+                ),
+                timeout=self.refresh_s,
+            )
+        finally:
+            self._release_database_lock()
+
+    async def keepalive(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.refresh_s)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                if not await asyncio.wait_for(self.refresh(), timeout=self.refresh_s):
+                    self.lost_reason = "owner lock lost"
+                    logger.error("alerts engine owner lock lost; stopping components")
+                    stop.set()
+                    return
+            except Exception:
+                self.lost_reason = "owner lock refresh failed"
+                logger.error("alerts engine owner lock refresh failed; stopping components", exc_info=True)
+                stop.set()
+                return
+
+
 async def supervise(
     worker: Any,
     delivery_worker: Any,
@@ -425,7 +666,10 @@ async def supervise(
     screener_scheduler: Any = None,
     restart_backoff_s: Optional[float] = None,
     max_consecutive_failures: Optional[int] = None,
+    crash_window_s: float = 600.0,
     release_owner: Any = None,
+    start_owner: Any = None,
+    owner_alert: Any = None,
 ) -> list:
     """Run the required tasks until ``stop``, restarting crashes with backoff.
 
@@ -444,16 +688,16 @@ async def supervise(
     """
     if restart_backoff_s is None:
         try:
-            restart_backoff_s = float(os.environ.get("ALERTS_TASK_RESTART_BACKOFF_S", "5"))
+            restart_backoff_s = float(os.environ.get("ALERTS_TASK_RESTART_BACKOFF_S", "1"))
         except ValueError:
-            restart_backoff_s = 5.0
+            restart_backoff_s = 1.0
     if max_consecutive_failures is None:
         try:
             max_consecutive_failures = int(
-                os.environ.get("ALERTS_TASK_MAX_CONSECUTIVE_FAILURES", "3")
+                os.environ.get("ALERTS_TASK_MAX_CONSECUTIVE_FAILURES", "5")
             )
         except ValueError:
-            max_consecutive_failures = 3
+            max_consecutive_failures = 5
 
     specs: List[_SupervisedTask] = [
         _SupervisedTask(
@@ -489,6 +733,7 @@ async def supervise(
 
     live: Dict[asyncio.Task, _SupervisedTask] = {}
     failures: Dict[str, int] = {spec.name: 0 for spec in specs}
+    failure_times: Dict[str, List[float]] = {spec.name: [] for spec in specs}
     exit_reasons: Dict[str, Any] = {}
 
     def _launch(spec: _SupervisedTask) -> None:
@@ -531,7 +776,14 @@ async def supervise(
                         f"{type(exc).__name__}: {exc}" if exc else "ended unexpectedly"
                     )
                 exit_reasons[spec.name] = reason
-                failures[spec.name] += 1
+                failed_at = time.monotonic()
+                recent = [
+                    item for item in failure_times[spec.name]
+                    if failed_at - item <= crash_window_s
+                ]
+                recent.append(failed_at)
+                failure_times[spec.name] = recent
+                failures[spec.name] = len(recent)
                 logger.error(
                     "worker task %s ended (%s); failure %d of %d",
                     spec.name, reason, failures[spec.name], max_consecutive_failures,
@@ -555,7 +807,7 @@ async def supervise(
                         logger.warning(
                             "teardown for %s failed", spec.name, exc_info=True
                         )
-                if failures[spec.name] > max_consecutive_failures:
+                if failures[spec.name] >= max_consecutive_failures:
                     logger.error(
                         "worker task %s exceeded %d consecutive failures; not restarting",
                         spec.name, max_consecutive_failures,
@@ -566,9 +818,26 @@ async def supervise(
                         restarts=failures[spec.name],
                         last_exit_reason=reason,
                     )
+                    try:
+                        if owner_alert is None:
+                            from backend.platform.owner_alerts import alert_owner_nowait
+
+                            alert = alert_owner_nowait
+                        else:
+                            alert = owner_alert
+                        alert(
+                            key=f"alerts-component-down:{spec.name}",
+                            title="Alerts component stopped",
+                            message=(
+                                f"{spec.name} crashed {failures[spec.name]} times "
+                                f"within {int(crash_window_s)} seconds and remains stopped: {reason}"
+                            ),
+                        )
+                    except Exception:
+                        logger.warning("owner alert for %s failed", spec.name, exc_info=True)
                     continue
                 backoff = min(
-                    restart_backoff_s * (2 ** (failures[spec.name] - 1)), 300.0
+                    restart_backoff_s * (2 ** (failures[spec.name] - 1)), 60.0
                 )
                 _schedule_liveness(
                     worker, spec.name,
@@ -589,6 +858,17 @@ async def supervise(
                     pass
                 except asyncio.CancelledError:
                     raise
+                if spec.name == "evaluation-worker" and start_owner is not None:
+                    try:
+                        result = start_owner()
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        logger.warning(
+                            "market-runtime owner restore for %s failed",
+                            spec.name,
+                            exc_info=True,
+                        )
                 _launch(spec)
     finally:
         watcher.cancel()
@@ -678,21 +958,24 @@ async def _log_market_runtime_cache_generation() -> None:
         logger.debug("market-runtime instrument health check unavailable", exc_info=True)
 
 
-async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
-    logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO"),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-
-    try:
-        database_url = resolve_database_url()
-    except ValueError as exc:
-        logger.error("invalid alerts database configuration: %s", exc)
-        return 2
+async def build_alerts_components(
+    *,
+    engine: Any = None,
+    session_factory: Any = None,
+    tick_source: Any = None,
+    extra_tokens: Optional[Dict[str, int]] = None,
+    embedded: bool = False,
+    activity_tracker: Any = None,
+) -> AlertsComponents:
+    """Assemble alerts runtime components without process-level side effects."""
+    delegated_subscriptions = not embedded and os.environ.get("MARKET_RUNTIME_REQUIRE_AUTH") == "1"
+    if delegated_subscriptions and os.environ.get("MARKET_RUNTIME_AUTH_SECRET"):
+        raise RuntimeError("Standalone alerts must not receive the market-runtime signing key")
+    owns_engine = engine is None
+    database_url = resolve_database_url() if owns_engine else None
     redis_url = os.environ.get("REDIS_URL")
     if not redis_url:
-        logger.error("REDIS_URL is required (tick + completed-candle pub/sub)")
-        return 2
+        raise RuntimeError("REDIS_URL is required (tick + completed-candle pub/sub)")
     market_runtime_url = os.environ.get("MARKET_RUNTIME_URL", "").strip()
     if market_runtime_url:
         # Bridge onto the variable the market-runtime client actually reads.
@@ -712,6 +995,8 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
     from backend.workflows.repository import SqlAlchemyWorkflowRepository
     from backend.workflows.runtime import (
         EvaluationWorker,
+        EmbeddedTickFanout,
+        EmbeddedTickSource,
         MARKET_RUNTIME_OWNER_LEASE_TTL_S,
         PgCandleHistory,
         RedisCandleSource,
@@ -719,25 +1004,26 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
         build_market_session_provider,
     )
 
-    engine = create_engine(database_url, pool_pre_ping=True)
-    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    if engine is None:
+        engine = create_engine(database_url, pool_pre_ping=True)
+    if session_factory is None:
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     workflow_repo = SqlAlchemyWorkflowRepository(session_factory)
     notification_repo = SqlAlchemyNotificationRepository(session_factory)
-    configured_tokens = build_instrument_tokens()
+    resolver_options = (
+        {"canonical_only": True} if delegated_subscriptions
+        else {"fallback_tokens": build_instrument_tokens()}
+    )
     # C1: the registry is the ONLY mutable binding state. It starts from the
     # accepted catalog resolutions (env map only per the C2 fallback policy),
     # never from a pre-seeded environment dump, so a stale environment token
     # cannot silently bind an instrument the catalog rejects.
     bindings = InstrumentBindingRegistry()
-    active_keys = {
-        str(sub.instrument_key).strip().upper()
-        for sub in workflow_repo.list_active_subscriptions()
-        if str(sub.instrument_key).strip()
-    }
+    active_keys = _active_instrument_keys(workflow_repo)
     resolved_tokens, rejected_tokens = resolve_catalog_instrument_tokens(
         active_keys,
         session_factory,
-        fallback_tokens=configured_tokens,
+        **resolver_options,
     )
     bindings.apply(resolved_tokens, set(rejected_tokens))
     for reason_key, reason in sorted(rejected_tokens.items()):
@@ -745,10 +1031,13 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
             "instrument %s rejected by catalog (%s); its rules stay silent",
             reason_key, reason,
         )
-    if extra_tokens:
+    if extra_tokens and not delegated_subscriptions:
         bindings.apply(extra_tokens, set())
     instrument_tokens = bindings.snapshot()
-    warn_if_no_instruments(instrument_tokens)
+    if delegated_subscriptions:
+        logger.info("finance-app manages standalone alert subscriptions through the canonical catalog")
+    else:
+        warn_if_no_instruments(instrument_tokens)
 
     def channel_resolver(owner_id: str, names):
         """Channel-name -> channel-id mapping; missing names stay absent."""
@@ -764,18 +1053,30 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
         redis_client = aioredis.from_url(redis_url, decode_responses=True)
         await redis_client.ping()
     except Exception:
-        logger.error("cannot reach Redis at %s", redis_url, exc_info=True)
-        engine.dispose()
-        return 2
+        if owns_engine:
+            engine.dispose()
+        raise RuntimeError(f"cannot reach Redis at {redis_url}")
 
-    runtime_owner_id = f"alerts-worker:{uuid.uuid4()}"
+    runtime_owner_id = f"{'finance-app-alerts' if embedded else 'alerts-worker'}:{uuid.uuid4()}"
+    embedded_runtime = tick_source if hasattr(tick_source, "subscribe_ticks") else None
+    embedded_fanout = (
+        EmbeddedTickFanout(embedded_runtime) if embedded_runtime is not None else None
+    )
 
     async def sync_market_runtime_snapshot(_change: Any = None) -> None:
         """Best-effort (re)registration of the CURRENT binding snapshot."""
-        await _sync_market_runtime_subscriptions(runtime_owner_id, bindings.snapshot())
+        if delegated_subscriptions:
+            return
+        if embedded_runtime is not None and hasattr(
+            embedded_runtime, "set_owner_subscriptions"
+        ):
+            await embedded_runtime.set_owner_subscriptions(
+                runtime_owner_id,
+                {int(token): "full" for token in bindings.snapshot().values()},
+            )
+        else:
+            await _sync_market_runtime_subscriptions(runtime_owner_id, bindings.snapshot())
         await _log_market_runtime_cache_generation()
-
-    await sync_market_runtime_snapshot()
 
     # Phase 6 6A.0 LTP freshness bounds. Defaults live HERE (not in the source)
     # so a directly-constructed RedisTickSource keeps its historical behavior,
@@ -809,13 +1110,15 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
     def _stats_extras() -> Dict[str, Any]:
         return {"tick_lag": tick_lag.snapshot()}
 
-    def tick_source_factory(instrument_key: str) -> RedisTickSource:
+    def tick_source_factory(instrument_key: str):
         token = bindings.get(instrument_key)
         mapping = {token: instrument_key} if token is not None else {}
         # each call returns a NEW source (fresh uuid epoch): the worker
         # relies on that to re-initialize ltp rules after a feed outage (D2)
-        return RedisTickSource(
-            redis_client,
+        source_class = EmbeddedTickSource if embedded_fanout is not None else RedisTickSource
+        transport = embedded_fanout if embedded_fanout is not None else redis_client
+        return source_class(
+            transport,
             mapping,
             max_tick_age_s=ltp_max_tick_age_s or None,
             max_future_skew_s=ltp_max_future_skew_s or None,
@@ -841,17 +1144,35 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
 
     renewal = None
     try:
-        from backend.broker_api.orders.market_runtime_client import (
-            get_market_runtime_client,
-        )
+        if embedded_runtime is None and not delegated_subscriptions:
+            from backend.broker_api.orders.market_runtime_client import (
+                get_market_runtime_client,
+            )
 
-        market_client = await get_market_runtime_client()
-        renewal = build_renewal(market_client, runtime_owner_id, bindings)
+            market_client = await get_market_runtime_client()
+            renewal = build_renewal(market_client, runtime_owner_id, bindings)
     except Exception:
         logger.warning(
             "market-runtime renewal client unavailable; ownership "
             "renewal disabled", exc_info=True,
         )
+
+    health_sink = None
+    if embedded:
+        from backend.app.monitor import set_component_status
+
+        def health_sink(snapshot: Dict[str, Any]) -> None:
+            tasks = snapshot.get("tasks") or {}
+            failed = [name for name, state in tasks.items() if not state.get("alive")]
+            set_component_status(
+                "alerts",
+                "degraded" if failed else "healthy",
+                detail=(
+                    "Embedded alerts components degraded: " + ", ".join(failed)
+                    if failed else "Embedded alerts runtime healthy"
+                ),
+                meta=snapshot,
+            )
 
     worker = EvaluationWorker(
         workflow_repo,
@@ -873,7 +1194,7 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
         instrument_resolver=lambda keys: resolve_catalog_instrument_tokens(
             keys,
             session_factory,
-            fallback_tokens=configured_tokens,
+            **resolver_options,
         ),
         fundamentals_loader=FundamentalsLoader(session_factory),
         fundamentals_stale_hours=float(
@@ -889,6 +1210,8 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
         # silence-gap continuity invalidation).
         ltp_freshness_enabled=ltp_freshness_enabled,
         ltp_max_gap_s=ltp_max_gap_s,
+        health_sink=health_sink,
+        activity_tracker=activity_tracker,
     )
 
     # Phase 2 (F7): universe membership resolution wired into the refresh
@@ -920,7 +1243,13 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
         screener_window_bars = int(
             os.environ.get("ALERTS_SCREENER_WINDOW_BARS", str(DEFAULT_WINDOW_BARS))
         )
-        screener_history = PgCandleHistory(engine, bindings)
+        # Screeners rank a whole universe, not just subscribed instruments:
+        # resolve members through the catalog (the tick bindings only hold
+        # instruments with alert subscriptions, so every scheduled run found
+        # 0 bars and failed).
+        from backend.workflows.catalog_token_map import CatalogTokenMap
+
+        screener_history = PgCandleHistory(engine, CatalogTokenMap(session_factory))
         screener_scheduler = ScreenerScheduler(
             session_factory=session_factory,
             workflow_repo=workflow_repo,
@@ -949,6 +1278,7 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
             max_events_per_attachment=int(
                 os.environ.get("ALERTS_SCREENER_MAX_ATTACHMENT_EVENTS", "100")
             ),
+            activity_tracker=activity_tracker,
         )
     except Exception:
         logger.warning("screener scheduler unavailable; screeners inert", exc_info=True)
@@ -982,47 +1312,173 @@ async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
     else:
         logger.warning("ALERTS_DELIVERY_ENABLED is off: pending deliveries will NOT be sent")
 
+    async def release_runtime_owner() -> None:
+        if delegated_subscriptions:
+            return
+        if embedded_runtime is not None and hasattr(embedded_runtime, "delete_owner"):
+            try:
+                await embedded_runtime.delete_owner(runtime_owner_id)
+            except Exception:
+                logger.warning("embedded market-runtime owner cleanup failed", exc_info=True)
+        else:
+            await _sync_market_runtime_subscriptions_runtime_cleanup(runtime_owner_id)
+
+    return AlertsComponents(
+        worker=worker,
+        delivery_worker=delivery_worker,
+        screener_scheduler=screener_scheduler,
+        engine=engine,
+        owns_engine=owns_engine,
+        redis_client=redis_client,
+        owner_lock=AlertsEngineOwnerLock(
+            redis_client, engine=engine if engine.dialect.name == "postgresql" else None,
+        ),
+        start_owner=sync_market_runtime_snapshot,
+        release_owner=release_runtime_owner,
+        stats_extras=_stats_extras,
+        embedded=embedded,
+    )
+
+
+OWNER_LOCK_RECOVERY_BACKOFF_S = 5.0
+
+
+async def run_alerts(components: AlertsComponents, stop: asyncio.Event) -> list:
+    """Run one ownership cycle at a time, retrying lost leases in the app."""
+    set_component_status = None
+    if components.embedded:
+        from backend.app.monitor import set_component_status
+        from backend.platform.owner_alerts import alert_owner_nowait
+
+    try:
+        while not stop.is_set():
+            try:
+                acquired = await components.owner_lock.acquire()
+            except Exception as exc:
+                logger.error("alerts engine owner lock unavailable", exc_info=True)
+                if not components.embedded:
+                    return [("engine-lock", f"{type(exc).__name__}: {exc}")]
+                acquired = False
+            if not acquired:
+                detail = "Waiting for the alerts engine owner lock"
+                logger.warning(detail)
+                if set_component_status is not None:
+                    set_component_status("alerts", "blocked", detail=detail)
+                acquired = await components.owner_lock.wait_acquire(stop)
+            if not acquired:
+                if not components.embedded:
+                    return [("engine-lock", "alerts engine stopped before its owner lock was free")]
+                break
+
+            if set_component_status is not None:
+                set_component_status("alerts", "starting", detail="Embedded alerts runtime starting")
+            results = await _run_owned_alerts(components, stop)
+            lost_reason = getattr(components.owner_lock, "lost_reason", None)
+            if not lost_reason:
+                return results
+            if not components.embedded:
+                return [*results, ("engine-lock", lost_reason)]
+            if stop.is_set():
+                break
+
+            set_component_status("alerts", "degraded", detail=lost_reason)
+            alert_owner_nowait(
+                key="embedded-alerts-owner-lock-lost",
+                title="Alerts engine lost its lock",
+                message="The embedded alerts engine stopped after losing its owner lock. "
+                        "It will restart once it can acquire the lock again.",
+                tags=["warning"],
+            )
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=OWNER_LOCK_RECOVERY_BACKOFF_S)
+            except asyncio.TimeoutError:
+                pass
+        return []
+    finally:
+        if components.owns_engine:
+            components.engine.dispose()
+        if set_component_status is not None:
+            set_component_status("alerts", "stopped", detail="Embedded alerts runtime stopped")
+
+
+async def _run_owned_alerts(components: AlertsComponents, stop: asyncio.Event) -> list:
+    internal_stop = asyncio.Event()
+
+    async def mirror_stop() -> None:
+        await stop.wait()
+        internal_stop.set()
+
+    tasks = [
+        asyncio.create_task(mirror_stop(), name="alerts-stop-bridge"),
+        asyncio.create_task(components.owner_lock.keepalive(internal_stop), name="alerts-engine-owner-lock"),
+    ]
+    try:
+        if stop.is_set():
+            return []
+        try:
+            await components.start_owner()
+        except Exception as exc:
+            logger.error("alerts market-runtime owner registration failed", exc_info=True)
+            return [("market-runtime-owner", f"{type(exc).__name__}: {exc}")]
+        if internal_stop.is_set():
+            return []
+        tasks.append(asyncio.create_task(
+            run_stats_sampler(
+                logger,
+                interval_s=float(os.environ.get("ALERTS_STATS_INTERVAL_S", "60")),
+                stop=internal_stop,
+                extras=components.stats_extras,
+                component="alerts-embedded" if components.embedded else "alerts-worker",
+            ),
+            name="alerts-runtime-stats-sampler",
+        ))
+        return await supervise(
+            components.worker,
+            components.delivery_worker,
+            stop=internal_stop,
+            delivery_poll_interval_s=float(
+                os.environ.get("ALERTS_DELIVERY_POLL_INTERVAL_S", "2.0")
+            ),
+            screener_scheduler=components.screener_scheduler,
+            release_owner=(None if components.embedded else components.release_owner),
+            start_owner=(None if components.embedded else components.start_owner),
+        )
+    except Exception:
+        logger.error("alerts supervisor failed", exc_info=True)
+        return [("supervisor", "unexpected supervisor failure")]
+    finally:
+        internal_stop.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await components.release_owner()
+        finally:
+            try:
+                await components.owner_lock.release()
+            except Exception:
+                logger.warning("alerts engine owner lock release failed", exc_info=True)
+
+
+async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    try:
+        components = await build_alerts_components(extra_tokens=extra_tokens)
+    except (ValueError, RuntimeError) as exc:
+        logger.error("cannot build alerts runtime: %s", exc)
+        return 2
+
     loop = asyncio.get_running_loop()
     stop_signal = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, stop_signal.set)
         except (NotImplementedError, RuntimeError):
-            pass  # non-main loop / platform without signal handlers
-
-    stats_task = asyncio.create_task(
-        run_stats_sampler(
-            logger,
-            interval_s=float(os.environ.get("ALERTS_STATS_INTERVAL_S", "60")),
-            stop=stop_signal,
-            extras=_stats_extras,
-            component="alerts-worker",
-        ),
-        name="runtime-stats-sampler",
-    )
-    results = await supervise(
-        worker,
-        delivery_worker,
-        stop=stop_signal,
-        delivery_poll_interval_s=float(os.environ.get("ALERTS_DELIVERY_POLL_INTERVAL_S", "2.0")),
-        screener_scheduler=screener_scheduler,
-        # A restart must release this worker's market-runtime owner before the
-        # replacement subscribes: otherwise the old owner keeps streaming the
-        # same tokens until its lease expires (~90 s), doubling feed load.
-        release_owner=lambda: _sync_market_runtime_subscriptions_runtime_cleanup(
-            runtime_owner_id
-        ),
-    )
-    stats_task.cancel()
-    try:
-        await stats_task
-    except asyncio.CancelledError:
-        pass
-    await _sync_market_runtime_subscriptions_runtime_cleanup(runtime_owner_id)
-    engine.dispose()
-    # Phase 6 6A.0: a task that ended in failure must NOT look like a clean
-    # shutdown. Exiting 0 here is what let a crash-looping worker be reported as
-    # healthy by an orchestrator that only inspects the exit code.
+            pass
+    results = await run_alerts(components, stop_signal)
     failed = task_failures(results)
     if failed:
         logger.error("evaluation worker stopped with failed task(s): %s", ", ".join(failed))

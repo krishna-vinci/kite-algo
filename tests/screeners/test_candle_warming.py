@@ -388,18 +388,23 @@ def test_pipeline_records_the_warming_outcome_in_coverage():
     assert outcome["coverage"]["evaluated"] == 1
 
 
-def test_pipeline_excludes_the_forming_mcx_session_from_the_ranking():
-    from backend.screeners.runner import ScreenerPipeline
+def test_pipeline_excludes_the_forming_mcx_session_from_the_ranking(monkeypatch):
+    from backend.screeners import runner
     from backend.workflows.compiler import compile_document
     from backend.workflows.parser import parse_workflow_dict
 
+    monkeypatch.setattr(
+        runner,
+        "daily_session_is_final",
+        lambda session, day, _now: daily_session_is_final(session, day, NOW),
+    )
     today = NOW.astimezone(IST).date()
     days = _trading_days(34, through=date(2026, 9, 14)) + [today]
     bars = _bars_for(days[:-1], close=100.0) + [
         SimpleNamespace(ts=datetime(today.year, today.month, today.day, tzinfo=IST),
                         open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0, epoch_id="x")
     ]
-    pipeline = ScreenerPipeline(candle_history=_PipelineHistory({"MCX:A": bars}), window_bars=30)
+    pipeline = runner.ScreenerPipeline(candle_history=_PipelineHistory({"MCX:A": bars}), window_bars=30)
     document = compile_document(parse_workflow_dict(_screener_doc())).document
 
     outcome = pipeline.evaluate(document, ["MCX:A"], as_of=NOW)

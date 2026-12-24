@@ -114,9 +114,6 @@ Examples:
 - `/api/orders`
 - `/api/positions`
 - `/api/gtt/triggers*`
-- `/api/webhooks/orders/postback`
-- `/api/margins/orders`
-- `/api/margins/basket`
 
 Reason:
 
@@ -131,9 +128,8 @@ Keep in Python.
 
 Endpoints:
 - `/api/options/sessions`
-- `/api/options/session/{underlying}`
-- `/api/options/chain/{underlying_symbol}`
-- `/api/sse/options/session/{symbol}`
+- `/api/options/underlyings/{underlying}/session`
+- `/api/options/underlyings/{underlying}/chain`
 
 Reason:
 
@@ -235,64 +231,7 @@ It should own the realtime infrastructure boundary.
 
 This service can start as Python if needed, but long term it is the best candidate for Go because it is mostly infrastructure/concurrency heavy rather than business-logic heavy.
 
-### Endpoint groups best suited to move here
-
-#### Marketwatch
-Best candidate to move.
-
-Endpoints:
-- `/api/marketwatch/nifty50/overlay-snapshot`
-- websocket marketwatch flow behind frontend
-
-Why:
-
-- directly backed by live tick cache
-- tied to websocket ingestion and latest-tick overlay
-
-Keep in Python initially:
-- `/api/nifty50`
-- `/api/marketwatch/nifty50/finalize-baseline`
-
-Those are more data/admin oriented.
-
-#### Candles realtime side
-Very strong candidate to move.
-
-Endpoints:
-- `/api/candles/stream/{identifier}`
-- `/api/candles/aggregator/start`
-- `/api/candles/aggregator/status`
-- `/api/candles/aggregator/stop`
-
-Why:
-
-- stream processing workload
-- long-lived connections
-- in-memory interval state
-- strong need for runtime isolation
-
-#### Market Data
-Partial candidate.
-
-Endpoints:
-- `/api/ltp`
-- `/api/quote/ohlc`
-
-These can stay in Python at first, but if you build a Go market runtime, you may eventually move the hot quote/LTP path there or back it entirely from its cache.
-
-#### orders realtime stream sub-area
-Only the realtime infrastructure piece is a Go candidate.
-
-Possible later move:
-- `/api/orders/events/stream`
-- `/api/ws/orders/updates/status`
-- `/api/ws/orders/updates/enable`
-- `/api/ws/orders/updates/disable`
-- `/api/ws/orders/events`
-
-Only move these if they become part of a unified realtime event service.
-
-Do **not** move order placement/modification/cancellation endpoints.
+Go serves the frontend quote stream at `/ws/marketwatch`. Python consumes broker order updates and runs candle aggregation.
 
 ---
 
@@ -300,42 +239,7 @@ Do **not** move order placement/modification/cancellation endpoints.
 
 This should be separated only after the market runtime split, or kept as a worker process if that is simpler.
 
-### Move or isolate these tags later
-
-- `Instruments`
-- `Historical Data`
-- `Ingestion`
-- historical/admin parts of `Candles`
-
-### Why
-
-These endpoints are batch/reference-data oriented and should not compete with market-hour runtime services.
-
-### Candidate endpoints
-
-#### Instruments
-- `/api/instruments/sync-and-reindex`
-- `/api/instruments/fuzzy-search`
-
-#### Historical Data
-- `/api/fetch_historical_data`
-- `/api/update_historical_data`
-- `/api/fetch_indices_historical_data`
-- `/api/update_indices_historical_data`
-- `/api/clear_historical_data`
-- `/api/historical_data_progress`
-
-#### Ingestion
-- `/api/ingest-stock-data`
-- `/api/update-nifty50-data`
-
-#### Candles data/admin side
-- `/api/candles/{identifier}`
-- `/api/candles/{identifier}/coverage`
-- `/api/candles/{identifier}/cache`
-- `/api/candles/historical/*`
-- `/api/candles/ingestion/*`
-- `/api/candles/user/watchlist`
+Scheduled instrument maintenance, index ingestion, and daily candle finalization are candidates for isolation.
 
 ---
 

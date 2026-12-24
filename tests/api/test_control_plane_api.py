@@ -13,7 +13,6 @@ from tests.support.test_support import install_dependency_stubs
 install_dependency_stubs()
 
 from backend.api.services.control_plane import (  # noqa: E402
-    build_empty_snapshot,
     build_strategy_positions_snapshot,
     cancel_control_strategy_orders,
     compute_worker_health,
@@ -257,17 +256,6 @@ class ControlPlaneHealthTests(unittest.TestCase):
         self.assertEqual(disconnected["health_status"], "disconnected")
 
 
-class ControlPlaneSnapshotContractTests(unittest.TestCase):
-    def test_empty_snapshot_has_stable_top_level_contract(self):
-        snapshot = build_empty_snapshot(now=datetime(2026, 4, 25, 12, 0, tzinfo=timezone.utc))
-
-        self.assertEqual(snapshot["generated_at"], "2026-04-25T12:00:00+00:00")
-        self.assertEqual(snapshot["totals"]["strategy_count"], 0)
-        self.assertEqual(snapshot["totals"]["open_strategy_count"], 0)
-        self.assertEqual(snapshot["strategies"], [])
-        self.assertEqual(snapshot["unattributed"]["display_name"], "Manual / unattributed broker exposure")
-
-
 class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):
     async def test_snapshot_merges_paper_worker_and_unattributed_positions(self):
         request = SimpleNamespace(
@@ -309,7 +297,7 @@ class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        with patch("api.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
+        with patch("backend.api.services.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
             snapshot = await build_strategy_positions_snapshot(
                 request,
                 account_scope="default",
@@ -332,7 +320,7 @@ class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        with patch("api.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
+        with patch("backend.api.services.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
             snapshot = await build_strategy_positions_snapshot(
                 request,
                 account_scope="default",
@@ -359,7 +347,7 @@ class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        with patch("api.control_plane.ControlPlaneProtectionService.for_strategy", new=AsyncMock(side_effect=RuntimeError("runtime down"))):
+        with patch("backend.api.services.control_plane.ControlPlaneProtectionService.for_strategy", new=AsyncMock(side_effect=RuntimeError("runtime down"))):
             snapshot = await build_strategy_positions_snapshot(
                 request,
                 account_scope="default",
@@ -429,7 +417,7 @@ class ControlPlaneActionTests(unittest.IsolatedAsyncioTestCase):
             app=SimpleNamespace(state=SimpleNamespace(algo_worker_repository=_FakeExitWorkerRepository(), paper_runtime_service=_FakeExitPaperRuntime()))
         )
 
-        with patch("api.routers.algo_workers._exit_live_worker_run", new=AsyncMock(return_value={"mode": "live", "status": "exiting"})) as exit_mock:
+        with patch("backend.api.routers.worker_execution._exit_live_worker_run", new=AsyncMock(return_value={"mode": "live", "status": "exiting"})) as exit_mock:
             result = await exit_control_strategy(request, "run-live-1", account_scope="default", reason="operator_exit", dry_run=False)
 
         self.assertEqual(result["mode"], "live")
@@ -463,8 +451,8 @@ class ControlPlaneRouterTests(unittest.TestCase):
             control_module.get_correlation_id: lambda: "corr-123",
         }
 
-        with patch("api.routers.control.require_app_user", new=_require_user), patch(
-            "broker_api.orders.reconcile_realtime_positions", new=AsyncMock(side_effect=_fake_reconcile), create=True
+        with patch("backend.api.routers.control.require_app_user", new=_require_user), patch(
+            "backend.broker_api.orders.routes.reconcile_realtime_positions", new=AsyncMock(side_effect=_fake_reconcile)
         ) as reconcile_mock:
             client = TestClient(app)
             response = client.post("/control/reconcile")
@@ -492,10 +480,10 @@ class ControlPlaneRouterTests(unittest.TestCase):
 
         app.dependency_overrides = {control_module.get_db: lambda: fake_db}
 
-        with patch("api.routers.control.require_app_user", new=_require_user), patch(
-            "api.routers.control.get_kite_session_id", return_value="session-1"
-        ), patch("api.routers.control.get_session_account_id", return_value="kite:AB1234") as account_mock, patch(
-            "api.routers.control.build_strategy_positions_snapshot", new=AsyncMock(side_effect=_fake_snapshot)
+        with patch("backend.api.routers.control.require_app_user", new=_require_user), patch(
+            "backend.api.routers.control.get_kite_session_id", return_value="session-1"
+        ), patch("backend.api.routers.control.get_session_account_id", return_value="kite:AB1234") as account_mock, patch(
+            "backend.api.routers.control.build_strategy_positions_snapshot", new=AsyncMock(side_effect=_fake_snapshot)
         ) as snapshot_mock:
             client = TestClient(app)
             response = client.get("/control/strategy-positions")

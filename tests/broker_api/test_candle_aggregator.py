@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import AsyncMock, call
 from datetime import datetime, timezone
 
 from tests.support.test_support import install_dependency_stubs
@@ -23,6 +24,43 @@ class _FakeRedis:
 
 
 class CandleAggregatorRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runtime_tick_source_processes_ticks_without_redis_pubsub(self):
+        class FakeSubscription:
+            def __init__(self, ticks):
+                self.ticks = iter(ticks)
+                self.closed = False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self.ticks)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+            def close(self):
+                self.closed = True
+
+        subscription = FakeSubscription(
+            [
+                {"instrument_token": 256265, "last_price": 22450.5},
+                {"instrument_token": 256265, "last_price": 22451.5},
+            ]
+        )
+        source = type("FakeTickSource", (), {"subscribe_ticks": lambda self, **_kwargs: subscription})()
+        aggregator = CandleAggregator("test-key", tick_source=source)
+        aggregator.redis = _FakeRedis()
+        aggregator.intervals = ["minute"]
+        aggregator.subscribed_tokens = {256265}
+        aggregator.running = True
+        aggregator._process_ticks = AsyncMock()
+
+        await aggregator._market_runtime_tick_loop()
+
+        self.assertEqual(aggregator._process_ticks.await_count, 2)
+        self.assertTrue(subscription.closed)
+
     async def test_runtime_tick_processes_iso_exchange_timestamp(self):
         aggregator = CandleAggregator("test-key")
         aggregator.redis = _FakeRedis()
@@ -61,6 +99,68 @@ class CandleAggregatorRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(bucket, datetime.fromisoformat("2026-09-03T18:30:00+00:00"))
 
+    async def test_zero_token_persistence_and_lease_steps_do_no_work(self):
+        aggregator = CandleAggregator("test-key")
+        aggregator.running = True
+        aggregator.owner_id = "candles:all:test"
+        aggregator._persist_pending_candles = AsyncMock()
+        aggregator._sync_market_runtime_subscriptions = AsyncMock()
+
+        for _ in range(3):
+            await aggregator._persist_step()
+            await aggregator._lease_step()
+
+        self.assertEqual(aggregator._persist_pending_candles.await_count, 0)
+        self.assertEqual(aggregator._sync_market_runtime_subscriptions.await_count, 0)
+
+    async def test_token_persistence_and_lease_steps_continue_to_work(self):
+        aggregator = CandleAggregator("test-key")
+        aggregator.running = True
+        aggregator.owner_id = "candles:all:test"
+        aggregator.subscribed_tokens = {256265}
+        aggregator._persist_pending_candles = AsyncMock()
+        aggregator._sync_market_runtime_subscriptions = AsyncMock()
+
+        for _ in range(3):
+            await aggregator._persist_step()
+            await aggregator._lease_step()
+
+        self.assertEqual(aggregator._persist_pending_candles.await_count, 3)
+        self.assertEqual(
+            aggregator._sync_market_runtime_subscriptions.await_args_list,
+            [call({256265})] * 3,
+        )
+
+    async def test_empty_refresh_skips_runtime_and_tokens_resume_later(self):
+        aggregator = CandleAggregator("test-key")
+        aggregator.running = True
+        aggregator.owner_id = "candles:all:test"
+        synced = []
+        alert_tokens = set()
+
+        async def _watchlist():
+            return set()
+
+        async def _alerts():
+            return set(alert_tokens)
+
+        async def _capture(desired):
+            synced.append(set(desired))
+
+        aggregator._get_watchlist_tokens = _watchlist
+        aggregator._get_alert_tokens = _alerts
+        aggregator._sync_market_runtime_subscriptions = _capture
+
+        for _ in range(3):
+            await aggregator._refresh_subscriptions()
+        self.assertEqual(synced, [])
+        self.assertEqual(aggregator.subscribed_tokens, set())
+
+        alert_tokens.add(999001)
+        await aggregator._refresh_subscriptions()
+        self.assertEqual(synced, [{999001}])
+        self.assertEqual(aggregator.subscribed_tokens, {999001})
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -83,8 +183,7 @@ class CandleAggregatorAlertTokenTests(unittest.IsolatedAsyncioTestCase):
         from sqlalchemy.orm import sessionmaker
         from sqlalchemy.pool import StaticPool
 
-        from backend.workflows import advanced_repository  # noqa: F401 (tables)
-        from backend.workflows.repository import Base
+        from backend.workflows.repository import AlertSubscription, Base, Workflow, WorkflowRevision
 
         engine = create_engine(
             "sqlite+pysqlite:///:memory:",
@@ -100,7 +199,10 @@ class CandleAggregatorAlertTokenTests(unittest.IsolatedAsyncioTestCase):
             cursor.execute("ATTACH DATABASE ':memory:' AS public")
             cursor.close()
 
-        Base.metadata.create_all(engine)
+        # The shared metadata also contains unrelated execution tables.
+        Base.metadata.create_all(engine, tables=[
+            Workflow.__table__, WorkflowRevision.__table__, AlertSubscription.__table__,
+        ])
         return engine, sessionmaker(bind=engine, expire_on_commit=False)
 
     def _seed(self, factory, *, candle_clock=True, archived=False):

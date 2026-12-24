@@ -4,18 +4,138 @@ import asyncio
 import inspect
 import json
 import math
+import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncGenerator, Dict, Iterable, List, Mapping, Optional
 
-from fastapi import HTTPException, Request, WebSocket
+from fastapi import HTTPException, WebSocket
 from pydantic import BaseModel, Field, field_validator
 
 from backend.algo_runtime.models import CandleSeriesSpec
+from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.broker_api.instruments.catalog import AmbiguousInstrumentError
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
-from backend.broker_api.orders.market_runtime_client import RUNTIME_TICKS_CHANNEL
+from backend.broker_api.orders.market_runtime_client import FeedGap, RUNTIME_TICKS_CHANNEL
 
+
+#: How often a long-lived hosted stream re-checks its persisted attempt
+#: authority. A streaming connection can outlive a stop, a fence, a lease expiry
+#: or a token revocation, so connection-time authorization is re-validated on a
+#: bounded interval. External tokens are never checked.
+HOSTED_STREAM_AUTHORITY_RECHECK_SECONDS = float(
+    os.getenv("HOSTED_STREAM_AUTHORITY_RECHECK_SECONDS", "15")
+)
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Timezone-aware comparison for a persisted timestamp."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+class _HostedStreamAuthority:
+    """Bounded periodic revalidation of a hosted child while it streams.
+
+    Uses the **same** persisted-attempt check as every other hosted read
+    (:func:`backend.api.services.hosted_attempt.enforce_hosted_read_authority`),
+    so a stopped/fenced/expired attempt or a revoked token ends the stream
+    instead of continuing to deliver data.
+
+    Two independent things are re-checked, because they can change
+    independently:
+
+    - the **credential**: the persisted token row (``get_token_status``, the
+      existing reconciliation ledger, looked up by ``token_id`` so the raw
+      bearer secret is never retained or logged) must still say ``active``, and
+      the token's own expiry (captured at connect, so no secret is needed) must
+      not have passed. A ``revoke_token`` that never touches the job row
+      therefore ends the stream.
+    - the **attempt**: the job must still be started, live and unexpired.
+
+    A non-hosted (external) token disables the check entirely, preserving its
+    established behaviour.
+    """
+
+    def __init__(self, request: Any, token: Any, *, interval: Optional[float] = None) -> None:
+        self._request = request
+        self._token = token
+        # Floored so a misconfigured interval cannot busy-loop the ledger; the
+        # floor is small enough to keep a focused test fast.
+        self._interval = max(
+            0.25,
+            float(
+                HOSTED_STREAM_AUTHORITY_RECHECK_SECONDS
+                if interval is None
+                else interval
+            ),
+        )
+        self._enabled: Optional[bool] = None
+        self._next_check = 0.0
+
+    def applies(self) -> bool:
+        """Cheap, no-I/O: is this a hosted (non-external) credential?"""
+        from backend.api.services.hosted_attempt import token_is_hosted_candidate
+
+        if self._enabled is None:
+            self._enabled = token_is_hosted_candidate(self._token)
+        return bool(self._enabled)
+
+    def poll_timeout(self) -> float:
+        """Seconds a caller may wait before the next authority check is due."""
+        if not self.applies():
+            return 1.0
+        remaining = self._next_check - time.monotonic()
+        return max(0.05, min(1.0, remaining if remaining > 0 else 0.05))
+
+    async def _credential_stop_reason(self) -> Optional[str]:
+        """Revalidate the persisted credential; ``None`` while it is usable."""
+        from backend.api.routers.worker_shared import _repo
+
+        expires_at = getattr(self._token, "expires_at", None)
+        if expires_at is not None and _as_utc(expires_at) <= datetime.now(timezone.utc):
+            return "WORKER_TOKEN_EXPIRED"
+        token_id = str(getattr(self._token, "token_id", "") or "")
+        if not token_id:
+            return "WORKER_TOKEN_UNKNOWN"
+        try:
+            status = await _repo(self._request).get_token_status(token_id)
+        except Exception:
+            # Cannot prove the credential is still good: end the stream rather
+            # than keep delivering data on unverified authority.
+            return "WORKER_TOKEN_STATE_UNAVAILABLE"
+        if status is None:
+            return "WORKER_TOKEN_UNKNOWN"
+        if status != "active":
+            return "WORKER_TOKEN_REVOKED" if status == "revoked" else "WORKER_TOKEN_NOT_ACTIVE"
+        return None
+
+    async def stop_reason(self) -> Optional[str]:
+        """``None`` while the stream may continue, else the refusal reason."""
+        from backend.api.services.hosted_attempt import (
+            enforce_hosted_read_authority,
+        )
+
+        if not self.applies():
+            return None
+
+        now = time.monotonic()
+        if now < self._next_check:
+            return None
+        self._next_check = now + self._interval
+        credential_reason = await self._credential_stop_reason()
+        if credential_reason is not None:
+            return credential_reason
+        try:
+            await enforce_hosted_read_authority(self._request, self._token)
+        except HTTPException as exc:
+            detail = exc.detail
+            if isinstance(detail, dict):
+                return str(detail.get("rejection_reason") or "HOSTED_ATTEMPT_UNAUTHORIZED")
+            return str(detail or "HOSTED_ATTEMPT_UNAUTHORIZED")
+        return None
 
 VALID_MARKET_MODES = {"ltp", "quote", "full"}
 DEFAULT_TICK_STALE_MS = 15_000
@@ -182,17 +302,56 @@ class WorkerMarketSnapshotRequest(BaseModel):
         return normalize_mode(value)
 
 
+class RedisCandleDataReader:
+    def __init__(self, *, redis_client: Any, candle_storage: Any, interval_seconds: Dict[str, int]) -> None:
+        self.redis = redis_client
+        self.candle_storage = candle_storage
+        self.interval_seconds = interval_seconds
+
+    async def get_forming(self, token: int, timeframe: str) -> Optional[Dict[str, Any]]:
+        raw = await self.redis.get(f"candle:{token}:{timeframe}:current")
+        return self._decode_candle(raw)
+
+    async def get_history(self, spec: CandleSeriesSpec) -> list[Dict[str, Any]]:
+        seconds = self.interval_seconds.get(spec.timeframe)
+        if seconds is None:
+            return []
+        to_ts = datetime.now(timezone.utc)
+        from_ts = to_ts - timedelta(seconds=seconds * max(spec.lookback, 1))
+        return self.candle_storage.query_candles(spec.token, spec.timeframe, from_ts, to_ts, include_oi=True)
+
+    def _decode_candle(self, raw: Any) -> Optional[Dict[str, Any]]:
+        if not raw:
+            return None
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(data, list) and len(data) >= 6:
+            candle = {
+                "ts": data[0],
+                "open": data[1],
+                "high": data[2],
+                "low": data[3],
+                "close": data[4],
+                "volume": data[5],
+            }
+            if len(data) > 6:
+                candle["oi"] = data[6]
+            return candle
+        return data if isinstance(data, dict) else None
+
+
 class WorkerMarketDataService:
     def __init__(
         self,
         *,
         instruments_repository: Optional[InstrumentsRepository] = None,
         market_data_runtime: Any = None,
+        tick_source: Any = None,
         redis: Any = None,
         candle_reader: Any = None,
     ) -> None:
         self.instruments = instruments_repository or InstrumentsRepository()
         self.market_data_runtime = market_data_runtime
+        self.tick_source = tick_source
         self.redis = redis
         self.candle_reader = candle_reader
 
@@ -499,6 +658,7 @@ class WorkerMarketDataService:
         symbol: Optional[str] = None,
         instrument_token: Optional[int] = None,
         interval: str = "5minute",
+        token: Any = None,
     ) -> AsyncGenerator[str, None]:
         instrument = await self._resolve_one(symbol=symbol, instrument_token=instrument_token)
         snapshot = await self.get_candles(
@@ -510,24 +670,97 @@ class WorkerMarketDataService:
         yield self._sse_event("snapshot", snapshot)
 
         reader = self.candle_reader
+        authority = _HostedStreamAuthority(request, token) if token is not None else None
         if reader is None or not hasattr(reader, "stream_candles"):
-            async for event in self._stream_candles_from_redis(request, instrument=instrument, interval=interval):
+            async for event in self._stream_candles_from_redis(
+                request,
+                instrument=instrument,
+                interval=interval,
+                authority=authority,
+            ):
                 yield event
             return
 
-        async for payload in reader.stream_candles(int(instrument["instrument_token"]), interval):
-            if await request.is_disconnected():
-                break
-            yield self._sse_event(
-                "candle",
-                self._normalize_stream_candle_payload(
-                    payload,
-                    instrument=instrument,
-                    interval=interval,
-                ),
-            )
+        stream = reader.stream_candles(int(instrument["instrument_token"]), interval)
+        if authority is None or not authority.applies():
+            # External workers keep the original straight pass-through.
+            async for payload in stream:
+                if await request.is_disconnected():
+                    break
+                yield self._sse_event(
+                    "candle",
+                    self._normalize_stream_candle_payload(
+                        payload,
+                        instrument=instrument,
+                        interval=interval,
+                    ),
+                )
+            return
 
-    async def _stream_candles_from_redis(self, request: Any, *, instrument: Dict[str, Any], interval: str) -> AsyncGenerator[str, None]:
+        # Hosted child: race each read against the authority check so an **idle**
+        # reader cannot hold the stream open past the bound (a plain ``async for``
+        # only revalidates after the next payload). The in-flight read is
+        # cancelled and the reader closed on every exit path, so no task or
+        # generator is left behind.
+        iterator = stream.__aiter__()
+        pending: Optional[asyncio.Task] = None
+        try:
+            while True:
+                if pending is None:
+                    pending = asyncio.ensure_future(iterator.__anext__())
+                done, _waiting = await asyncio.wait(
+                    {pending}, timeout=authority.poll_timeout()
+                )
+                if not done:
+                    if await request.is_disconnected():
+                        break
+                    reason = await authority.stop_reason()
+                    if reason is not None:
+                        yield self._sse_event("stream_closed", {"reason": reason})
+                        break
+                    continue
+                try:
+                    payload = pending.result()
+                except StopAsyncIteration:
+                    pending = None
+                    break
+                pending = None
+                if await request.is_disconnected():
+                    break
+                reason = await authority.stop_reason()
+                if reason is not None:
+                    yield self._sse_event("stream_closed", {"reason": reason})
+                    break
+                yield self._sse_event(
+                    "candle",
+                    self._normalize_stream_candle_payload(
+                        payload,
+                        instrument=instrument,
+                        interval=interval,
+                    ),
+                )
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                try:
+                    await pending
+                except (asyncio.CancelledError, StopAsyncIteration):
+                    pass
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:  # pragma: no cover - defensive cleanup only
+                    pass
+
+    async def _stream_candles_from_redis(
+        self,
+        request: Any,
+        *,
+        instrument: Dict[str, Any],
+        interval: str,
+        authority: Optional[_HostedStreamAuthority] = None,
+    ) -> AsyncGenerator[str, None]:
         redis = self.redis or getattr(self.market_data_runtime, "redis", None)
         if redis is None:
             yield self._sse_event("error", {"detail": "Candle stream is not available after snapshot"})
@@ -542,6 +775,11 @@ class WorkerMarketDataService:
             while True:
                 if await request.is_disconnected():
                     break
+                if authority is not None:
+                    reason = await authority.stop_reason()
+                    if reason is not None:
+                        yield self._sse_event("stream_closed", {"reason": reason})
+                        break
                 try:
                     message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
                 except Exception as exc:
@@ -618,6 +856,12 @@ class WorkerMarketDataService:
             if instrument is None or not isinstance(raw_tick, dict):
                 continue
             tick = dict(raw_tick)
+            # Kite's REST quote calls this field timestamp. Preserve exchange
+            # time separately from receipt time, even for an illiquid stock.
+            if tick.get("exchange_timestamp") is None and tick.get("timestamp") is not None:
+                stamp = parse_kite_timestamp(tick["timestamp"])
+                if stamp is not None:
+                    tick["exchange_timestamp"] = stamp.isoformat()
             tick.setdefault("mode", mode)
             tick.setdefault("received_at", utcnow().isoformat())
             quotes.append(self._quote_payload(instrument, tick, mode=mode))
@@ -854,6 +1098,7 @@ class WorkerMarketDataService:
         symbols: Iterable[str],
         instrument_tokens: Iterable[int],
         mode: str,
+        ordered: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         mode = normalize_mode(mode)
         requested_symbols = [str(item).strip() for item in symbols if str(item).strip()]
@@ -862,8 +1107,11 @@ class WorkerMarketDataService:
         token_map = {int(item["instrument_token"]): item for item in resolved["instruments"]}
         owner_id = f"worker:{getattr(token, 'token_id', 'unknown')}:market:{uuid.uuid4()}"
         runtime = self.market_data_runtime
+        tick_source = self.tick_source
         pubsub = None
+        subscription = None
         owner_registered = False
+        authority = _HostedStreamAuthority(request, token)
 
         if runtime is None:
             yield self._sse_event("error", {"detail": "Market runtime is not available"})
@@ -873,7 +1121,22 @@ class WorkerMarketDataService:
             yield self._sse_event("error", {"detail": "At least one valid symbol or instrument token is required"})
             return
 
+        if ordered is not None and resolved.get("missing"):
+            yield self._sse_event("error", {"detail": "Ordered subscription could not resolve all instruments"})
+            return
+
+        positions = {}
         try:
+            if ordered is not None:
+                subscribe = getattr(tick_source or runtime, "subscribe_ordered_ticks", None)
+                if subscribe is None:
+                    yield self._sse_event("error", {"detail": "Ordered feed unavailable"})
+                    return
+                positions = dict(ordered["cursors"])
+                # Per-shard history cannot prove the merged order of several
+                # instruments after a disconnect. Keep those streams strict.
+                subscription = subscribe(name="worker_ordered", reconstruct=len(token_map) == 1, **ordered)
+                last_input = time.monotonic()
             try:
                 await runtime.set_owner_subscriptions(owner_id, {instrument_token: mode for instrument_token in token_map})
                 owner_registered = True
@@ -881,37 +1144,67 @@ class WorkerMarketDataService:
                 yield self._sse_event("error", {"detail": f"Unable to register market runtime subscription: {exc}"})
                 return
 
-            snapshot = await self.get_quotes(
-                WorkerQuoteRequest(symbols=requested_symbols, instrument_tokens=requested_tokens, mode=mode)
-            )
-            yield self._sse_event("snapshot", snapshot)
+            # An ordered feed starts with an observed tick, never a cache snapshot.
+            if ordered is None:
+                snapshot = await self.get_quotes(
+                    WorkerQuoteRequest(symbols=requested_symbols, instrument_tokens=requested_tokens, mode=mode)
+                )
+                yield self._sse_event("snapshot", snapshot)
+                if tick_source is not None:
+                    subscription = tick_source.subscribe_ticks(name="sse_quotes")
+            if subscription is None:
+                redis = self.redis or getattr(runtime, "redis", None)
+                if redis is None:
+                    yield self._sse_event("error", {"detail": "Redis runtime channel is not available"})
+                    return
 
-            redis = self.redis or getattr(runtime, "redis", None)
-            if redis is None:
-                yield self._sse_event("error", {"detail": "Redis runtime channel is not available"})
-                return
-
-            try:
-                pubsub = redis.pubsub()
-                await pubsub.subscribe(RUNTIME_TICKS_CHANNEL)
-            except Exception as exc:
-                yield self._sse_event("error", {"detail": f"Unable to subscribe to runtime ticks: {exc}"})
-                return
+                try:
+                    pubsub = redis.pubsub()
+                    await pubsub.subscribe(RUNTIME_TICKS_CHANNEL)
+                except Exception as exc:
+                    yield self._sse_event("error", {"detail": f"Unable to subscribe to runtime ticks: {exc}"})
+                    return
 
             idle_cycles = 0
             while True:
                 if await request.is_disconnected():
                     break
-                try:
-                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                except Exception as exc:
-                    detail = f"Runtime tick stream failed: {exc}"
-                    if exc.__class__.__name__ == "ConnectionError":
-                        detail = f"Runtime tick stream lost Redis connection: {exc}"
-                    yield self._sse_event("error", {"detail": detail})
+                reason = await authority.stop_reason()
+                if reason is not None:
+                    # The persisted attempt stopped being live (fenced, stopped,
+                    # expired lease or revoked token): end the stream instead of
+                    # continuing to deliver market data.
+                    yield self._sse_event("stream_closed", {"reason": reason})
                     break
+                if ordered is not None and time.monotonic() - last_input > ordered["max_age_seconds"]:
+                    yield self._sse_event("error", {"detail": "FEED_GAP", "reason": "feed_timeout"})
+                    return
+                if subscription is not None:
+                    try:
+                        if ordered is not None:
+                            payload = await subscription.get(poll_seconds=1.0)
+                        else:
+                            payload = await asyncio.wait_for(subscription.get(), timeout=1.0)
+                    except FeedGap as exc:
+                        yield self._sse_event("error", {"detail": "FEED_GAP", "reason": str(exc)})
+                        return
+                    except asyncio.TimeoutError:
+                        payload = None
+                else:
+                    try:
+                        message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    except Exception as exc:
+                        detail = f"Runtime tick stream failed: {exc}"
+                        if exc.__class__.__name__ == "ConnectionError":
+                            detail = f"Runtime tick stream lost Redis connection: {exc}"
+                        yield self._sse_event("error", {"detail": detail})
+                        break
 
-                if not message or message.get("type") != "message":
+                    if not message or message.get("type") != "message":
+                        payload = None
+                    else:
+                        payload = self._decode_pubsub_payload(message.get("data"))
+                if payload is None:
                     idle_cycles += 1
                     if idle_cycles >= 15:
                         yield ": heartbeat\n\n"
@@ -919,9 +1212,6 @@ class WorkerMarketDataService:
                     continue
 
                 idle_cycles = 0
-                payload = self._decode_pubsub_payload(message.get("data"))
-                if payload is None:
-                    continue
 
                 payloads = payload if isinstance(payload, list) else [payload]
                 ticks: List[Dict[str, Any]] = []
@@ -932,14 +1222,32 @@ class WorkerMarketDataService:
                         instrument_token = int(item.get("instrument_token") or 0)
                     except (TypeError, ValueError):
                         continue
+                    if ordered is not None:
+                        positions[item["shard_id"]] = (item["feed_epoch"], item["sequence"])
                     instrument = token_map.get(instrument_token)
                     if instrument is None:
                         continue
-                    ticks.append(self._quote_payload(instrument, item, mode=mode))
+                    quote = self._quote_payload(instrument, item, mode=mode)
+                    if ordered is not None:
+                        quote.update({key: item[key] for key in ("shard_id", "feed_epoch", "sequence")})
+                        quote["cursors"] = dict(positions)
+                        if item.get("replayed"):
+                            # Old clients expect "ticks" for live decisions.
+                            # A separate frame cannot be mistaken for one.
+                            quote.update(replayed=True, is_stale=True)
+                            yield self._sse_event("reconstruction", {"reconstruction": quote})
+                            continue
+                        last_input = time.monotonic()
+                    ticks.append(quote)
 
                 if ticks:
                     yield self._sse_event("ticks", {"ticks": ticks})
         finally:
+            if subscription is not None:
+                try:
+                    subscription.close()
+                except Exception:
+                    pass
             if pubsub is not None:
                 try:
                     await pubsub.unsubscribe(RUNTIME_TICKS_CHANNEL)
@@ -979,6 +1287,7 @@ class WorkerMarketDataService:
         self,
         websocket: WebSocket,
         *,
+        token: Any = None,
         symbol: Optional[str] = None,
         instrument_token: Optional[int] = None,
         interval: str = "5minute",
@@ -986,6 +1295,7 @@ class WorkerMarketDataService:
         normalized_token = normalize_instrument_token(instrument_token) if instrument_token is not None else None
         async for payload in self.stream_candles(
             _WebSocketRequestAdapter(websocket),
+            token=token,
             symbol=symbol,
             instrument_token=normalized_token,
             interval=interval,

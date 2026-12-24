@@ -40,6 +40,7 @@ except Exception:  # pragma: no cover - only if referencing is unavailable
     _NO_NETWORK_REGISTRY = None
 
 from backend.algo_runtime.account_scope import parse_account_scope
+from backend.strategies import market_session
 
 __all__ = [
     "ALLOWED_EXECUTION_MODES",
@@ -47,8 +48,11 @@ __all__ = [
     "ALLOWED_SCHEDULE_KINDS",
     "ALLOWED_STALE_EXIT_POLICIES",
     "CHILD_FORBIDDEN_ACTIONS",
+    "CHILD_FUNDS_ACTIONS",
+    "CHILD_MARKET_ACTIONS",
     "CHILD_ORDER_ACTIONS",
     "CHILD_NOTIFY_ACTIONS",
+    "CHILD_UNIVERSE_ACTIONS",
     "MAX_NAME_LENGTH",
     "MAX_PARAMS_BYTES",
     "MAX_SCHEMA_BYTES",
@@ -72,6 +76,7 @@ __all__ = [
     "validate_name",
     "validate_parameters",
     "validate_parameters_schema",
+    "validate_risk_policy",
     "validate_source",
 ]
 
@@ -79,22 +84,42 @@ __all__ = [
 # closed vocabularies
 # ---------------------------------------------------------------------------
 
-ALLOWED_EXECUTION_MODES = ("paper", "dry_run")
+ALLOWED_EXECUTION_MODES = ("paper", "dry_run", "live")
 ALLOWED_JOB_KINDS = ("continuous", "finite")
 ALLOWED_STALE_EXIT_POLICIES = ("none", "exit_on_worker_stale")
-#: ``session_close`` was deliberately deferred (ambiguous completion window);
-#: the trigger is an explicit clock time, optionally on a weekday.
-ALLOWED_SCHEDULE_KINDS = ("daily", "weekly")
+#: Every kind the stored schedule vocabulary allows. ``weekly`` needs a weekday,
+#: ``monthly`` a day of month, ``calendar`` explicit ISO dates; ``daily`` is a
+#: plain clock time. ``session_close`` was deliberately deferred (ambiguous
+#: completion window), so it is still absent.
+ALLOWED_SCHEDULE_KINDS = ("daily", "weekly", "monthly", "calendar", "market_session", "interval")
 
 #: Actions a CHILD run token may hold. ``heartbeat`` is absent on purpose.
 #: ``runs:progress`` is the child-authenticated liveness/progress marker.
+#: ``proposals:submit`` is a *trading* right (G5): it rides with
+#: ``order_capable`` so a data-only hosted child can never open proposal
+#: authority, and it never appears in the base or notify sets.
 CHILD_BASE_ACTIONS = frozenset({"runs:read", "runs:log", "runs:progress"})
-CHILD_ORDER_ACTIONS = frozenset({"intents:submit", "runs:exit", "risk:update"})
+CHILD_ORDER_ACTIONS = frozenset(
+    {"intents:submit", "runs:exit", "risk:update", "proposals:submit"}
+)
 CHILD_NOTIFY_ACTIONS = frozenset({"notifications:publish"})
+#: ``data`` read lens: the standard market read/stream actions a strategy uses
+#: for quotes, candles, history, indicator reads and index ticker reads.
+CHILD_MARKET_ACTIONS = frozenset({"market:read", "market:stream"})
+#: ``data`` universe lens: dedicated actions for listing, reading, previewing
+#: and resolving membership of an *existing* owner-owned universe. They
+#: deliberately do NOT include ``workflows:read``/``workflows:write``: a hosted
+#: child may consume a universe but never author a workflow or universe
+#: definition.
+CHILD_UNIVERSE_ACTIONS = frozenset({"universes:read", "universes:resolve"})
+#: ``trade`` account-scoped read lens: the funds/portfolio reads a trade-authoring
+#: strategy needs. The backend still owns authoritative margin/admission.
+CHILD_FUNDS_ACTIONS = frozenset({"funds:read"})
 #: Lifecycle rights reserved to the supervisor (internal lifecycle API).
 CHILD_FORBIDDEN_ACTIONS = frozenset({"heartbeat"})
 _ALLOWED_CHILD_ACTIONS = (
     CHILD_BASE_ACTIONS | CHILD_ORDER_ACTIONS | CHILD_NOTIFY_ACTIONS
+    | CHILD_MARKET_ACTIONS | CHILD_UNIVERSE_ACTIONS | CHILD_FUNDS_ACTIONS
 )
 
 # ---------------------------------------------------------------------------
@@ -303,18 +328,29 @@ def child_run_token_actions(
     *,
     order_capable: bool = False,
     notify: bool = False,
+    data: bool = False,
+    funds: bool = False,
     extra: Iterable[str] = (),
 ) -> List[str]:
     """Compose the action set a child run token may hold.
 
     The child never receives ``heartbeat``: lifecycle rights belong to the
     supervisor. Composition is validated before it could ever be minted.
+
+    ``data`` adds the market read/stream and universe read/resolve lenses;
+    ``funds`` adds the account-scoped funds read (trade-authoring only). Both
+    default to ``False`` so an external or ad-hoc composition is unchanged.
     """
     actions = set(CHILD_BASE_ACTIONS)
     if order_capable:
         actions |= CHILD_ORDER_ACTIONS
     if notify:
         actions |= CHILD_NOTIFY_ACTIONS
+    if data:
+        actions |= CHILD_MARKET_ACTIONS
+        actions |= CHILD_UNIVERSE_ACTIONS
+    if funds:
+        actions |= CHILD_FUNDS_ACTIONS
     actions |= {str(action) for action in extra}
     return validate_child_token_actions(actions)
 
@@ -363,6 +399,10 @@ def validate_account_scope(account_scope: str, execution_mode: str) -> str:
         )
     if execution_mode == "paper" and parsed.mode != "paper":
         raise StrategyValidationError("paper execution requires a paper account_scope")
+    if execution_mode == "live" and parsed.mode != "live":
+        raise StrategyValidationError(
+            "live execution requires a live account_scope (kite:<broker_user_id>)"
+        )
     return candidate
 
 
@@ -391,26 +431,90 @@ def _validate_clock(label: str, value: Optional[str]) -> Optional[str]:
 def validate_schedule(
     *,
     schedule_kind: str,
-    at_time: str,
+    at_time: Optional[str],
     weekday: Optional[int] = None,
+    day_of_month: Optional[int] = None,
+    calendar_dates: Optional[Iterable[str]] = None,
     timezone: str = "Asia/Kolkata",
     window_end: Optional[str] = None,
     squareoff_at: Optional[str] = None,
+    start_offset_min: Optional[int] = None,
+    stop_offset_min: Optional[int] = None,
+    interval_minutes: Optional[int] = None,
+    exchange: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate the bounded v1 schedule shape.
+    """Validate the bounded schedule shape for every supported kind.
 
-    v1 supports a daily or weekly explicit clock time. ``session_close`` is
-    rejected (its completion window is ambiguous) and a weekly schedule requires
-    an explicit weekday.
+    ``daily`` is a clock time, ``weekly`` adds a weekday, ``monthly`` a day of
+    month (clamped to the month's length at materialisation), and ``calendar``
+    the explicit ISO dates. A market-session schedule derives both edges from
+    one exchange's session clock - NSE by default, MCX when named - and its
+    offsets are configuration, not wall-clock times. ``session_close`` remains
+    rejected for the explicit clock kinds. A field that belongs to another kind
+    is rejected rather than stored, so a schedule can never carry a silent
+    second meaning.
     """
     if schedule_kind not in ALLOWED_SCHEDULE_KINDS:
         raise StrategyValidationError(
             f"schedule_kind must be one of {', '.join(ALLOWED_SCHEDULE_KINDS)}"
         )
-    at = _validate_clock("at_time", at_time)
-    if at is None:
-        raise StrategyValidationError("at_time is required")
-    if schedule_kind == "weekly":
+    if schedule_kind == "market_session":
+        at = "09:15"
+    else:
+        at = _validate_clock("at_time", at_time)
+        if at is None:
+            raise StrategyValidationError("at_time is required")
+
+    def _offset(value: Optional[int], label: str) -> Optional[int]:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise StrategyValidationError(f"{label} must be an integer")
+        if not 0 <= value < 1440:
+            raise StrategyValidationError(f"{label} must be between 0 and 1439")
+        return value
+
+    session_start_offset = _offset(start_offset_min, "start_offset_min")
+    session_stop_offset = _offset(stop_offset_min, "stop_offset_min")
+    if schedule_kind == "market_session":
+        session_start_offset = 0 if session_start_offset is None else session_start_offset
+        session_stop_offset = 5 if session_stop_offset is None else session_stop_offset
+    elif session_start_offset is not None or session_stop_offset is not None:
+        raise StrategyValidationError("offsets belong only to a market-session schedule")
+
+    if exchange is not None and schedule_kind not in ("market_session", "interval"):
+        raise StrategyValidationError("exchange belongs only to a market-session or interval schedule")
+    if schedule_kind in ("market_session", "interval"):
+        # The exchange picks the session clock, so an unknown one is refused
+        # rather than silently falling back to the NSE hours it did not ask for.
+        session_exchange = str(exchange or "").strip().upper() or "NSE"
+        if not market_session.is_gated_exchange(session_exchange):
+            raise StrategyValidationError(
+                "market-session exchange must be one of "
+                + ", ".join(market_session.GATED_EXCHANGES)
+            )
+    else:
+        session_exchange = None
+
+    end = _validate_clock("window_end", window_end)
+    tz = str(timezone or "").strip() or "Asia/Kolkata"
+    if schedule_kind == "interval":
+        if type(interval_minutes) is not int or not 1 <= interval_minutes <= 2_147_483_647:
+            raise StrategyValidationError("interval_minutes must be a positive integer")
+        if end is None or end < at:
+            raise StrategyValidationError("window_end must be at or after at_time")
+        if tz != "Asia/Kolkata":
+            raise StrategyValidationError("interval schedules use Asia/Kolkata exchange time")
+    elif interval_minutes is not None:
+        raise StrategyValidationError("interval_minutes belongs only to an interval schedule")
+
+    if schedule_kind == "daily":
+        if weekday is not None or day_of_month is not None or calendar_dates is not None:
+            raise StrategyValidationError("a daily schedule takes no weekday/day_of_month/dates")
+        weekday = None
+        day_of_month = None
+        calendar_dates = None
+    elif schedule_kind == "weekly":
         if (
             weekday is None
             or not isinstance(weekday, int)
@@ -418,17 +522,73 @@ def validate_schedule(
             or not (0 <= weekday <= 6)
         ):
             raise StrategyValidationError("a weekly schedule requires weekday 0..6")
-    else:
+        if day_of_month is not None or calendar_dates is not None:
+            raise StrategyValidationError("a weekly schedule takes no day_of_month/calendar dates")
+        day_of_month = None
+        calendar_dates = None
+    elif schedule_kind == "monthly":
+        if (
+            day_of_month is None
+            or not isinstance(day_of_month, int)
+            or isinstance(day_of_month, bool)
+            or not (1 <= day_of_month <= 31)
+        ):
+            raise StrategyValidationError("a monthly schedule requires day_of_month 1..31")
+        if weekday is not None or calendar_dates is not None:
+            raise StrategyValidationError("a monthly schedule takes no weekday/calendar dates")
         weekday = None
-    tz = str(timezone or "").strip() or "Asia/Kolkata"
+        calendar_dates = None
+    elif schedule_kind in ("market_session", "interval"):
+        if weekday is not None or day_of_month is not None or calendar_dates is not None:
+            raise StrategyValidationError(f"a {schedule_kind} schedule takes no weekday/day_of_month/dates")
+        weekday = None
+        day_of_month = None
+        calendar_dates = None
+    else:  # calendar
+        dates = _validate_calendar_dates(calendar_dates)
+        if not dates:
+            raise StrategyValidationError(
+                "a calendar schedule requires at least one ISO date in calendar_dates"
+            )
+        if weekday is not None or day_of_month is not None:
+            raise StrategyValidationError("a calendar schedule takes no weekday/day_of_month")
+        weekday = None
+        day_of_month = None
+        calendar_dates = dates
+
     return {
         "schedule_kind": schedule_kind,
         "at_time": at,
         "weekday": weekday,
+        "day_of_month": day_of_month,
+        "calendar_dates": calendar_dates,
         "timezone": tz,
-        "window_end": _validate_clock("window_end", window_end),
+        "window_end": end,
         "squareoff_at": _validate_clock("squareoff_at", squareoff_at),
+        "start_offset_min": session_start_offset,
+        "stop_offset_min": session_stop_offset,
+        "interval_minutes": interval_minutes,
+        "exchange": session_exchange,
     }
+
+
+def _validate_calendar_dates(values: Optional[Iterable[str]]) -> Optional[List[str]]:
+    """Normalize explicit ISO dates: sorted, unique, and actually valid dates."""
+    from datetime import date as _date
+
+    if values is None:
+        return None
+    if isinstance(values, str):
+        candidates = [item.strip() for item in values.split(",") if item.strip()]
+    else:
+        candidates = [str(item).strip() for item in values if str(item).strip()]
+    parsed: List[str] = []
+    for item in candidates:
+        try:
+            parsed.append(_date.fromisoformat(item).isoformat())
+        except ValueError as exc:
+            raise StrategyValidationError(f"calendar_dates entry is not an ISO date: {item!r}") from exc
+    return sorted(dict.fromkeys(parsed))
 
 
 # ---------------------------------------------------------------------------
@@ -437,9 +597,10 @@ def validate_schedule(
 
 
 #: Capabilities a hosted version may declare. ``trade`` grants the paper order
-#: actions, ``notify`` grants run-scoped notification publish, ``data`` is the
-#: baseline read/log capability. A snapshot that does not clearly declare these
-#: is *ambiguous* and confers NO trading rights.
+#: actions plus the account-scoped funds read, ``notify`` grants run-scoped
+#: notification publish, and ``data`` grants the market read/stream and
+#: dedicated universe read/resolve lenses. A snapshot that does not clearly
+#: declare these is *ambiguous* and confers NO trading rights.
 CAPABILITY_KEYS = ("data", "trade", "notify")
 #: Current capability snapshot schema. Earlier marker-only snapshots (schema 1,
 #: which recorded no capability entries) are treated as ambiguous and fail closed.
@@ -531,16 +692,37 @@ def parse_capability_snapshot(snapshot: Optional[Mapping[str, Any]]) -> Dict[str
     return parsed
 
 
+def validate_risk_policy(payload: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Validate an author-supplied version risk policy into a canonical object.
+
+    ``None`` means the version declares no policy. Every field is optional, so
+    an explicit ``{}`` is a real (if permissive) declaration. A malformed value
+    is refused at version creation with the offending field named, and the
+    stored object is then immutable with the rest of the version.
+    """
+    from backend.strategies import risk_policy as risk_policy_module
+
+    try:
+        return risk_policy_module.validate_risk_policy(payload)
+    except risk_policy_module.RiskPolicyError as exc:
+        raise StrategyValidationError(str(exc)) from exc
+
+
 def capability_actions(capabilities: Mapping[str, bool]) -> List[str]:
     """Compose the child token actions for a capability set.
 
-    ``trade`` → paper order actions; ``notify`` → ``notifications:publish``;
-    ``data`` → the baseline read/log actions (always present). ``heartbeat`` is
-    never included.
+    ``data`` → the market read/stream lens plus the dedicated universe
+    read/resolve lens. ``trade`` → paper order actions **and** the
+    account-scoped ``funds:read`` needed to author a trade. ``notify`` →
+    ``notifications:publish``. The baseline run read/log actions are always
+    present and ``heartbeat`` is never included. A ``data=false`` capability set
+    gains none of the read lenses; only its baseline run actions remain.
     """
     return child_run_token_actions(
         order_capable=bool(capabilities.get("trade")),
         notify=bool(capabilities.get("notify")),
+        data=bool(capabilities.get("data")),
+        funds=bool(capabilities.get("trade")),
     )
 
 

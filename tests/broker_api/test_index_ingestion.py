@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
@@ -6,7 +7,7 @@ from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
 
-from backend.broker_api.instruments.index_ingestion import (
+from backend.broker_api.instruments.index_ingestion import (  # noqa: E402
     NIFTY50_MANUAL_BASELINES,
     NIFTYBANK_MANUAL_BASELINES,
     SOURCE_LIST_NIFTY50,
@@ -22,12 +23,41 @@ from backend.broker_api.instruments.index_ingestion import (
     is_tradable_constituent,
     normalize_source_list,
     parse_constituent_csv,
-    parse_top_holdings_csv,
     _resolve_nse_instrument_map,
+    _validate_constituents,
+    mask_unavailable_weights,
 )
 
 
 class IndexIngestionHelpersTests(unittest.TestCase):
+    def test_index_size_and_duplicate_identifiers_are_rejected(self):
+        items = [dict(symbol=f"S{n}", isin_code=f"INE{n:09}", series="EQ", company_name=f"Share {n}") for n in range(50)]
+        _validate_constituents(SOURCE_LIST_NIFTY50, items)
+        for rows in (items[:-1], items + [items[0]], [*items[:-1], items[0]]):
+            with self.assertRaisesRegex(ValueError, "50 unique"):
+                _validate_constituents(SOURCE_LIST_NIFTY50, rows)
+        self.assertEqual(_resolve_nse_instrument_map([{"symbol": "BAJAJ"}], [("BAJAJ-AUTO", 123, "NSE")]), {})
+
+    def test_nifty500_never_needs_weight_review(self):
+        rows = [dict(index_weight=10, points_contribution=3, needs_weight_review=True)]
+        result = mask_unavailable_weights(rows, SOURCE_LIST_NIFTY500)[0]
+        self.assertFalse(result["needs_weight_review"])
+        self.assertIsNone(result["index_weight"])
+        self.assertIsNone(result["points_contribution"])
+
+    def test_undated_defaults_and_duplicate_manual_entries_are_rejected(self):
+        from fastapi import HTTPException
+        from backend.api.routers import ingestion
+
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(ingestion.seed_default_baseline())
+        self.assertEqual(error.exception.status_code, 409)
+        entry = ingestion.ManualBaselineItem(symbol="S1", weight=50)
+        payload = ingestion.ManualBaselineRequest(entries=[entry, entry])
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(ingestion.seed_index_baseline_endpoint("Nifty50", payload))
+        self.assertEqual(error.exception.status_code, 422)
+
     def test_nse_series_symbol_wins_over_exact_bse_symbol(self):
         resolved = _resolve_nse_instrument_map(
             [{"symbol": "SCHNEIDER", "series": "EQ"}],
@@ -104,14 +134,6 @@ class IndexIngestionHelpersTests(unittest.TestCase):
                 }
             )
         )
-
-    def test_parse_top_holdings_csv(self):
-        weights = parse_top_holdings_csv(
-            "SYMBOL,SECURITY,WEIGHTAGE(%)\n"
-            "HDFCBANK,HDFC BANK LTD.,11.25\n"
-            "ICICIBANK,ICICI BANK LTD.,8.57\n"
-        )
-        self.assertEqual(weights, {"HDFCBANK": 11.25, "ICICIBANK": 8.57})
 
     def test_compute_baseline_ff_factor(self):
         self.assertAlmostEqual(compute_baseline_ff_factor(1245.26, 797.7), 1.5610630563, places=10)
@@ -247,3 +269,28 @@ class IndexIngestionHelpersTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_monthly_report_matches_wrapped_weight_and_rejects_bad_data():
+    from datetime import date
+    import pytest
+    from backend.broker_api.instruments.index_monthly import parse_report
+
+    month = date(2026, 11, 30)
+    report = "Constituents of NIFTY Bank\nNovember 30, 2026\n"
+    report += "  Long Company Name     7.14\n S1  Finance  55.00   5000\n"
+    report += "".join(f" S{i}   Company   Finance  90.00   5000    7.14\n" for i in range(2, 15))
+    day, rows = parse_report(report, "NiftyBank", month)
+    assert day == month
+    assert rows["S1"]["close"] == 55
+    assert sum(r["weight"] for r in rows.values()) == pytest.approx(100)
+    for bad in (
+        report.replace("S14 ", "S12 "),
+        report.replace("7.14", "8.14", 1),
+        report.replace("November", "October"),
+        report.replace("NIFTY Bank", "NIFTY 50"),
+        report.replace(" 55.00", " 0.00"),
+        report.rsplit(" S14", 1)[0],
+    ):
+        with pytest.raises(ValueError):
+            parse_report(bad, "NiftyBank", month)

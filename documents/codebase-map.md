@@ -14,7 +14,7 @@ This document helps contributors answer three questions quickly:
 | `app/` | Bootstrap, middleware, auth helpers, database wiring, monitoring, and schedulers |
 | `api/` | Public backend contracts plus grouped config, repositories, schemas, and services |
 | `broker_api/` | Broker integration, sessions, orders, instruments, timeline, and market helpers |
-| `algo_runtime/` | Strategy lifecycle, attribution, intent flow, runtime state |
+| `algo_runtime/` | Shared account scope, order intent, attribution, and candle reads |
 | `options/` | Options sessions, strategy flows, protection, execution helpers, worker-safe option APIs |
 | `paper_runtime/` | Durable simulated orders, trades, positions, funds, execution state |
 | `execution_accounting/` | Shared order attribution, grouped-funds, and execution-cost contracts |
@@ -82,7 +82,7 @@ If you are changing API behavior, start by reading the router file, then the ser
 
 | Concern | Start here |
 | --- | --- |
-| Worker run lifecycle | `api/routers/worker_*.py`, `algo_runtime/` |
+| Worker run lifecycle | `api/routers/worker_*.py`, `api/repositories/algo_worker_repo.py` |
 | Worker decision/timeline observability | `api/routers/worker_execution.py`, `broker_api/timeline/`, `algo_runtime/` |
 | Worker options flows | `options/api/worker_options_router.py`, `options/`, `sdk/python/kite_algo_worker/options/` |
 | Execution attribution | `algo_runtime/`, `execution_accounting/` |
@@ -119,7 +119,7 @@ If you are changing API behavior, start by reading the router file, then the ser
 | Change type | First files to read |
 | --- | --- |
 | Add or change a backend endpoint | `api/routers/<area>.py`, then the called service/runtime module |
-| Change worker lifecycle behavior | `api/routers/worker_*.py`, `algo_runtime/` |
+| Change worker lifecycle behavior | `api/routers/worker_*.py`, `api/repositories/algo_worker_repo.py` |
 | Improve paper execution correctness | `paper_runtime/`, `execution_accounting/`, related tests |
 | Improve grouped funds/P&L behavior | `execution_accounting/`, `paper_runtime/`, `algo_runtime/`, journaling summaries |
 | Improve options workflows | `options/`, `options/api/worker_options_router.py`, worker SDK option helpers |

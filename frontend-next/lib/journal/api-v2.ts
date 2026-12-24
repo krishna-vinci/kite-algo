@@ -2,6 +2,7 @@ import { apiFetch } from "@/lib/api/client";
 import type {
   JournalV2DailyResponse,
   JournalV2EpisodeDetailResponse,
+  JournalV2EpisodeListResponse,
   JournalV2PeriodResponse,
   JournalV2StrategyListResponse,
   MetricPeriod,
@@ -94,5 +95,22 @@ export async function patchEpisodeNotes(params: {
       method: "PATCH",
       json: { notes: params.notes },
     },
+  );
+}
+
+/** GET /api/journal/v2/episodes */
+export async function fetchEpisodeList(params: {
+  environment_id: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<JournalV2EpisodeListResponse> {
+  return apiFetch<JournalV2EpisodeListResponse>(
+    `/api/journal/v2/episodes${toSearchParams({
+      environment_id: params.environment_id,
+      status: params.status,
+      limit: params.limit === undefined ? undefined : String(params.limit),
+      offset: params.offset === undefined ? undefined : String(params.offset),
+    })}`,
   );
 }

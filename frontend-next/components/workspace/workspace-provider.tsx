@@ -46,13 +46,16 @@ function getInitialEnvironmentId(): string {
   return window.sessionStorage.getItem(SESSION_KEY_ENV) ?? "";
 }
 
-function getInitialMode(): WorkspaceMode {
+export function getInitialMode(): WorkspaceMode {
   if (typeof window === "undefined") return "live";
   const params = new URLSearchParams(window.location.search);
   const fromUrl = params.get("mode");
   if (fromUrl === "live" || fromUrl === "paper") return fromUrl;
-  const fromSession = window.sessionStorage.getItem(SESSION_KEY_MODE);
-  return fromSession === "paper" ? "paper" : "live";
+  try {
+    return window.sessionStorage.getItem(SESSION_KEY_MODE) === "paper" ? "paper" : "live";
+  } catch {
+    return "live";
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +119,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         if (closed) return;
         setEnvironments([]);
         setEnvironmentsError(
-          error instanceof Error ? error.message : "Failed to load environments",
+          error instanceof Error ? error.message : "Could not load environments",
         );
       })
       .finally(() => {

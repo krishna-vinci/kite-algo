@@ -150,7 +150,7 @@ export function EquityCurveChart({ points, height = 320 }: EquityCurveChartProps
   return (
     <div className="w-full">
       <div ref={containerRef} className="w-full" style={{ height }} />
-      <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1">
           <span className="inline-block h-2 w-2 rounded-full bg-[var(--green)]" /> Net P&amp;L
         </span>

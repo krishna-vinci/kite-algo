@@ -101,7 +101,7 @@ export function CostBreakdownChart({ strategies, height = 240 }: CostBreakdownCh
           ))}
         </BarChart>
       </ResponsiveContainer>
-      <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
         {COST_KEYS.map(({ key, label, color }) => (
           <span key={key} className="inline-flex items-center gap-1">
             <span className="inline-block h-2 w-2 rounded-sm" style={{ background: color }} />

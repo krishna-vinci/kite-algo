@@ -238,10 +238,6 @@ def _render_template(
     return _PLACEHOLDER_RE.sub(_replace, template)
 
 
-def _evidence_str(evidence: dict, key: str) -> str:
-    if key not in evidence or evidence[key] is None:
-        return "-"
-    return str(evidence[key])
 
 
 def _flatten_condition_evidence(evidence: dict) -> dict[str, str]:

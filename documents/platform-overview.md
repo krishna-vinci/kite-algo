@@ -33,7 +33,7 @@ Remote or isolated strategy workers should be able to use backend-owned executio
 | App bootstrap and auth | Startup, auth validation, middleware, monitoring, and app lifecycle | `main.py`, `app/`, `api/routers/auth.py` |
 | Broker session ownership | Centralize Kite login and session truth | `broker_api/session/`, `broker_api/core/`, `broker_api/` |
 | Typed API layer | Stable contracts for frontend and workers | `api/routers/`, `api/services/`, `api/repositories/` |
-| Algo runtime | Run lifecycle, attribution, intent handling | `algo_runtime/` |
+| Runtime helpers | Shared account scope, order intent, attribution, and candle reads | `algo_runtime/` |
 | Options core | Options sessions, strategy flows, protection, and execution helpers | `options/` |
 | Paper runtime | Durable simulated execution | `paper_runtime/` |
 | Execution accounting | Shared attribution and cost semantics | `execution_accounting/` |

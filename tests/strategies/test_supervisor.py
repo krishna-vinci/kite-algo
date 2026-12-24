@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ import pytest
 from backend.strategies import supervisor_process as proc
 from backend.strategies.supervisor import AttemptRecord, HostedSupervisor, SupervisorConfig
 from backend.strategies.supervisor_api import SupervisorApiError, SupervisorTransportError
+from backend.strategies.redaction import redact_text
 
 PY = sys.executable
 SOURCE = "def main(ctx):\n    return 0\n"
@@ -30,6 +32,9 @@ class FakeApi:
     def __init__(self) -> None:
         self.calls = []
         self.jobs = [{"job_id": "hsj_1", "strategy_id": "hs_1", "attempt": 1, "lease_epoch": 0, "status": "queued"}]
+        self.orphan_candidates = []
+        #: One dict per log shipment (job/live/raw text/redacted text), in order.
+        self.log_shipments = []
         self.lease_epoch = 1
         self.prepare_error = None
         self.source_error = None
@@ -61,6 +66,9 @@ class FakeApi:
     def list_jobs(self, *, status="queued", limit=50):
         self._record("list_jobs", status=status)
         return list(self.jobs)
+
+    def list_orphan_candidates(self, **_kwargs):
+        return list(self.orphan_candidates)
 
     def claim(self, job_id, **kwargs):
         self._record("claim", job_id=job_id, **kwargs)
@@ -129,6 +137,28 @@ class FakeApi:
     def process_cleanup(self, job_id, **kwargs):
         self._record("process_cleanup", job_id=job_id, **kwargs)
         return {"job_id": job_id, "process_cleanup_state": kwargs.get("state")}
+
+    def process_logs(self, job_id, **kwargs):
+        self._record("process_logs", job_id=job_id, **kwargs)
+        text = "".join(str(chunk) for chunk in (kwargs.get("chunks") or []))
+        # The real lifecycle API redacts on ingest; mirror it here so the
+        # supervisor tests exercise the same live-vs-final redaction path.
+        self.log_shipments.append(
+            {
+                "job_id": job_id,
+                "live": bool(kwargs.get("live")),
+                "text": text,
+                "redacted": redact_text(text),
+            }
+        )
+        return {
+            "job_id": job_id,
+            "attempt": kwargs.get("attempt"),
+            "stored": 1,
+            "truncated": False,
+            "discarded": False,
+            "next_seq": 1,
+        }
 
 
 class _HarnessSupervisor(HostedSupervisor):
@@ -289,6 +319,18 @@ def test_spawn_refused_when_authority_not_live(tmp_path):
     assert result["status"] == "authority_lost"
 
 
+def test_interval_slot_that_expires_during_prepare_never_spawns(tmp_path):
+    api = FakeApi()
+    prepare = api.prepare
+    api.prepare = lambda *args, **kwargs: {
+        **prepare(*args, **kwargs), "slot_expires_at": datetime.now(timezone.utc).isoformat(),
+    }
+    sup = _supervisor(tmp_path, api)
+    assert sup.run_once()["status"] == "interval_slot_missed"
+    assert any(name == "process_cleanup" and call["state"] == "confirmed" for name, call in api.calls)
+    assert all(name != "release" for name, _ in api.calls)
+
+
 def test_child_base_url_is_a_host_root_for_the_sdk(tmp_path):
     """The SDK adds ``/api/algo-workers`` itself, so the child must not receive
     the lifecycle URL verbatim (that doubles the prefix) and an explicit
@@ -326,6 +368,12 @@ def test_child_environment_allowlist(tmp_path):
         "KITE_ALGO_BASE_URL", "KITE_ALGO_WORKER_TOKEN", "KITE_ALGO_RUN_ID",
         "KITE_ALGO_SESSION_NONCE", "KITE_ALGO_TEMPLATE_ID", "KITE_ALGO_ACCOUNT_SCOPE",
         "KITE_ALGO_MODE", "KITE_ALGO_PARAMS", "KITE_ALGO_SCRATCH",
+        # Bounded numerical runtime (see the rlimit rationale in _child_env):
+        # an unbounded thread pool under RLIMIT_AS=2 GiB can exhaust the
+        # address space while importing numpy/numba.
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS",
+        "NUMBA_CACHE_DIR",
     }
     assert set(env) == expected_keys
     # No supervisor credential, no DB/broker secrets.
@@ -333,6 +381,26 @@ def test_child_environment_allowlist(tmp_path):
         assert forbidden not in env
         assert forbidden not in env.values()
     assert env["KITE_ALGO_WORKER_TOKEN"] == "kwa_secret"
+    for key in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMBA_NUM_THREADS",
+    ):
+        assert env[key] == "1"
+    assert env["NUMBA_CACHE_DIR"] == str(tmp_path / ".numba-cache")
+
+
+def test_child_scratch_prepares_the_numeric_cache_dir(tmp_path):
+    """The Numba cache directory named in the child env exists before spawn."""
+    api = FakeApi()
+    sup = _supervisor(tmp_path, api)
+    scratch = tmp_path / "child-scratch"
+    sup._prepare_scratch(scratch)
+    assert scratch.is_dir()
+    assert (scratch / ".numba-cache").is_dir()
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +449,82 @@ def test_signal_handler_sets_stop_flag(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_orphan_recovery_skips_existing_records_and_live_local_processes(tmp_path, monkeypatch, caplog):
+    api = FakeApi()
+    api.jobs = []
+    api.orphan_candidates = [
+        {"job_id": job_id, "lease_epoch": 2, "attempt": 1}
+        for job_id in ("hsj_gone", "hsj_live", "hsj_recorded", "hsj_tracked")
+    ]
+    sup = _supervisor(tmp_path, api)
+    sup._attempt_path("hsj_recorded").write_text("unreadable record")
+    sup._active["hsj_tracked"] = object()
+
+    proc_root = tmp_path / "proc"
+    child = proc_root / str(os.getpid() + 1)
+    child.mkdir(parents=True)
+    (child / "status").write_text(f"State:\tS (sleeping)\nUid:\t{os.geteuid()}\n")
+    (child / "cmdline").write_bytes(b"python\0-m\0kite_algo_worker.hosted\0/old/source/hsj_live/hsv_1.py\0")
+    scan = sup._scan_child_jobs
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: scan(proc_root))
+
+    assert sup.run_once() == {"status": "idle"}
+    assert [args for action, args in api.calls if action == "recover"] == [{
+        "job_id": "hsj_gone", "lease_owner": "sup-test", "lease_epoch": 2,
+        "attempt": 1, "orphan_cleanup_confirmed": True,
+    }]
+    assert any(record.job_id == "hsj_live" for record in caplog.records if hasattr(record, "job_id"))
+
+    # A worker-UID descendant with an unidentified command line could be the orphan.
+    (child / "cmdline").write_bytes(b"python\0-c\0pass\0")
+    api.calls.clear()
+    sup.run_once()
+    assert not any(action == "recover" for action, _ in api.calls)
+
+
+def test_orphan_recovery_finishes_persisted_cleanup_with_lost_identity(tmp_path, monkeypatch):
+    api = FakeApi()
+    api.jobs = []
+    api.orphan_candidates = [{"job_id": "hsj_1", "lease_epoch": 1, "attempt": 1}]
+    sup = _supervisor(tmp_path, api)
+    sup._persist(AttemptRecord(
+        job_id="hsj_1", lease_owner="sup-before-restart", lease_epoch=1, attempt=1,
+        phase="cleanup_required", error="process_identity_lost,cleanup_unresolved",
+        identity={"pid": 123, "pgid": 123},
+    ))
+    monkeypatch.setattr(sup, "_terminate_identity", lambda *_: "identity_lost")
+    assert sup.startup_recover()[0]["phase"] == "cleanup_required"
+    assert api.calls == [("job_state", {
+        "job_id": "hsj_1", "lease_owner": "sup-before-restart", "lease_epoch": 1, "attempt": 1,
+    })]
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    scan = sup._scan_child_jobs
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: None)
+    sup.run_once()
+    assert sup._load_records()[0].phase == "cleanup_required"
+    assert not any(action == "recover" for action, _ in api.calls)
+
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: scan(proc_root))
+    recover = api.recover
+
+    def fence_orphan(job_id, **kwargs):
+        return {**recover(job_id, **kwargs), "reason": "lease_expired_orphan"}
+
+    monkeypatch.setattr(api, "recover", fence_orphan)
+    sup.run_once()
+    record = sup._load_records()[0]
+    assert record.phase == "cleanup_resolved" and record.error is None
+    assert sup.startup_recover() == []
+    assert sup.retry_cleanup() == []
+    sup.run_once()  # Even if discovery repeats the candidate, the record is finished.
+    assert [args for action, args in api.calls if action == "recover"] == [{
+        "job_id": "hsj_1", "lease_owner": "sup-test", "lease_epoch": 1,
+        "attempt": 1, "orphan_cleanup_confirmed": True,
+    }]
+
+
 def test_startup_recover_terminates_surviving_child(tmp_path):
     api = FakeApi()
     sup = _supervisor(tmp_path, api)
@@ -397,7 +541,7 @@ def test_startup_recover_terminates_surviving_child(tmp_path):
             strategy_id="hs_1",
             attempt=1,
             lease_epoch=1,
-            lease_owner="sup-test",
+            lease_owner="sup-before-restart",
             phase="running",
             identity=handle.identity.to_dict(),
         )
@@ -406,6 +550,9 @@ def test_startup_recover_terminates_surviving_child(tmp_path):
     assert handle.poll() is not None  # the surviving child was terminated
     assert any(a["job_id"] == "hsj_1" for a in actions)
     assert sup._load_records()[0].phase in {"fenced", "cleanup_resolved"}
+    assert [(action, args["lease_owner"]) for action, args in api.calls] == [
+        ("fence", "sup-before-restart"), ("process_cleanup", "sup-before-restart"),
+    ]
 
 
 def test_startup_recover_spawning_without_identity_never_signals(tmp_path):
@@ -502,6 +649,8 @@ def test_cleanup_api_refusal_is_retryable(tmp_path):
     assert result["cleanup_required"] is True
     assert sup._load_records()[0].phase == "cleanup_required"
 
+    assert any(action == "process_cleanup" and args["state"] == "confirmed" for action, args in api.calls)
+    api.job_state_payload["process_cleanup_state"] = "confirmed"
     api.fence_error = None
     retried = sup.retry_cleanup()
     assert retried and retried[0]["resolved"] is True
@@ -607,3 +756,373 @@ def test_stop_request_refuses_spawn(tmp_path):
     authority = sup._authority_check("hsj_1", 1, 1)
     assert authority["ok"] is False
     assert authority["reason"] == "HOSTED_ATTEMPT_STOPPED"
+
+
+# ---------------------------------------------------------------------------
+# concurrency
+# ---------------------------------------------------------------------------
+
+
+def _queued(job_id: str, *, attempt: int = 1, epoch: int = 0) -> dict:
+    return {
+        "job_id": job_id,
+        "strategy_id": f"hs_{job_id}",
+        "attempt": attempt,
+        "lease_epoch": epoch,
+        "status": "queued",
+    }
+
+
+class _PerJobHarness(_HarnessSupervisor):
+    """Pick the child program by job id (read from the per-job source path)."""
+
+    scripts: dict = {}
+
+    def _child_command(self, source_path):  # noqa: D401
+        job_id = Path(source_path).parent.name
+        return [PY, "-c", self.scripts.get(job_id, "import sys; sys.exit(0)")]
+
+
+class _RosterApi(FakeApi):
+    """Discovery returns successive pages, then the last page forever."""
+
+    def __init__(self, pages) -> None:
+        super().__init__()
+        self._pages = [[dict(entry) for entry in page] for page in pages]
+        self._index = 0
+
+    def list_jobs(self, *, status="queued", limit=50):
+        self._record("list_jobs", status=status)
+        page = self._pages[min(self._index, len(self._pages) - 1)]
+        self._index += 1
+        return [dict(entry) for entry in page]
+
+
+def _barrier_spawn(barrier: threading.Barrier, spawned: list):
+    """Spawn wrapper that only returns once every expected child is in flight.
+
+    A sequential supervisor deadlocks at the barrier and fails loudly; a
+    concurrent one releases it as soon as both children reach the spawn.
+    """
+
+    def _spawn(command, **kwargs):
+        spawned.append(kwargs["log_path"])
+        barrier.wait(timeout=15.0)
+        return proc.spawn_child(command, **kwargs)
+
+    return _spawn
+
+
+def test_two_jobs_are_supervised_concurrently(tmp_path):
+    api = FakeApi()
+    api.jobs = [_queued("hsj_1"), _queued("hsj_2")]
+    barrier = threading.Barrier(2, timeout=15.0)
+    spawned: list = []
+    sup = _PerJobHarness(
+        _config(tmp_path, concurrency=2),
+        api=api,
+        spawn=_barrier_spawn(barrier, spawned),
+        sleep=lambda _s: None,
+    )
+
+    result = sup.run_once()
+
+    assert result["status"] == "supervised"
+    assert result["count"] == 2
+    assert {r["job_id"] for r in result["results"]} == {"hsj_1", "hsj_2"}
+    assert {r["outcome"] for r in result["results"]} == {"exited"}
+    names = [c[0] for c in api.calls]
+    assert names.count("claim") == 2
+    assert names.count("prepare") == 2
+    assert names.count("source") == 2
+    assert names.count("release") == 2
+    # Both children really were spawned before either was allowed to finish.
+    assert len(spawned) == 2
+
+
+def test_child_failure_does_not_affect_a_sibling(tmp_path):
+    api = FakeApi()
+    api.jobs = [_queued("hsj_1"), _queued("hsj_2")]
+    barrier = threading.Barrier(2, timeout=15.0)
+    sup = _PerJobHarness(
+        _config(tmp_path, concurrency=2),
+        api=api,
+        spawn=_barrier_spawn(barrier, []),
+        sleep=lambda _s: None,
+    )
+    sup.scripts = {"hsj_1": "import sys; sys.exit(0)", "hsj_2": "import sys; sys.exit(7)"}
+
+    result = sup.run_once()
+
+    by_job = {r["job_id"]: r for r in result["results"]}
+    assert set(by_job) == {"hsj_1", "hsj_2"}
+    # The healthy sibling completes normally despite its neighbour crashing.
+    assert by_job["hsj_1"]["outcome"] == "exited" and by_job["hsj_1"]["exit_code"] == 0
+    assert by_job["hsj_1"]["clean_exit"] is True
+    # The crash is the failing job's own outcome, not the supervisor's.
+    assert by_job["hsj_2"]["outcome"] == "exited" and by_job["hsj_2"]["exit_code"] == 7
+    assert by_job["hsj_2"]["clean_exit"] is False
+    names = [c[0] for c in api.calls]
+    assert names.count("release") == 2
+
+
+def test_freed_slot_claims_more_work(tmp_path):
+    api = _RosterApi(
+        [
+            [_queued("hsj_1"), _queued("hsj_2")],
+            [_queued("hsj_3")],  # only discoverable once a slot frees
+            [],
+        ]
+    )
+    sup = _HarnessSupervisor(
+        _config(tmp_path, concurrency=2),
+        api=api,
+        sleep=lambda _s: None,
+    )
+    sup.child_script = "import sys; sys.exit(0)"
+
+    result = sup.run_once()
+
+    assert result["status"] == "supervised"
+    assert result["count"] == 3
+    assert {r["job_id"] for r in result["results"]} == {"hsj_1", "hsj_2", "hsj_3"}
+    names = [c[0] for c in api.calls]
+    assert names.count("claim") == 3
+    assert names.count("release") == 3
+    # The third job was never in the first discovery page: a freed slot asked
+    # the control plane for more work.
+    assert api._index >= 2
+
+
+def test_retry_starts_once_while_sibling_remains_running(tmp_path, monkeypatch):
+    api = FakeApi()
+    sup = _HarnessSupervisor(_config(tmp_path, concurrency=2, progress_poll_s=0.01), api=api)
+    retry = threading.Event()
+
+    def supervise(entry):
+        if entry["job_id"] == "hsj_2":
+            assert retry.wait(timeout=2.0)
+        elif entry["attempt"] == 2:
+            retry.set()
+        return entry
+
+    monkeypatch.setattr(sup, "_supervise", supervise)
+    monkeypatch.setattr(api, "list_jobs", lambda **kw: [
+        _queued("hsj_1"), _queued("hsj_1", attempt=2, epoch=1),
+    ])
+    results = sup._supervise_concurrent([_queued("hsj_1"), _queued("hsj_2")], limit=2)
+    assert sorted((r["job_id"], r["attempt"]) for r in results) == [
+        ("hsj_1", 1), ("hsj_1", 2), ("hsj_2", 1),
+    ]
+    assert sup._log_path("hsj_1") != sup._log_path("hsj_1", 2)
+
+
+def test_poll_fills_an_idle_slot_before_the_first_child_exits(tmp_path, monkeypatch):
+    first_started = threading.Event()
+    second_started = threading.Event()
+    api = FakeApi()
+
+    def list_jobs(**kwargs):
+        jobs = [_queued("hsj_1")]
+        if first_started.is_set():
+            jobs.append(_queued("hsj_2"))
+        return jobs
+
+    def supervise(entry):
+        job_id = entry["job_id"]
+        if job_id == "hsj_1":
+            first_started.set()
+            return {"job_id": job_id, "saw_second_start": second_started.wait(timeout=2.0)}
+        second_started.set()
+        return {"job_id": job_id}
+
+    sup = _HarnessSupervisor(_config(tmp_path, concurrency=2, progress_poll_s=0.01), api=api)
+    monkeypatch.setattr(api, "list_jobs", list_jobs)
+    monkeypatch.setattr(sup, "_supervise", supervise)
+
+    result = sup.run_once()
+
+    assert result["count"] == 2
+    by_job = {row["job_id"]: row for row in result["results"]}
+    assert by_job["hsj_1"]["saw_second_start"] is True
+
+
+# ---------------------------------------------------------------------------
+# live log streaming
+# ---------------------------------------------------------------------------
+
+
+def test_live_log_shipment_is_incremental_and_does_not_duplicate(tmp_path):
+    api = FakeApi()
+    sup = _HarnessSupervisor(
+        _config(
+            tmp_path,
+            log_ship_interval_s=0.05,
+            log_ship_min_bytes=1,
+            progress_poll_s=0.05,
+            heartbeat_interval_s=30.0,
+        ),
+        api=api,
+        sleep=lambda _s: None,
+    )
+    sup.child_script = (
+        "import sys, time\n"
+        "print('line-1 kwa_abcdefghijklmnop', flush=True)\n"
+        "time.sleep(0.6)\n"
+        "print('line-2', flush=True)\n"
+    )
+
+    result = sup.run_once()
+
+    assert result["outcome"] == "exited"
+    live = [shipment for shipment in api.log_shipments if shipment["live"]]
+    assert live, "expected at least one shipment while the child was running"
+    # Offset idempotency: every byte arrives exactly once, live first then the
+    # remainder at exit, with no repeated line.
+    assembled = "".join(shipment["text"] for shipment in api.log_shipments)
+    assert assembled == "line-1 kwa_abcdefghijklmnop\nline-2\n"
+    assert assembled.count("line-1") == 1 and assembled.count("line-2") == 1
+    # Both shipments pass through the same redacting ingestion path.
+    redacted = "".join(shipment["redacted"] for shipment in api.log_shipments)
+    assert "kwa_abcdefghijklmnop" not in redacted
+    assert "[redacted]" in redacted
+
+
+def test_log_offset_is_idempotent_when_a_shipment_fails(tmp_path):
+    """A refused shipment must not advance the offset (no lost or duplicated bytes)."""
+    api = FakeApi()
+    original = api.process_logs
+    attempts = {"n": 0}
+
+    def _flaky(job_id, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise SupervisorTransportError("log endpoint down")
+        return original(job_id, **kwargs)
+
+    api.process_logs = _flaky  # type: ignore[assignment]
+    sup = _HarnessSupervisor(
+        _config(tmp_path, log_ship_interval_s=0.02, log_ship_min_bytes=1, progress_poll_s=0.05),
+        api=api,
+        sleep=lambda _s: None,
+    )
+    sup.child_script = "import sys, time\nprint('only-line', flush=True)\ntime.sleep(0.4)\n"
+
+    result = sup.run_once()
+
+    assert result["outcome"] == "exited"
+    assembled = "".join(shipment["text"] for shipment in api.log_shipments)
+    assert assembled == "only-line\n"
+    assert attempts["n"] >= 2
+
+
+def test_log_chunks_are_split_by_utf8_bytes():
+    from backend.strategies.supervisor import _split_by_utf8_bytes
+
+    grinning = "\U0001F600"  # one 4-byte UTF-8 character
+    # A 4-byte piece exactly fits one character and never splits it.
+    assert _split_by_utf8_bytes(grinning * 3, 4) == [grinning, grinning, grinning]
+    assert [len(piece) for piece in _split_by_utf8_bytes("x" * 10, 4)] == [4, 4, 2]
+    # Multi-byte runs stay within the byte budget (never 16 KiB of characters).
+    for piece in _split_by_utf8_bytes("\u00e9" * 40, 16):  # 'e' with an acute accent
+        assert len(piece.encode("utf-8")) <= 16
+
+
+def test_incremental_decoder_holds_back_a_split_character():
+    from backend.strategies.supervisor import _decode_complete_utf8
+
+    raw = "a\U0001F600".encode("utf-8")  # 1-byte 'a' then a 4-byte character
+    text, consumed = _decode_complete_utf8(raw[:-1])
+    assert text == "a" and consumed == 1
+    text, consumed = _decode_complete_utf8(raw)
+    assert text == "a\U0001F600" and consumed == 5
+
+
+def test_orphan_cleanup_continues_while_all_slots_occupied(tmp_path, monkeypatch):
+    active = threading.Event()
+    recovered = threading.Event()
+    api = FakeApi()
+    sup = HostedSupervisor(_config(tmp_path, concurrency=1, progress_poll_s=0.01), api=api)
+    monkeypatch.setattr("backend.strategies.supervisor._RECOVERY_PERIOD_S", 0.02)
+
+    def supervise(entry):
+        api.orphan_candidates = [
+            {"job_id": job, "lease_epoch": 4, "attempt": 2} for job in ("hsj_1", "hsj_dead")
+        ]
+        active.set()
+        return {"sibling_recovered": recovered.wait(2)}
+
+    def recover(job_id, **kwargs):
+        assert active.is_set()
+        assert job_id == "hsj_dead" and kwargs["orphan_cleanup_confirmed"]
+        recovered.set()
+        return {"reason": "lease_expired_orphan"}
+
+    monkeypatch.setattr(sup, "_supervise", supervise)
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: set())
+    monkeypatch.setattr(api, "recover", recover)
+    assert sup.run_once() == {"sibling_recovered": True}
+
+
+def test_cleanup_retry_budget_survives_restart_without_new_authority(tmp_path):
+    api = FakeApi()
+    api.fence_ok = False
+    now = datetime.now(timezone.utc)
+    config = _config(tmp_path)
+    sup = HostedSupervisor(config, api=api, wall_clock=lambda: now)
+    sup._persist(AttemptRecord(
+        job_id="hsj_1", phase="cleanup_required", lease_owner="previous", lease_epoch=4, attempt=2,
+    ))
+    for delay, expected in ((0, 0), (1, 1), (2, 1), (1, 2), (7, 3), (20, 3)):
+        now += timedelta(seconds=delay)
+        sup._recovery_pass()
+        assert len([call for call, _ in api.calls if call == "fence"]) == expected
+    assert "cleanup_retry_exhausted" in sup._load_records()[0].error
+    restarted = HostedSupervisor(config, api=api, wall_clock=lambda: now)
+    assert restarted.startup_recover()[0]["resolved"] is False
+    assert restarted.run_once()["cleanup_required"] is True
+    assert not any(call in ("claim", "prepare", "recover") for call, _ in api.calls)
+    api.fence_ok = True
+    now += timedelta(minutes=15)
+    restarted._recovery_pass()
+    assert restarted._load_records()[0].phase == "fenced"
+    fences = [args for call, args in api.calls if call == "fence"]
+    assert len(fences) == 4
+    assert all((r["lease_owner"], r["attempt"], r["lease_epoch"]) == ("previous", 2, 4) for r in fences)
+
+
+def test_supervisor_rejects_fractional_session_capacity_like_api():
+    with pytest.raises(ValueError):
+        SupervisorConfig.from_env({
+            "HOSTED_SUPERVISOR_BASE_URL": "http://finance-app:8777/api",
+            "HOSTED_SUPERVISOR_CREDENTIAL": "fixture",
+            "HOSTED_SESSION_CAPACITY": "1",
+            "HOSTED_SUPERVISOR_CONCURRENCY": "3.5",
+        })
+
+
+@pytest.mark.parametrize("concurrency", [2, 3, 21])
+def test_queue_reserves_one_finite_child_when_sessions_are_first(tmp_path, monkeypatch, concurrency):
+    api = FakeApi()
+    api.jobs = [{**_queued(str(i)), "session_job": True} for i in range(concurrency)] + [_queued("finite")]
+    supervisor = HostedSupervisor(_config(tmp_path, concurrency=concurrency, session_capacity=True), api=api)
+    finite_ran = threading.Event()
+    first_done = threading.Event()
+
+    def supervise(entry):
+        job = entry["job_id"]
+        if job == "finite":
+            finite_ran.set()
+        elif job != str(concurrency - 1):
+            assert finite_ran.wait(timeout=2)
+            first_done.set()
+        else:
+            assert first_done.is_set()
+        return {"job_id": job}
+
+    monkeypatch.setattr(supervisor, "_supervise_safe", supervise)
+    assert supervisor.run_once()["count"] == concurrency + 1
+    api.jobs = api.jobs[:2]
+    assert supervisor.run_once(max_children=1)["status"] == "session_capacity_reached"
+    supervisor.config.session_capacity = False
+    assert supervisor.run_once(max_children=1)["count"] == 2

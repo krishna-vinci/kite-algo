@@ -4,10 +4,13 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator, field_validator
+
+
 class Exchange(str, Enum):
     NSE = "NSE"
     BSE = "BSE"
     NFO = "NFO"
+    BFO = "BFO"
     CDS = "CDS"
     MCX = "MCX"
 
@@ -28,10 +31,6 @@ class Product(str, Enum):
     NRML = "NRML"
     MTF = "MTF"
 
-class PositionType(str, Enum):
-    DAY = "day"
-    OVERNIGHT = "overnight"
-
 class OrderType(str, Enum):
     MARKET = "MARKET"
     LIMIT = "LIMIT"
@@ -42,6 +41,16 @@ class Validity(str, Enum):
     DAY = "DAY"
     IOC = "IOC"
     TTL = "TTL"
+
+
+def _validate_market_protection(order_type, protection):
+    if protection is None:
+        return
+    if order_type not in (OrderType.MARKET, OrderType.SL_M):
+        raise ValueError("Market protection is only allowed for MARKET and SL-M orders.")
+    if protection != -1 and not 1 <= protection <= 100:
+        raise ValueError("Market protection must be between 1 and 100, or -1.")
+
 
 class PlaceOrderRequest(BaseModel):
     exchange: Exchange
@@ -80,11 +89,7 @@ class PlaceOrderRequest(BaseModel):
                 raise ValueError("validity_ttl must be between 1 and 365 for TTL validity.")
         if self.disclosed_quantity is not None and self.disclosed_quantity > self.quantity:
             raise ValueError("Disclosed quantity cannot be greater than total quantity.")
-        if self.market_protection is not None:
-            if self.order_type not in [OrderType.MARKET, OrderType.SL_M]:
-                raise ValueError("Market protection is only allowed for MARKET and SL-M orders.")
-            if not (-1 <= self.market_protection <= 100):
-                raise ValueError("Market protection must be between 0 and 100, or -1.")
+        _validate_market_protection(self.order_type, self.market_protection)
         return self
 
     @field_validator('tag')
@@ -100,6 +105,7 @@ class PlaceOrderResponse(BaseModel):
     order_id: str
 
 class ModifyOrderRequest(BaseModel):
+    market_protection: Optional[int] = None
     order_type: Optional[OrderType] = None
     price: Optional[float] = None
     trigger_price: Optional[float] = None
@@ -117,29 +123,9 @@ class ModifyOrderRequest(BaseModel):
             raise ValueError("Trigger_price must be greater than 0 and price must be 0 or None for SL-M orders.")
         if self.validity == Validity.TTL and (self.validity_ttl is None or self.validity_ttl <= 0):
             raise ValueError("validity_ttl must be greater than 0 for TTL validity.")
+        _validate_market_protection(self.order_type, self.market_protection)
         return self
 
-class CancelOrderResponse(BaseModel):
-    order_id: str
-
-class ConvertPositionRequest(BaseModel):
-    exchange: Exchange
-    tradingsymbol: str
-    transaction_type: TransactionType
-    position_type: PositionType
-    quantity: int = Field(gt=0)
-    old_product: Product
-    new_product: Product
-
-    @model_validator(mode='after')
-    def validate_conversion(self) -> 'ConvertPositionRequest':
-        if self.old_product == self.new_product:
-            raise ValueError("old_product and new_product must be different.")
-        return self
-
-class ConvertPositionResponse(BaseModel):
-    status: str = "success"
-    data: Any
 
 class Order(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -284,6 +270,7 @@ class BasketOrderResultItem(BaseModel):
     order_id: Optional[str] = None
     status: str  # "success" or "failed"
     error: Optional[str] = None
+    not_sent: bool = False
 
 class BasketOrderResponse(BaseModel):
     """Response for basket order placement"""
@@ -302,15 +289,6 @@ class GTTType(str, Enum):
     SINGLE = "single"
     TWO_LEG = "two-leg"
 
-class GTTStatus(str, Enum):
-    """GTT trigger status"""
-    ACTIVE = "active"
-    TRIGGERED = "triggered"
-    DISABLED = "disabled"
-    EXPIRED = "expired"
-    CANCELLED = "cancelled"
-    REJECTED = "rejected"
-    DELETED = "deleted"
 
 class GTTOrderType(str, Enum):
     """GTT only supports LIMIT orders"""
@@ -379,12 +357,6 @@ class ModifyGTTRequest(BaseModel):
                 raise ValueError("Two-leg GTT must have exactly 2 orders")
         return self
 
-class GTTOrderResult(BaseModel):
-    """Result of a triggered GTT order"""
-    model_config = ConfigDict(extra="allow")
-    status: str
-    order_id: Optional[str] = None
-    rejection_reason: Optional[str] = None
 
 class GTTOrderWithResult(BaseModel):
     """GTT order with execution result"""
@@ -420,85 +392,3 @@ class PlaceGTTResponse(BaseModel):
 class DeleteGTTResponse(BaseModel):
     """Response after deleting a GTT"""
     trigger_id: int
-
-class PostbackPayload(BaseModel):
-    """
-    Complete Pydantic model for Kite Connect Postback API payload.
-    Matches all fields from the official Kite Connect specification.
-    """
-    model_config = ConfigDict(extra="allow")
-    
-    # User and app identification
-    user_id: str
-    app_id: int
-    checksum: str
-    placed_by: str
-    
-    # Order identification
-    order_id: str
-    exchange_order_id: Optional[str] = None
-    parent_order_id: Optional[str] = None
-    
-    # Order status
-    status: str
-    status_message: Optional[str] = None
-    status_message_raw: Optional[str] = None
-    
-    # Timestamps (stored as strings in "YYYY-MM-DD HH:MM:SS" format)
-    order_timestamp: str
-    exchange_update_timestamp: Optional[str] = None
-    exchange_timestamp: Optional[str] = None
-    
-    # Order details
-    variety: str
-    exchange: str
-    tradingsymbol: str
-    instrument_token: int
-    order_type: str
-    transaction_type: str
-    validity: str
-    validity_ttl: Optional[int] = None
-    product: str
-    
-    # Quantities
-    quantity: int
-    disclosed_quantity: int
-    
-    # Prices
-    price: float
-    trigger_price: float
-    average_price: float
-    
-    # Execution details
-    filled_quantity: int
-    pending_quantity: int
-    cancelled_quantity: int
-    unfilled_quantity: int
-    
-    # Additional fields
-    market_protection: int
-    meta: Dict[str, Any] = Field(default_factory=dict)
-    tag: Optional[str] = None
-    tags: Optional[List[str]] = None
-    guid: Optional[str] = None
-    
-    def get_event_timestamp(self) -> datetime:
-        """Parse order_timestamp string to datetime object"""
-        return datetime.strptime(self.order_timestamp, "%Y-%m-%d %H:%M:%S")
-
-class OrderEventResponse(BaseModel):
-    """Response model for a stored order event"""
-    id: str
-    order_id: str
-    user_id: str
-    status: str
-    event_timestamp: datetime
-    received_at: datetime
-    exchange: Optional[str]
-    tradingsymbol: Optional[str]
-    instrument_token: Optional[int]
-    transaction_type: Optional[str]
-    quantity: Optional[int]
-    filled_quantity: Optional[int]
-    average_price: Optional[float]
-    payload: Dict[str, Any]

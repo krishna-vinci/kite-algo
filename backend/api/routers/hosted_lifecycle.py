@@ -22,7 +22,7 @@ configuration is derived from the record. No supervisor secret is ever returned.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
 from backend.api.routers.worker_shared import _repo as _worker_repository
@@ -35,11 +35,13 @@ from backend.api.schemas.hosted_lifecycle import (
     JobListResponse,
     JobSourceResponse,
     JobStateResponse,
+    OrphanCandidateListResponse,
     PrepareLaunchRequest,
     ProcessCleanupRequest,
     ProcessCleanupResponse,
     ProcessLogsRequest,
     ProcessLogsResponse,
+    RecoverRequest,
     ReleaseRequest,
 )
 from backend.api.services import hosted_lifecycle
@@ -131,6 +133,24 @@ async def list_jobs(
     )
 
 
+@router.post("/jobs/restore-sessions")
+async def restore_sessions(request: Request, strategy_repo: SqlAlchemyStrategyRepository = Depends(_strategies_repo)):
+    return await hosted_lifecycle.restore_sessions(
+        strategy_repo, ingest_wakeup=getattr(request.app.state, "account_ingest_wakeup", None),
+    )
+
+
+@router.get("/jobs/orphan-candidates", response_model=OrphanCandidateListResponse)
+def list_orphan_candidates(
+    after_job_id: str = Query(default="", max_length=200),
+    limit: int = Query(default=25, ge=1, le=100),
+    strategy_repo: SqlAlchemyStrategyRepository = Depends(_strategies_repo),
+):
+    return OrphanCandidateListResponse(jobs=hosted_lifecycle.list_orphan_candidates(
+        strategy_repo=strategy_repo, after_job_id=after_job_id, limit=limit,
+    ))
+
+
 @router.get("/jobs/{job_id}/source", response_model=JobSourceResponse)
 async def get_job_source(
     job_id: str,
@@ -204,6 +224,7 @@ async def report_job_logs(
             lease_epoch=payload.lease_epoch,
             attempt=payload.attempt,
             chunks=payload.chunks,
+            live=payload.live,
         )
     except hosted_lifecycle.HostedLifecycleError as exc:
         raise _raise(exc) from exc
@@ -242,6 +263,7 @@ async def prepare_launch(
     try:
         config = await hosted_lifecycle.prepare_launch(
             request,
+            child_isolation=payload.child_isolation,
             strategy_repo=strategy_repo,
             worker_repo=_worker_repo(request),
             job_id=job_id,
@@ -291,7 +313,15 @@ async def release(
             lease_owner=payload.lease_owner,
             lease_epoch=payload.lease_epoch,
             attempt=payload.attempt,
+            completion=payload.completion,
+            exit_code=payload.exit_code,
+            child_isolation=payload.child_isolation,
+            session_factory=_strategies_db(request),
         )
+        if result.get("reason") == hosted_lifecycle.session_restart.WAITING:
+            wakeup = getattr(request.app.state, "account_ingest_wakeup", None)
+            if wakeup is not None:
+                wakeup.set()
     except hosted_lifecycle.HostedLifecycleError as exc:
         raise _raise(exc) from exc
     return ActionResponse(**result)
@@ -322,15 +352,15 @@ async def fence(
 @router.post("/jobs/{job_id}/recover", response_model=ActionResponse)
 async def recover(
     job_id: str,
-    payload: FenceRequest,
+    payload: RecoverRequest,
     request: Request,
     strategy_repo: SqlAlchemyStrategyRepository = Depends(_strategies_repo),
 ):
     """Authenticated lease-loss recovery for an expired attempt.
 
-    Distinct from ``fence`` (which needs a live lease): this authorizes by full
-    attempt identity but requires the lease to have expired, and only fences the
-    attempt — it never renews or restores execution authority.
+    Normal recovery uses the lease holder's full attempt identity. A supervisor
+    that has verified orphan cleanup can recover an old attempt after the grace
+    period, using its epoch and attempt without adopting the old lease.
     """
     try:
         result = await hosted_lifecycle.expire(
@@ -341,6 +371,7 @@ async def recover(
             lease_epoch=payload.lease_epoch,
             attempt=payload.attempt,
             reason=payload.reason or "lease_expired",
+            orphan_cleanup_confirmed=payload.orphan_cleanup_confirmed,
         )
     except hosted_lifecycle.HostedLifecycleError as exc:
         raise _raise(exc) from exc

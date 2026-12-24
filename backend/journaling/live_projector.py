@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Dict, Optional
@@ -9,6 +10,9 @@ from backend.execution_accounting.contracts import ChargesStatus, ExecutionCostC
 from .models import JournalExecutionFact, SourceType
 from .repository import JournalRepository
 from .service import JournalService
+
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_fill_timestamp(value: Any) -> datetime:
@@ -29,32 +33,18 @@ def _cost_contract(value: Any) -> ExecutionCostContract:
     return ExecutionCostContract(charges_status=ChargesStatus.UNAVAILABLE)
 
 
-def _is_reducing_fill(*, net_quantity: int, side: str, quantity: int) -> bool:
-    normalized = str(side or "").upper()
-    if net_quantity > 0 and normalized == "SELL":
-        return quantity <= abs(net_quantity)
-    if net_quantity < 0 and normalized == "BUY":
-        return quantity <= abs(net_quantity)
-    return False
-
-
 def resolve_external_fill_run(*, repository: JournalRepository, fill: Dict[str, Any]) -> Dict[str, str]:
-    candidates = repository.find_open_live_runs_for_instrument(
-        account_id=str(fill["account_id"]),
-        instrument_token=int(fill["instrument_token"]),
-        product=str(fill["product"]),
-    )
-    reducing_candidates = [
-        candidate
-        for candidate in candidates
-        if _is_reducing_fill(
-            net_quantity=int(candidate.get("net_quantity") or 0),
-            side=str(fill.get("transaction_type") or ""),
-            quantity=int(fill.get("quantity") or 0),
-        )
-    ]
-    if len(reducing_candidates) == 1:
-        return {"resolution": "external_exit", "run_id": str(reducing_candidates[0]["run_id"])}
+    """Every untagged fill is broker-imported truth, never a guessed strategy exit.
+
+    This used to attach an untagged reducing fill to the *only* matching open run
+    — a unique-candidate heuristic. That rule is deliberately gone: "exactly one
+    open run happens to hold this instrument" is not evidence of ownership, and
+    guessing here silently credits (or debits) a strategy with a human's trade.
+    An untagged fill is unattributed; it becomes manual/imported exposure and is
+    surfaced by reconciliation, where the account owner can reclassify it with an
+    audited, append-only adjustment (R3 §17).
+    """
+    _ = (repository, fill)
     return {"resolution": "broker_import", "run_id": ""}
 
 
@@ -69,27 +59,29 @@ class LiveJournalProjector:
         external_exit = 0
         for fill in self.repository.list_unprojected_live_fills(batch_size=batch_size):
             intent = self.repository.find_live_order_intent(account_id=str(fill["account_id"]), order_id=str(fill["order_id"]))
-            resolution = "live_intent"
+            correction = fill.pop("reassignment", None)
+            original_contract = (intent or {}).get("cost_contract_json")
+            if correction:
+                intent = {
+                    "account_id": fill["account_id"], "strategy_run_id": correction["to_worker_run_id"],
+                    "cost_contract_json": original_contract,
+                }
+            if not intent and fill.get("owner_run_id"):
+                intent = {"account_id": fill["account_id"], "strategy_run_id": fill["owner_run_id"]}
+            resolution = "audited_reassignment" if correction else "live_intent"
             if intent:
                 run_id = self.repository.ensure_live_strategy_run_for_intent(intent=intent)
                 source_type = SourceType.LIVE_FILL
                 contract = _cost_contract(intent.get("cost_contract_json"))
                 projected += 1
             else:
+                # Untagged: imported broker activity, never a guessed strategy exit.
                 resolved = resolve_external_fill_run(repository=self.repository, fill=fill)
-                if resolved["resolution"] == "external_exit" and resolved.get("run_id"):
-                    run_id = resolved["run_id"]
-                    source_type = SourceType.LIVE_FILL
-                    contract = _cost_contract(None)
-                    resolution = "external_exit"
-                    external_exit += 1
-                    projected += 1
-                else:
-                    run_id = self.repository.ensure_imported_broker_run(account_id=str(fill["account_id"]))
-                    source_type = SourceType.BROKER_IMPORT
-                    contract = _cost_contract(None)
-                    resolution = "broker_import"
-                    imported += 1
+                run_id = self.repository.ensure_imported_broker_run(account_id=str(fill["account_id"]))
+                source_type = SourceType.BROKER_IMPORT
+                contract = _cost_contract(None)
+                resolution = resolved["resolution"]
+                imported += 1
 
             fees = contract.brokerage + contract.exchange_txn_charge
             taxes = contract.stt + contract.stamp_duty + contract.sebi_charge + contract.gst
@@ -130,8 +122,8 @@ class LiveJournalProjector:
                     attribution.setdefault("product", fill.get("product"))
                 if fill.get("instrument_token") is not None:
                     attribution.setdefault("instrument_token", fill.get("instrument_token"))
-                strategy_run_id = str(attribution.get("strategy_run_id") or "").strip() if attribution else ""
-                external_run_id = strategy_run_id or str(run_id)
+                strategy_run_id = (intent or {}).get("strategy_run_id") or attribution.get("strategy_run_id")
+                external_run_id = str(strategy_run_id or run_id)
                 self.journal_service.record_v2_execution_fill(
                     mode="live",
                     account_scope=str(fill.get("account_id") or ""),
@@ -155,8 +147,8 @@ class LiveJournalProjector:
                     payload={"broker_fill": fill, "cost_contract": cost_contract_payload, "resolution": resolution},
                 )
             except Exception:
-                # Preserve existing V1 projection behavior during dual-write period.
-                pass
+                logger.warning("Could not project live fill %s to the Journal", source_key, exc_info=True)
             if resolution == "external_exit":
                 self.repository.mark_run_externally_closed_if_flat(run_id=run_id)
+        self.repository.repair_fill_episodes()
         return {"projected": projected, "imported": imported, "external_exit": external_exit}

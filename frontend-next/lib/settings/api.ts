@@ -7,6 +7,9 @@ import { apiFetch } from "@/lib/api/client";
 export type IndexSourceList = "Nifty50" | "NiftyBank" | "Nifty500";
 
 export type IndexRefreshState = {
+  weight_basis?: "legacy_estimate" | "reviewed_estimate" | null;
+  baseline_as_of_date?: string | null;
+  complete?: boolean;
   source_list: string;
   last_constituent_refresh_at: string | null;
   last_live_refresh_at: string | null;

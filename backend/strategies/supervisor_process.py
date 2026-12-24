@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 __all__ = [
     "ChildProcessHandle",
     "ProcessIdentity",
+    "SpawnNotStarted",
     "finalize_group",
     "group_members",
     "identity_is_current",
@@ -48,6 +49,11 @@ __all__ = [
 ]
 
 _PROC_STAT_FIELD_STARTTIME = 22
+_STANDARD_POPEN = subprocess.Popen
+
+
+class SpawnNotStarted(ValueError):
+    """The launch failed before a strategy process could execute."""
 
 
 def read_boot_id() -> Optional[str]:
@@ -302,6 +308,7 @@ class ChildProcessHandle:
         self.log_path = log_path
         self._reader = reader
         self.command = list(command)
+        self.child_isolation = "bwrap" if self.command[:1] == ["/usr/bin/bwrap"] else None
         self.started_monotonic = time.monotonic()
 
     @property
@@ -393,6 +400,7 @@ def spawn_child(
     uid: Optional[int] = None,
     gid: Optional[int] = None,
     rlimits: Optional[List[tuple]] = None,
+    require_isolation: bool = False,
     popen_factory: Callable[..., subprocess.Popen] = subprocess.Popen,
 ) -> ChildProcessHandle:
     """Spawn one child in its own session with an explicit environment.
@@ -401,7 +409,21 @@ def spawn_child(
     nothing is inherited. ``stdin`` is ``/dev/null`` and output is captured to a
     supervisor-owned, byte-capped log.
     """
-    limits = _default_rlimits() if rlimits is None else rlimits
+    try:
+        limits = _default_rlimits() if rlimits is None else rlimits
+        isolation = os.getenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "off")
+        if require_isolation and isolation != "bwrap":
+            raise ValueError("Live restart requires bwrap isolation")
+        if isolation == "bwrap":
+            from .supervisor_isolation import isolate
+
+            command, env = isolate(command, env, cwd)
+        elif isolation != "off":
+            raise ValueError("Unsupported hosted child isolation mode")
+        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+        devnull = open(os.devnull, "rb")
+    except Exception as exc:
+        raise SpawnNotStarted(str(exc)) from exc
 
     def _preexec() -> None:  # pragma: no cover - runs in the forked child
         import resource
@@ -422,20 +444,24 @@ def spawn_child(
         if uid is not None:
             os.setuid(uid)
 
-    os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
-    with open(os.devnull, "rb") as devnull:
-        popen = popen_factory(
-            list(command),
-            env=dict(env),
-            cwd=cwd,
-            stdin=devnull,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=0,
-            start_new_session=True,
-            preexec_fn=_preexec,
-            close_fds=True,
-        )
+    with devnull:
+        try:
+            popen = popen_factory(
+                list(command),
+                env=dict(env),
+                cwd=cwd,
+                stdin=devnull,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                start_new_session=True,
+                preexec_fn=_preexec,
+                close_fds=True,
+            )
+        except (FileNotFoundError, PermissionError, ValueError, subprocess.SubprocessError) as exc:
+            if popen_factory is _STANDARD_POPEN:
+                raise SpawnNotStarted(str(exc)) from exc
+            raise
     reader = _BoundedLogReader(popen.stdout, log_path, max_log_bytes)
     reader.start()
     start_time = read_process_start_time(popen.pid)

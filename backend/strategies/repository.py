@@ -29,22 +29,31 @@ Design rules, all deliberate:
 from __future__ import annotations
 
 import copy
+import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
+from uuid import uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.strategies.attribution_models import (
+    ExternalStrategyAdapter,
+    Strategy,
+    StrategyIdea,
+    StrategyScheduleOccurrence,
+)
 from backend.strategies.models import (
     HostedStrategy,
     HostedStrategySchedule,
     HostedStrategyVersion,
+    StrategyIdeaLaunch,
     StrategyJob,
     StrategyJobLog,
     StrategyJobReconciliation,
 )
-from backend.strategies import service
+from backend.strategies import market_session, service
 
 __all__ = [
     "SqlAlchemyStrategyRepository",
@@ -69,6 +78,10 @@ class StrategyFenceError(Exception):
     """A fenced transition was refused (stale authority or unreconciled recovery)."""
 
 
+class StrategyScheduleChanged(StrategyFenceError):
+    """The interval launch no longer matches an enabled schedule."""
+
+
 class StrategyNotFound(Exception):
     """The strategy does not exist for this owner."""
 
@@ -91,6 +104,49 @@ class StrategyDisabled(Exception):
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _dialect_name(session: Any) -> str:
+    """The session's dialect name (``postgresql``/``sqlite``), best effort.
+
+    Used for the one thing that genuinely differs between the production database
+    and the SQLite test fixture: ``NOW()`` versus ``CURRENT_TIMESTAMP``. An
+    unknown session shape defaults to PostgreSQL, which is the production path.
+    """
+    bind = None
+    getter = getattr(session, "get_bind", None)
+    if callable(getter):
+        try:
+            bind = getter()
+        except Exception:  # noqa: BLE001 - an unknown session shape is not fatal
+            bind = None
+    return str(getattr(getattr(bind, "dialect", None), "name", None) or "postgresql")
+
+
+def _check_session_capacity(session, strategy_id):
+    """Reserve one supervisor child for finite work, including during concurrent activation."""
+    if os.getenv("HOSTED_SESSION_CAPACITY", "0") != "1":
+        return
+    try:
+        slots = max(0, int(os.environ["HOSTED_SUPERVISOR_CONCURRENCY"]) - 1)
+    except (KeyError, ValueError) as exc:
+        raise StrategyConflict("SESSION_CAPACITY_UNCONFIGURED") from exc
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtext('hosted-session-capacity'))"))
+    schedules = select(HostedStrategySchedule.strategy_id).where(
+        HostedStrategySchedule.enabled.is_(True),
+        HostedStrategySchedule.manual_paused_at.is_(None),
+        HostedStrategySchedule.strategy_id != strategy_id,
+        or_(HostedStrategySchedule.schedule_kind == "market_session", HostedStrategySchedule.job_kind == "continuous"),
+    )
+    jobs = select(StrategyJob.strategy_id).where(
+        StrategyJob.status.in_(_ACTIVE_JOB_STATUSES), StrategyJob.strategy_id != strategy_id,
+        or_(StrategyJob.job_kind == "continuous",
+            StrategyJob.identity_json["evaluation_kind"].as_string() == "session_occurrence"),
+    )
+    occupied = session.scalar(select(func.count()).select_from(schedules.union(jobs).subquery()))
+    if occupied >= slots:
+        raise StrategyConflict(f"SESSION_CAPACITY_REACHED: {slots} session slots, one child reserved for finite jobs")
 
 
 class SqlAlchemyStrategyRepository:
@@ -129,6 +185,7 @@ class SqlAlchemyStrategyRepository:
         max_duration_s: int,
         progress_deadline_s: int,
         stale_exit_policy: str,
+        create_code_idea: bool = False,
     ) -> HostedStrategy:
         strategy_id = service.new_strategy_id()
         row = HostedStrategy(
@@ -147,12 +204,152 @@ class SqlAlchemyStrategyRepository:
         )
         session = self._session()
         try:
+            # The public code composer owns a new list entry. The options
+            # builder already links its own (possibly shared) idea.
+            idea_id = None
+            if create_code_idea:
+                idea_id = f"si_{uuid4().hex}"
+                session.add(StrategyIdea(id=idea_id, owner_id=owner_id, name=name, kind="code"))
+                session.flush()
+            # Canonical identity and the hosted adapter are written together: the
+            # adapter is only a compute adapter over the canonical strategy, so a
+            # partial write would be identity drift. The canonical row goes first
+            # so the adapter's composite FK is satisfied on PostgreSQL.
+            session.add(
+                Strategy(
+                    id=strategy_id,
+                    owner_id=owner_id,
+                    name=name,
+                    account_scope=account_scope,
+                    status="active",
+                    idea_id=idea_id,
+                )
+            )
+            session.flush()
             session.add(row)
             session.commit()
             return row
         except IntegrityError as exc:
             session.rollback()
             raise StrategyConflict("a strategy with this name already exists") from exc
+        finally:
+            session.close()
+
+    def get_canonical_strategy(self, owner_id: str, strategy_id: str) -> Optional[Strategy]:
+        """The canonical product identity for one owner-scoped strategy."""
+        session = self._session()
+        try:
+            return session.execute(
+                select(Strategy).where(
+                    Strategy.id == strategy_id,
+                    Strategy.owner_id == owner_id,
+                )
+            ).scalar_one_or_none()
+        finally:
+            session.close()
+
+    def list_product_statuses(self, owner_id: str) -> Dict[str, str]:
+        """``{strategy_id: canonical product status}`` for one owner."""
+        session = self._session()
+        try:
+            rows = session.execute(
+                select(Strategy.id, Strategy.status).where(Strategy.owner_id == owner_id)
+            ).all()
+            return {str(row[0]): str(row[1]) for row in rows}
+        finally:
+            session.close()
+
+    def adapter_kinds(self, owner_id: str) -> Dict[str, List[str]]:
+        """``{strategy_id: [adapter kinds]}`` for one owner's strategies.
+
+        A strategy is one product with one or more compute adapters; the UI needs
+        to know which, not to infer it.
+        """
+        session = self._session()
+        try:
+            hosted = session.execute(
+                select(HostedStrategy.id).where(HostedStrategy.owner_id == owner_id)
+            ).scalars().all()
+            external = session.execute(
+                select(ExternalStrategyAdapter.strategy_id)
+                .join(Strategy, Strategy.id == ExternalStrategyAdapter.strategy_id)
+                .where(Strategy.owner_id == owner_id)
+            ).scalars().all()
+            kinds: Dict[str, List[str]] = {str(sid): [] for sid in hosted}
+            for sid in hosted:
+                kinds.setdefault(str(sid), []).append("hosted")
+            for sid in external:
+                kinds.setdefault(str(sid), []).append("external")
+            return kinds
+        finally:
+            session.close()
+
+    def set_product_status(
+        self, owner_id: str, strategy_id: str, status: str
+    ) -> Optional[Strategy]:
+        """Set the canonical PRODUCT status (independent of scheduling)."""
+        session = self._session()
+        try:
+            row = session.execute(
+                select(Strategy).where(
+                    Strategy.id == strategy_id, Strategy.owner_id == owner_id
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                session.rollback()
+                return None
+            row.status = status
+            session.commit()
+            return row
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def create_external_strategy(
+        self,
+        *,
+        owner_id: str,
+        name: str,
+        account_scope: str,
+        description: Optional[str],
+        config: Dict[str, Any],
+        created_by: str,
+    ) -> Strategy:
+        """Create a canonical strategy with only an external compute adapter."""
+        strategy_id = service.new_strategy_id()
+        session = self._session()
+        try:
+            session.add(
+                Strategy(
+                    id=strategy_id,
+                    owner_id=owner_id,
+                    name=name,
+                    account_scope=account_scope,
+                    status="active",
+                )
+            )
+            session.flush()
+            session.add(
+                ExternalStrategyAdapter(
+                    id=f"ext_{strategy_id}",
+                    strategy_id=strategy_id,
+                    status="active",
+                    config_json=dict(config),
+                    created_by=created_by,
+                )
+            )
+            session.commit()
+            return session.execute(
+                select(Strategy).where(Strategy.id == strategy_id)
+            ).scalar_one()
+        except IntegrityError as exc:
+            session.rollback()
+            raise StrategyConflict("a strategy with this name already exists") from exc
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 
@@ -188,10 +385,14 @@ class SqlAlchemyStrategyRepository:
         *,
         description: Any = _UNSET,
         status: Any = _UNSET,
+        name: Any = _UNSET,
     ) -> Optional[HostedStrategy]:
         """Minimal owner-scoped metadata update. Versions are never touched.
 
         Returns ``None`` for a foreign/missing id (router renders 404).
+
+        A rename writes the canonical product name and the hosted compatibility
+        mirror in the **same transaction**, so the two can never drift.
         """
         if status is not _UNSET and status not in ("active", "disabled"):
             raise service.StrategyValidationError("status must be 'active' or 'disabled'")
@@ -205,6 +406,18 @@ class SqlAlchemyStrategyRepository:
                 row.description = description
             if status is not _UNSET:
                 row.status = status
+            if name is not _UNSET:
+                canonical = session.execute(
+                    select(Strategy).where(Strategy.id == strategy_id)
+                ).scalar_one_or_none()
+                if canonical is None:
+                    # A hosted adapter without canonical identity is drift, which
+                    # is refused rather than papered over.
+                    raise StrategyIdentityError(
+                        "hosted strategy has no canonical identity"
+                    )
+                row.name = name
+                canonical.name = name
             session.commit()
             return row
         except Exception:
@@ -223,13 +436,16 @@ class SqlAlchemyStrategyRepository:
         source_sha256: str,
         parameters_schema: Dict[str, Any],
         capabilities_snapshot: Dict[str, Any],
+        risk_policy: Optional[Dict[str, Any]] = None,
         created_by: str,
+        first_practice_version: bool = False,
     ) -> HostedStrategyVersion:
         """Append the next immutable version under a row lock."""
         session = self._session()
         try:
-            session.execute(
-                select(HostedStrategy.id).where(HostedStrategy.id == strategy_id).with_for_update()
+            mode = session.execute(
+                select(HostedStrategy.default_execution_mode)
+                .where(HostedStrategy.id == strategy_id).with_for_update()
             ).scalar_one_or_none()
             current_max = session.execute(
                 select(HostedStrategyVersion.version)
@@ -238,6 +454,8 @@ class SqlAlchemyStrategyRepository:
                 .limit(1)
             ).scalar_one_or_none()
             next_version = int(current_max or 0) + 1
+            if first_practice_version and (mode != "paper" or next_version != 1):
+                raise StrategyConflict("SDK imports require a new Practice setup. Check saved versions.")
             row = HostedStrategyVersion(
                 id=service.new_version_id(),
                 strategy_id=strategy_id,
@@ -246,6 +464,9 @@ class SqlAlchemyStrategyRepository:
                 source_sha256=source_sha256,
                 parameters_schema=copy.deepcopy(dict(parameters_schema or {})),
                 capabilities_snapshot=copy.deepcopy(dict(capabilities_snapshot or {})),
+                risk_policy=(
+                    None if risk_policy is None else copy.deepcopy(dict(risk_policy))
+                ),
                 created_by=created_by,
             )
             session.add(row)
@@ -306,16 +527,33 @@ class SqlAlchemyStrategyRepository:
         owner_id: str,
         job_kind: str,
         execution_mode: str,
+        max_duration_s: Optional[int] = None,
         params: Optional[Dict[str, Any]] = None,
         occurrence_key: Optional[str] = None,
+        identity: Optional[Dict[str, Any]] = None,
         attempt: int = 1,
         desired_state: str = "started",
+        session: Optional[Session] = None,
+        schedule_updated_at: Optional[datetime] = None,
     ) -> StrategyJob:
         """Create a queued job, enforcing identity, snapshots and the block.
 
         The whole check + insert runs in one transaction that first locks the
         strategy row, so a concurrent recovery/reconciliation serialises with it
         and a race cannot bypass the block.
+
+        ``identity`` is the launch's *bound evaluation identity* (for a schedule
+        occurrence: the occurrence key, the evaluation id the child must submit
+        under, and the due time). It is stored on the job and is part of what an
+        idempotent replay must match, so a retry under the same key can never
+        silently rebind the launch to a different evaluation.
+
+        ``session`` lets a caller compose the insert into **its own transaction**
+        (the scheduler's atomic job+occurrence decision). With a caller session
+        this method never commits, closes or rolls back: the caller owns the
+        transaction, so it can commit the job row and its occurrence decision
+        together or roll both back. Errors still surface as the typed
+        ``Strategy*`` exceptions.
         """
         if job_kind not in service.ALLOWED_JOB_KINDS:
             raise service.StrategyValidationError("unsupported job_kind")
@@ -324,7 +562,8 @@ class SqlAlchemyStrategyRepository:
         if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
             raise service.StrategyValidationError("attempt must be an integer >= 1")
 
-        session = self._session()
+        caller_session = session is not None
+        session = session if session is not None else self._session()
         try:
             strategy = self._lock_strategy(session, strategy_id, owner_id)
             if strategy is None:
@@ -358,6 +597,7 @@ class SqlAlchemyStrategyRepository:
                         or str(existing.execution_mode) != str(execution_mode)
                         or str(existing.job_kind) != str(job_kind)
                         or dict(existing.params_snapshot or {}) != normalized_params
+                        or dict(existing.identity_json or {}) != dict(identity or {})
                     ):
                         raise StrategyIdempotencyConflict(
                             "the idempotency key was already used for a different launch request"
@@ -379,6 +619,21 @@ class SqlAlchemyStrategyRepository:
             if version is None:
                 raise StrategyIdentityError("version does not belong to this strategy")
 
+            # A legacy builder schedule read before a one-off conversion can
+            # still be in the scheduler's memory. Recheck it under the setup lock.
+            if (identity or {}).get("source") == "schedule_occurrence" and session.scalar(
+                select(StrategyIdeaLaunch.job_id).where(
+                    StrategyIdeaLaunch.setup_id == strategy_id, StrategyIdeaLaunch.job_id.is_not(None),
+                ).limit(1)
+            ):
+                pinned_schedule = session.get(HostedStrategySchedule, str(identity.get("schedule_id") or ""))
+                if (
+                    pinned_schedule is None or pinned_schedule.strategy_id != strategy_id
+                    or not pinned_schedule.enabled or pinned_schedule.manual_paused_at is not None
+                    or pinned_schedule.version_id != version_id
+                ):
+                    raise StrategyScheduleChanged("builder schedule was edited, paused or disabled")
+
             blocking = session.execute(
                 select(StrategyJob.id).where(
                     StrategyJob.owner_id == owner_id,
@@ -398,11 +653,48 @@ class SqlAlchemyStrategyRepository:
                 )
 
             params_snapshot = service.validate_parameters(version.parameters_schema, params)
+            if schedule_updated_at is not None:
+                self._check_interval_schedule(session, strategy, identity or {}, schedule_updated_at)
+                from backend.strategies import interval_protection
+
+                protection_owner = interval_protection.owner(
+                    session, strategy_id=strategy_id, owner_id=owner_id,
+                    account_scope=strategy.default_account_scope, execution_mode=execution_mode,
+                )
+                if protection_owner and interval_protection.has_exit(
+                    protection_owner["runtime_state_json"].get("backend_protection_state") or {}
+                ):
+                    raise StrategyFenceError("strategy protection exit is in flight")
+                if service.parse_capability_snapshot(version.capabilities_snapshot or {}).get("trade"):
+                    from backend.strategies.continuation import ContinuationCollector, interval_paper_work_pending
+                    from backend.strategies.settlement import ExecutionBarrier, enumerate_inflight_work
+
+                    coordinates = dict(
+                        account_id=str(strategy.default_account_scope), strategy_id=strategy_id,
+                        execution_environment=execution_mode,
+                    )
+                    ExecutionBarrier(self.session_factory).lock_book(session, **coordinates)
+                    if enumerate_inflight_work(db=session, **coordinates) or (
+                        execution_mode == "paper" and interval_paper_work_pending(
+                            session, account_id=coordinates["account_id"], strategy_id=strategy_id,
+                        )
+                    ):
+                        raise StrategyFenceError("strategy orders or book are still settling")
+                    options = ContinuationCollector(session_factory=self.session_factory).option_run_work(
+                        account_id=coordinates["account_id"], strategy_id=strategy_id,
+                        environment=execution_mode, session=session,
+                    )
+                    if options["state"] not in ("held", "none"):
+                        raise StrategyFenceError(options["reason"] or "strategy option orders are still settling")
             policy_snapshot = service.build_policy_snapshot(
                 stale_exit_policy=strategy.stale_exit_policy,
-                max_duration_s=strategy.max_duration_s,
+                max_duration_s=(
+                    strategy.max_duration_s if max_duration_s is None else max_duration_s
+                ),
                 progress_deadline_s=strategy.progress_deadline_s,
             )
+            if job_kind == "continuous" or (identity or {}).get("evaluation_kind") == "session_occurrence":
+                _check_session_capacity(session, strategy_id)
             row = StrategyJob(
                 id=service.new_job_id(),
                 strategy_id=strategy_id,
@@ -418,20 +710,29 @@ class SqlAlchemyStrategyRepository:
                 params_snapshot=copy.deepcopy(params_snapshot),
                 capabilities_snapshot=copy.deepcopy(dict(version.capabilities_snapshot or {})),
                 policy_snapshot=copy.deepcopy(policy_snapshot),
-                max_duration_s=strategy.max_duration_s,
+                max_duration_s=(
+                    strategy.max_duration_s if max_duration_s is None else max_duration_s
+                ),
                 progress_deadline_s=strategy.progress_deadline_s,
+                identity_json=copy.deepcopy(dict(identity or {})),
             )
             session.add(row)
-            session.commit()
+            if caller_session:
+                session.flush()
+            else:
+                session.commit()
             return row
         except IntegrityError as exc:
-            session.rollback()
+            if not caller_session:
+                session.rollback()
             raise StrategyConflict("occurrence_key already exists") from exc
         except Exception:
-            session.rollback()
+            if not caller_session:
+                session.rollback()
             raise
         finally:
-            session.close()
+            if not caller_session:
+                session.close()
 
     def get_job(self, owner_id: str, job_id: str) -> Optional[StrategyJob]:
         session = self._session()
@@ -510,6 +811,80 @@ class SqlAlchemyStrategyRepository:
         finally:
             session.close()
 
+    def report_completion(
+        self,
+        job_id: str,
+        *,
+        completion_state: str,
+        exit_code: Optional[int],
+        lease_owner: str,
+        expected_lease_epoch: int,
+        expected_attempt: int,
+    ) -> bool:
+        """Record the runner-reported end-of-child report, bound to the attempt.
+
+        Only the supervisor lifecycle API calls this, and only with
+        ``exited``/``stop_requested``/``timeout``. It is the DURABLE marker that
+        distinguishes a clean finite exit (which the automatic evaluation
+        continuation may clear) from a stop, a timeout, a fence or a crash
+        recovery (which it never clears), including across a host restart.
+
+        The write is fenced by the FULL attempt authority (id + ``lease_owner`` +
+        ``lease_epoch`` + ``attempt``), not merely the attempt number, so a stale
+        runner cannot report on an attempt it no longer owns. It is also
+        write-once per attempt: a later report may only fill in a MISSING exit
+        code for the SAME completion value. An unsafe outcome (a stop, a timeout,
+        a non-zero exit) can therefore never be laundered into ``exited``/``0``
+        by a subsequent or delayed report.
+        """
+        if completion_state not in ("exited", "stop_requested", "timeout"):
+            raise service.StrategyValidationError(
+                "completion state must be exited/stop_requested/timeout"
+            )
+        if exit_code is not None and not isinstance(exit_code, int):
+            raise service.StrategyValidationError("exit_code must be an integer or None")
+        session = self._session()
+        try:
+            result = session.execute(
+                update(StrategyJob)
+                .where(
+                    self._authority_clause(
+                        job_id, lease_owner, expected_lease_epoch, expected_attempt
+                    ),
+                    or_(
+                        StrategyJob.completion_state.is_(None),
+                        and_(
+                            StrategyJob.completion_state == str(completion_state),
+                            StrategyJob.exit_code.is_(None),
+                        ),
+                    ),
+                )
+                .values(
+                    completion_state=str(completion_state),
+                    completion_at=_utcnow(),
+                    exit_code=exit_code,
+                    updated_at=_utcnow(),
+                )
+            )
+            if result.rowcount and completion_state == "exited" and exit_code == 0 and _dialect_name(session) == "postgresql":
+                # Run protection can outlive the scheduled child. A confirmed,
+                # clean interval exit has no heartbeat to become stale.
+                session.execute(text("""
+                    UPDATE public.algo_worker_runs r SET last_heartbeat_at = NULL
+                    FROM public.strategy_jobs j
+                    WHERE j.id = :job_id AND j.run_id = r.strategy_run_id
+                      AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                      AND j.process_cleanup_state = 'confirmed' AND r.worker_session_nonce IS NULL
+                      AND r.last_heartbeat_at IS NOT NULL
+                """), {"job_id": job_id})
+            session.commit()
+            return bool(result.rowcount)
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
     def reconcile_with_audit(
         self,
         job_id: str,
@@ -522,6 +897,16 @@ class SqlAlchemyStrategyRepository:
         reason_code: str,
         evidence: Dict[str, Any],
         actor_id: str,
+        settlement_barrier: Any = None,
+        barrier_account_id: Optional[str] = None,
+        barrier_strategy_id: Optional[str] = None,
+        barrier_environment: Optional[str] = None,
+        expected_barrier_version: Optional[int] = None,
+        require_barrier_proof: bool = False,
+        expected_projection_version: Optional[int] = None,
+        outcome: str = "reconciled",
+        close_worker_run: bool = False,
+        worker_run_id: Optional[str] = None,
     ) -> Optional[StrategyJobReconciliation]:
         """Clear the replacement block **and** append the audit row atomically.
 
@@ -531,6 +916,32 @@ class SqlAlchemyStrategyRepository:
         job to ``stopped`` and inserts the audit row. If the CAS loses, or the
         audit insert fails, the whole transaction rolls back so the block is never
         cleared without a durable record. Returns the audit row or ``None``.
+
+        When ``require_barrier_proof`` is set the SAME transaction also validates
+        the execution-settlement proof for the exact book (``barrier_*``): it takes
+        that book's advisory lock - the lock the work events take, so a concurrent
+        writer serializes rather than racing - and requires a CURRENT proof at
+        ``expected_barrier_version``. A missing, stale or wrong-book proof refuses
+        (returns ``None``) instead of unblocking on evidence that two reads agreed
+        on. Lock order is strategy row -> book (the order every writer uses); no
+        path takes the book lock first and then a strategy row, so it cannot
+        invert.
+
+        When ``close_worker_run`` is set the SAME transaction also closes the
+        linked hosted worker run (``worker_run_id``, the job's ``run_id``) with
+        its existing closed-status semantics - ``status='closed'`` plus a
+        ``closed_at`` stamp - so the unblock and the run's terminal state commit
+        together. If the run cannot be closed the whole transaction rolls back
+        and the attempt stays blocked: replacement is never unblocked while the
+        linked trading run is still open. Data-only/unlaunched attempts leave
+        this off and are unaffected.
+
+        ``expected_projection_version`` (used by the evaluation-continuation
+        path) pins the attributed book the proof vouched for: if the book was
+        republished between the assessment and this commit the unblock refuses,
+        so the successor never adopts a book nobody proved. ``outcome`` labels
+        the audit row and defaults to the operator reconciliation vocabulary, so
+        existing callers are unchanged.
         """
         session = self._session()
         try:
@@ -542,6 +953,86 @@ class SqlAlchemyStrategyRepository:
                 return None
             strategy_id = str(row.strategy_id)
             self._lock_strategy(session, strategy_id, owner_id)
+
+            if require_barrier_proof:
+                if settlement_barrier is None or expected_barrier_version is None:
+                    # No barrier, or no exact proof version: nothing can be
+                    # validated, so the invariant refuses (never "any book will do").
+                    session.rollback()
+                    return None
+                # The book is DERIVED from the persisted job inside this
+                # transaction - caller-supplied coordinates are ignored, so a
+                # VALID proof for some other book can never unblock this attempt.
+                job_row = session.execute(
+                    select(StrategyJob.account_scope, StrategyJob.strategy_id, StrategyJob.execution_mode).where(
+                        StrategyJob.id == job_id
+                    )
+                ).first()
+                if job_row is None:
+                    session.rollback()
+                    return None
+                book_account = str(job_row.account_scope or "")
+                book_strategy = str(job_row.strategy_id or "")
+                book_environment = str(job_row.execution_mode or "")
+                settlement_barrier.lock_book(
+                    session,
+                    account_id=book_account,
+                    strategy_id=book_strategy,
+                    execution_environment=book_environment,
+                )
+                book_state = settlement_barrier.state(
+                    account_id=book_account,
+                    strategy_id=book_strategy,
+                    execution_environment=book_environment,
+                    db=session,
+                )
+                current_version = int(book_state.get("barrier_version") or 0)
+                if not bool(book_state.get("proof_valid")) or current_version != int(
+                    expected_barrier_version
+                ):
+                    session.rollback()
+                    return None
+
+            if expected_projection_version is not None:
+                # Same derivation as the barrier block above: the book comes
+                # from the persisted job, never from caller-supplied coordinates.
+                proj_row = session.execute(
+                    select(
+                        StrategyJob.account_scope,
+                        StrategyJob.strategy_id,
+                        StrategyJob.execution_mode,
+                    ).where(StrategyJob.id == job_id)
+                ).first()
+                if proj_row is None:
+                    session.rollback()
+                    return None
+                from backend.strategies.attribution_models import StrategyProjectionState
+
+                proj_state = session.execute(
+                    select(StrategyProjectionState.projection_version).where(
+                        StrategyProjectionState.account_id == str(proj_row.account_scope or ""),
+                        StrategyProjectionState.strategy_id == str(proj_row.strategy_id or ""),
+                        StrategyProjectionState.execution_environment
+                        == str(proj_row.execution_mode or ""),
+                    )
+                ).scalar_one_or_none()
+                if proj_state is None or int(proj_state or 0) != int(expected_projection_version):
+                    # The book moved under the proof; the operator re-inspects.
+                    session.rollback()
+                    return None
+
+            if outcome == "continuation" and expected_run_id and evidence.get("interval"):
+                from backend.strategies.interval_protection import has_exit
+
+                current = session.execute(text("""
+                    SELECT status, runtime_state_json FROM public.algo_worker_runs
+                    WHERE strategy_run_id = :run_id FOR UPDATE
+                """), {"run_id": expected_run_id}).mappings().first()
+                if current and current["status"] != "closed" and has_exit(
+                    current["runtime_state_json"].get("backend_protection_state") or {}
+                ):
+                    session.rollback()
+                    return None
 
             result = session.execute(
                 update(StrategyJob)
@@ -563,6 +1054,36 @@ class SqlAlchemyStrategyRepository:
                 session.rollback()
                 return None
 
+            if close_worker_run:
+                if not worker_run_id:
+                    # A linked close was requested with no run named: refuse
+                    # rather than unblock on an unverified closure.
+                    session.rollback()
+                    return None
+                now_expr = (
+                    "CURRENT_TIMESTAMP"
+                    if _dialect_name(session) == "sqlite"
+                    else "NOW()"
+                )
+                closed = session.execute(
+                    text(
+                        f"""
+                        UPDATE public.algo_worker_runs
+                        SET status = 'closed',
+                            closed_at = COALESCE(closed_at, {now_expr}),
+                            updated_at = {now_expr}
+                        WHERE strategy_run_id = :strategy_run_id
+                        """
+                    ),
+                    {"strategy_run_id": str(worker_run_id)},
+                )
+                if not int(getattr(closed, "rowcount", 0) or 0):
+                    session.rollback()
+                    return None
+
+            audit_evidence = copy.deepcopy(dict(evidence or {}))
+            if close_worker_run:
+                audit_evidence["linked_worker_run_closed"] = str(worker_run_id)
             audit = StrategyJobReconciliation(
                 id=service.new_reconciliation_id(),
                 job_id=job_id,
@@ -570,9 +1091,9 @@ class SqlAlchemyStrategyRepository:
                 owner_id=owner_id,
                 attempt=int(expected_attempt),
                 run_id=expected_run_id,
-                outcome="reconciled",
+                outcome=str(outcome),
                 reason_code=reason_code,
-                evidence_json=copy.deepcopy(dict(evidence or {})),
+                evidence_json=audit_evidence,
                 actor_id=actor_id,
             )
             session.add(audit)
@@ -799,6 +1320,20 @@ class SqlAlchemyStrategyRepository:
         """
         session = self._session()
         try:
+            job = session.get(StrategyJob, job_id)
+            identity = (job.identity_json or {}) if job is not None else {}
+            if identity.get("slot_expires_at") or identity.get("evaluation_kind") == "session_occurrence":
+                strategy = self._lock_strategy(session, str(job.strategy_id), str(job.owner_id))
+                if strategy is None or strategy.status != "active" or not self._interval_job_current(session, strategy, job):
+                    return False
+                if self._session_job_block(session, strategy, job):
+                    return False
+                if job.attempt > 1 and identity.get("evaluation_kind") == "session_occurrence":
+                    from backend.strategies.session_restart import handoff_allowed
+
+                    session.refresh(job, with_for_update=True)
+                    if not handoff_allowed(self, session, strategy, job):
+                        return False
             result = session.execute(
                 update(StrategyJob)
                 .where(
@@ -814,6 +1349,14 @@ class SqlAlchemyStrategyRepository:
                     updated_at=_utcnow(),
                 )
             )
+            if (result.rowcount and job.execution_mode in ("paper", "live")
+                    and (job.identity_json or {}).get("slot_expires_at")
+                    and service.parse_capability_snapshot(job.capabilities_snapshot).get("trade")):
+                from backend.strategies.interval_protection import handoff
+
+                if not handoff(session, job, run_id):
+                    session.rollback()
+                    return False
             session.commit()
             return bool(result.rowcount)
         except Exception:
@@ -860,7 +1403,7 @@ class SqlAlchemyStrategyRepository:
         finally:
             session.close()
 
-    def record_progress(self, job_id: str) -> bool:
+    def record_progress(self, job: StrategyJob) -> bool:
         """Record a child-reported progress marker on a live job.
 
         Only the child-authenticated progress route calls this; the runner
@@ -872,8 +1415,14 @@ class SqlAlchemyStrategyRepository:
             result = session.execute(
                 update(StrategyJob)
                 .where(
-                    StrategyJob.id == job_id,
-                    StrategyJob.status.in_(("starting", "running")),
+                    self._authority_clause(job.id, job.lease_owner, job.lease_epoch, job.attempt),
+                    StrategyJob.token_id == job.token_id,
+                    StrategyJob.token_id.is_not(None),
+                    StrategyJob.desired_state == "started",
+                    StrategyJob.stop_requested_at.is_(None),
+                    StrategyJob.lease_until > (
+                        func.clock_timestamp() if session.get_bind().dialect.name == "postgresql" else _utcnow()
+                    ),
                 )
                 .values(last_progress_at=_utcnow(), updated_at=_utcnow())
             )
@@ -998,6 +1547,28 @@ class SqlAlchemyStrategyRepository:
             if strategy.status != "active":
                 session.rollback()
                 raise StrategyDisabled("strategy is disabled")
+
+            queued = session.get(StrategyJob, job_id)
+            if queued is not None and queued.status == "queued":
+                reason = self._session_job_block(session, strategy, queued)
+                if reason:
+                    if queued.lease_epoch == expected_lease_epoch and queued.attempt == expected_attempt:
+                        queued.status = "stopped"
+                        queued.last_error = reason
+                        queued.updated_at = _utcnow()
+                        self._expire_interval_occurrences(session, [queued.occurrence_key], reason)
+                        session.commit()
+                    return None
+            if queued is not None and queued.status == "queued" and not self._interval_job_current(session, strategy, queued):
+                expired = _utcnow() >= datetime.fromisoformat(queued.identity_json["slot_expires_at"])
+                queued.status = "stopped"
+                queued.last_error = "interval_slot_missed" if expired else "interval_schedule_changed"
+                queued.updated_at = _utcnow()
+                self._expire_interval_occurrences(
+                    session, [queued.occurrence_key], "slot_missed" if expired else "schedule_changed"
+                )
+                session.commit()
+                return None
 
             result = session.execute(
                 update(StrategyJob)
@@ -1227,19 +1798,125 @@ class SqlAlchemyStrategyRepository:
         finally:
             session.close()
 
-    def assert_replacement_allowed(self, owner_id: str, strategy_id: str) -> None:
-        """Refuse a replacement attempt while recovery is unreconciled.
+    def get_blocking_job(self, owner_id: str, strategy_id: str) -> Optional[StrategyJob]:
+        """The one job that currently blocks a new attempt, or ``None``.
 
-        ``create_job`` enforces this in its own transaction; this helper exists
-        for callers that only want the check (and for tests).
+        Mirrors the predicate ``create_job`` enforces (an active job, or a
+        ``recovery_required`` attempt whose block has not been cleared). Used by
+        the automatic-continuation path so it reasons about exactly the row
+        ``create_job`` would refuse on, rather than a separate notion of
+        "blocked".
         """
-        if self.has_unreconciled_recovery(owner_id, strategy_id):
-            raise StrategyFenceError(
-                "a previous attempt is in recovery_required; reconcile it before "
-                "starting a new attempt"
-            )
+        session = self._session()
+        try:
+            return session.execute(
+                select(StrategyJob)
+                .where(
+                    StrategyJob.owner_id == owner_id,
+                    StrategyJob.strategy_id == strategy_id,
+                    or_(
+                        StrategyJob.status.in_(_ACTIVE_JOB_STATUSES),
+                        and_(
+                            StrategyJob.status == _UNRECONCILED,
+                            StrategyJob.reconciled_at.is_(None),
+                        ),
+                    ),
+                )
+                .order_by(StrategyJob.created_at.desc(), StrategyJob.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+        finally:
+            session.close()
+
 
     # -- schedules (stored only; not exposed by this slice) -----------------
+
+    @staticmethod
+    def _check_interval_schedule(session: Session, strategy: HostedStrategy, identity: Dict[str, Any], updated_at: datetime) -> None:
+        # Schedule edits and pauses take the same strategy lock as launch/claim.
+        schedule = session.get(HostedStrategySchedule, str(identity.get("schedule_id") or ""))
+        if (
+            schedule is None or schedule.strategy_id != strategy.id or schedule.schedule_kind != "interval"
+            or not schedule.enabled or schedule.manual_paused_at is not None
+            or schedule.updated_at.replace(tzinfo=schedule.updated_at.tzinfo or timezone.utc) != updated_at
+            or schedule.account_scope != strategy.default_account_scope
+        ):
+            raise StrategyScheduleChanged("schedule was edited, paused or disabled")
+
+    @staticmethod
+    def _session_job_block(session: Session, strategy: HostedStrategy, job: StrategyJob) -> Optional[str]:
+        """The scheduler's stop sweep can race both claim and credential handoff."""
+        identity = job.identity_json or {}
+        if identity.get("evaluation_kind") != "session_occurrence":
+            return None
+        try:
+            due = datetime.fromisoformat(identity["due_at"])
+            stop = datetime.fromisoformat(identity["stop_at"])
+            revision = datetime.fromisoformat(identity["schedule_updated_at"])
+            if not due <= _utcnow() < stop:
+                return "session_window_elapsed"
+        except (KeyError, TypeError, ValueError):
+            return "session_window_unverified"
+        schedule = session.get(HostedStrategySchedule, str(identity.get("schedule_id") or ""))
+        if (
+            schedule is None or schedule.strategy_id != strategy.id or schedule.schedule_kind != "market_session"
+            or not schedule.enabled or schedule.manual_paused_at is not None
+            or schedule.updated_at.replace(tzinfo=schedule.updated_at.tzinfo or timezone.utc) != revision
+            or schedule.account_scope != strategy.default_account_scope or schedule.version_id != job.version_id
+            or schedule.execution_mode != job.execution_mode or schedule.owner_id != job.owner_id
+        ):
+            return "session_schedule_changed"
+        return None
+
+    def _interval_job_current(self, session: Session, strategy: HostedStrategy, job: StrategyJob) -> bool:
+        identity = job.identity_json or {}
+        expiry = identity.get("slot_expires_at")
+        if expiry is None:
+            return True
+        if _utcnow() >= datetime.fromisoformat(expiry):
+            return False
+        try:
+            self._check_interval_schedule(session, strategy, identity, datetime.fromisoformat(identity["schedule_updated_at"]))
+        except StrategyScheduleChanged:
+            return False
+        return True
+
+    def expire_interval_jobs(self, strategy_id: str, moment: datetime) -> None:
+        """Discard an unclaimed slot before the next slot competes with it."""
+        with self._session() as session:
+            keys = session.execute(
+                update(StrategyJob).where(
+                    StrategyJob.strategy_id == strategy_id,
+                    StrategyJob.status == "queued",
+                    StrategyJob.identity_json["slot_expires_at"].as_string() <= moment.astimezone(timezone.utc).isoformat(),
+                ).values(status="stopped", last_error="interval_slot_missed", updated_at=moment)
+                .returning(StrategyJob.occurrence_key)
+            ).scalars().all()
+            if keys:
+                self._expire_interval_occurrences(session, keys, "slot_missed")
+                session.commit()
+
+    @staticmethod
+    def _expire_interval_occurrences(session: Session, keys: List[str], reason: str) -> None:
+        # No worker was handed off, so the recorded queued launch missed its slot.
+        session.execute(update(StrategyScheduleOccurrence).where(
+            StrategyScheduleOccurrence.occurrence_key.in_(keys),
+            StrategyScheduleOccurrence.status == "fired",
+        ).values(status="expired", skip_reason=reason))
+
+    def pause_interval_for_job(self, owner_id: str, job: StrategyJob) -> None:
+        identity = job.identity_json or {}
+        if not identity.get("slot_expires_at"):
+            return
+        with self._session() as session:
+            self._lock_strategy(session, str(job.strategy_id), owner_id)
+            session.execute(update(HostedStrategySchedule).where(
+                HostedStrategySchedule.id == identity["schedule_id"],
+                HostedStrategySchedule.owner_id == owner_id,
+                HostedStrategySchedule.schedule_kind == "interval",
+                HostedStrategySchedule.updated_at == datetime.fromisoformat(identity["schedule_updated_at"]),
+            ).values(manual_paused_at=_utcnow(), updated_at=_utcnow()))
+            session.commit()
 
     def create_schedule(
         self,
@@ -1253,20 +1930,41 @@ class SqlAlchemyStrategyRepository:
         schedule_kind: str = "daily",
         at_time: str,
         weekday: Optional[int] = None,
+        day_of_month: Optional[int] = None,
+        calendar_dates: Optional[List[str]] = None,
         timezone: str = "Asia/Kolkata",
         window_end: Optional[str] = None,
         squareoff_at: Optional[str] = None,
+        start_offset_min: Optional[int] = None,
+        stop_offset_min: Optional[int] = None,
+        interval_minutes: Optional[int] = None,
+        exchange: Optional[str] = None,
         enabled: bool = True,
     ) -> HostedStrategySchedule:
-        """Store a schedule, validating identity and deriving snapshots."""
+        """Store a schedule, validating identity and deriving snapshots.
+
+        Every supported kind is created here: a monthly schedule keeps its day of
+        month and a calendar schedule its explicit dates, so the scheduler can
+        materialise the same occurrences the operator configured. A
+        market-session schedule keeps the exchange whose clock it runs on, so an
+        MCX session is never materialised on the NSE hours.
+        """
         schedule = service.validate_schedule(
             schedule_kind=schedule_kind,
             at_time=at_time,
             weekday=weekday,
+            day_of_month=day_of_month,
+            calendar_dates=calendar_dates,
             timezone=timezone,
             window_end=window_end,
             squareoff_at=squareoff_at,
+            start_offset_min=start_offset_min,
+            stop_offset_min=stop_offset_min,
+            interval_minutes=interval_minutes,
+            exchange=exchange,
         )
+        if schedule_kind == "interval" and job_kind != "finite":
+            raise service.StrategyValidationError("interval schedules require a finite job")
         if job_kind not in service.ALLOWED_JOB_KINDS:
             raise service.StrategyValidationError("unsupported job_kind")
         if execution_mode not in service.ALLOWED_EXECUTION_MODES:
@@ -1291,9 +1989,15 @@ class SqlAlchemyStrategyRepository:
             params_snapshot = service.validate_parameters(version.parameters_schema, params)
             policy_snapshot = service.build_policy_snapshot(
                 stale_exit_policy=strategy.stale_exit_policy,
-                max_duration_s=strategy.max_duration_s,
+                max_duration_s=(
+                    market_session.session_job_duration_s(schedule["exchange"])
+                    if schedule["schedule_kind"] == "market_session"
+                    else strategy.max_duration_s
+                ),
                 progress_deadline_s=strategy.progress_deadline_s,
             )
+            if enabled and (schedule_kind == "market_session" or job_kind == "continuous"):
+                _check_session_capacity(session, strategy_id)
             row = HostedStrategySchedule(
                 id=service.new_schedule_id(),
                 strategy_id=strategy_id,
@@ -1310,9 +2014,19 @@ class SqlAlchemyStrategyRepository:
                 schedule_kind=schedule["schedule_kind"],
                 at_time=schedule["at_time"],
                 weekday=schedule["weekday"],
+                day_of_month=schedule["day_of_month"],
+                calendar_dates=(
+                    copy.deepcopy(schedule["calendar_dates"])
+                    if schedule["calendar_dates"] is not None
+                    else None
+                ),
                 timezone=schedule["timezone"],
                 window_end=schedule["window_end"],
                 squareoff_at=schedule["squareoff_at"],
+                start_offset_min=schedule["start_offset_min"],
+                stop_offset_min=schedule["stop_offset_min"],
+                interval_minutes=schedule["interval_minutes"],
+                exchange=schedule["exchange"],
                 enabled=bool(enabled),
             )
             session.add(row)
@@ -1337,6 +2051,206 @@ class SqlAlchemyStrategyRepository:
             ).scalar_one_or_none()
         finally:
             session.close()
+
+    def save_schedule(
+        self,
+        *,
+        strategy_id: str,
+        version_id: str,
+        owner_id: str,
+        job_kind: str,
+        execution_mode: str,
+        params: Optional[Dict[str, Any]] = None,
+        schedule_kind: str = "daily",
+        at_time: str,
+        weekday: Optional[int] = None,
+        day_of_month: Optional[int] = None,
+        calendar_dates: Optional[List[str]] = None,
+        timezone: str = "Asia/Kolkata",
+        window_end: Optional[str] = None,
+        squareoff_at: Optional[str] = None,
+        start_offset_min: Optional[int] = None,
+        stop_offset_min: Optional[int] = None,
+        interval_minutes: Optional[int] = None,
+        exchange: Optional[str] = None,
+        enabled: bool = True,
+    ) -> "HostedStrategySchedule":
+        """Create or edit this strategy's single stored schedule.
+
+        The same validation and identity derivation as :meth:`create_schedule`,
+        but an existing row is updated in place: its ``id`` is stable, so the
+        occurrence history and the scheduler's ``UNIQUE (schedule_id,
+        occurrence_key)`` fence stay bound to the same schedule instead of a
+        re-created one. A disabled strategy cannot (re-)enable its schedule,
+        because the scheduler's launch path would refuse the pinned job anyway;
+        the stored schedule never silently resumes work.
+        """
+        schedule = service.validate_schedule(
+            schedule_kind=schedule_kind,
+            at_time=at_time,
+            weekday=weekday,
+            day_of_month=day_of_month,
+            calendar_dates=calendar_dates,
+            timezone=timezone,
+            window_end=window_end,
+            squareoff_at=squareoff_at,
+            start_offset_min=start_offset_min,
+            stop_offset_min=stop_offset_min,
+            interval_minutes=interval_minutes,
+            exchange=exchange,
+        )
+        if schedule_kind == "interval" and job_kind != "finite":
+            raise service.StrategyValidationError("interval schedules require a finite job")
+        if job_kind not in service.ALLOWED_JOB_KINDS:
+            raise service.StrategyValidationError("unsupported job_kind")
+        if execution_mode not in service.ALLOWED_EXECUTION_MODES:
+            raise service.StrategyValidationError("unsupported execution_mode")
+
+        session = self._session()
+        try:
+            strategy = self._lock_strategy(session, strategy_id, owner_id)
+            if strategy is None:
+                raise StrategyNotFound("strategy not found for this owner")
+            if enabled and strategy.status != "active":
+                raise StrategyDisabled("strategy is disabled")
+            service.validate_account_scope(strategy.default_account_scope, execution_mode)
+            version = session.execute(
+                select(HostedStrategyVersion).where(
+                    HostedStrategyVersion.id == version_id,
+                    HostedStrategyVersion.strategy_id == strategy_id,
+                )
+            ).scalar_one_or_none()
+            if version is None:
+                raise StrategyIdentityError("version does not belong to this strategy")
+            params_snapshot = service.validate_parameters(version.parameters_schema, params)
+            policy_snapshot = service.build_policy_snapshot(
+                stale_exit_policy=strategy.stale_exit_policy,
+                max_duration_s=strategy.max_duration_s,
+                progress_deadline_s=strategy.progress_deadline_s,
+            )
+
+            row = session.execute(
+                select(HostedStrategySchedule).where(
+                    HostedStrategySchedule.strategy_id == strategy_id
+                )
+            ).scalar_one_or_none()
+            if enabled and (schedule_kind == "market_session" or job_kind == "continuous"):
+                _check_session_capacity(session, strategy_id)
+            if row is None:
+                row = HostedStrategySchedule(id=service.new_schedule_id(), strategy_id=strategy_id)
+                session.add(row)
+            # Every pinned field is rewritten: an edit is a re-pin, never a
+            # partial update that leaves one snapshot from the previous config.
+            row.version_id = version_id
+            row.owner_id = owner_id
+            row.account_scope = str(strategy.default_account_scope)
+            row.params_snapshot = copy.deepcopy(params_snapshot)
+            row.execution_mode = execution_mode
+            row.job_kind = job_kind
+            row.policy_snapshot = copy.deepcopy(policy_snapshot)
+            row.capabilities_snapshot = copy.deepcopy(dict(version.capabilities_snapshot or {}))
+            row.max_duration_s = (
+                market_session.session_job_duration_s(schedule["exchange"])
+                if schedule["schedule_kind"] == "market_session"
+                else strategy.max_duration_s
+            )
+            row.progress_deadline_s = int(strategy.progress_deadline_s)
+            row.schedule_kind = schedule["schedule_kind"]
+            row.at_time = schedule["at_time"]
+            row.weekday = schedule["weekday"]
+            row.day_of_month = schedule["day_of_month"]
+            row.calendar_dates = (
+                copy.deepcopy(schedule["calendar_dates"])
+                if schedule["calendar_dates"] is not None
+                else None
+            )
+            row.timezone = schedule["timezone"]
+            row.window_end = schedule["window_end"]
+            row.squareoff_at = schedule["squareoff_at"]
+            row.start_offset_min = schedule["start_offset_min"]
+            row.stop_offset_min = schedule["stop_offset_min"]
+            row.interval_minutes = schedule["interval_minutes"]
+            row.exchange = schedule["exchange"]
+            row.enabled = bool(enabled)
+            if row.enabled:
+                row.manual_paused_at = None
+            row.updated_at = _utcnow()
+            session.commit()
+            return row
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def set_schedule_enabled(
+        self, strategy_id: str, *, owner_id: str, enabled: bool, actor: Optional[str] = None
+    ) -> "HostedStrategySchedule":
+        """Enable or disable the strategy's stored schedule (idempotent).
+
+        Enabling refuses when the strategy itself is disabled: the scheduler
+        would only materialise work the launch path refuses, so the schedule
+        must not be presented as resumed.
+        """
+        session = self._session()
+        try:
+            strategy = self._lock_strategy(session, strategy_id, owner_id)
+            if strategy is None:
+                raise StrategyNotFound("strategy not found for this owner")
+            row = session.execute(
+                select(HostedStrategySchedule).where(
+                    HostedStrategySchedule.strategy_id == strategy_id
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                raise StrategyNotFound("schedule not found")
+            if enabled and strategy.status != "active":
+                raise StrategyDisabled("strategy is disabled")
+            if enabled and (row.schedule_kind == "market_session" or row.job_kind == "continuous"):
+                _check_session_capacity(session, strategy_id)
+            row.enabled = bool(enabled)
+            if enabled:
+                row.manual_paused_at = None
+            row.updated_at = _utcnow()
+            session.commit()
+            return row
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def list_schedule_occurrences(
+        self, schedule_id: str, *, limit: int = 20
+    ) -> List[Dict[str, Any]]:
+        """Materialised occurrences, newest due time first.
+
+        Read-only: a missed run is a row the scheduler already wrote
+        (``skipped``/``expired`` with its reason), so the operator view reports
+        what happened instead of re-deriving it.
+        """
+        session = self._session()
+        try:
+            rows = session.execute(
+                select(StrategyScheduleOccurrence)
+                .where(StrategyScheduleOccurrence.schedule_id == str(schedule_id))
+                .order_by(StrategyScheduleOccurrence.due_at.desc())
+                .limit(int(limit))
+            ).scalars().all()
+        finally:
+            session.close()
+        return [
+            {
+                "occurrence_key": str(row.occurrence_key),
+                "due_at": row.due_at.isoformat() if row.due_at else None,
+                "status": str(row.status),
+                "fired_at": row.fired_at.isoformat() if row.fired_at else None,
+                "evaluation_id": row.evaluation_id,
+                "skip_reason": row.skip_reason,
+                "detail": dict(row.detail or {}),
+            }
+            for row in rows
+        ]
 
     # -- operator controls: run-now idempotency, stop, bounded logs ---------
 
@@ -1424,14 +2338,23 @@ class SqlAlchemyStrategyRepository:
         attempt: int,
         chunks: List[str],
         max_total_bytes: int,
+        source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Append bounded, already-redacted log chunks under the total cap.
 
         Byte accounting is exact (``byte_len`` in UTF-8 bytes) and the job row is
         locked so concurrent ingestion/retries cannot corrupt sequence allocation
-        or over-consume the cap. Once the cap is reached, ``discarded`` is
-        returned and persisted on the job so browser truncation reflects real
-        loss. Returns ``{"stored", "truncated", "discarded", "next_seq"}``.
+        or over-consume the cap.
+
+        The cap is a **ring buffer over the newest output**: once the retained
+        bytes would exceed ``max_total_bytes``, the oldest chunks are evicted
+        (their sequence numbers are never reused) so a live-streaming attempt
+        keeps showing recent output instead of freezing on its first megabytes.
+        Eviction persists ``logs_discarded`` so browser truncation reflects real
+        loss. ``source`` records how the logs were collected (``live`` for a
+        shipment taken while the child was running), and is only written the
+        first time so an earlier live shipment is never downgraded.
+        Returns ``{"stored", "truncated", "discarded", "next_seq"}``.
         """
         cap = max(1, int(max_total_bytes))
         for attempt_no in (1, 2):
@@ -1442,34 +2365,22 @@ class SqlAlchemyStrategyRepository:
                 session.execute(
                     select(StrategyJob.id).where(StrategyJob.id == job_id).with_for_update()
                 ).first()
-                current_bytes = int(
-                    session.execute(
-                        select(func.coalesce(func.sum(StrategyJobLog.byte_len), 0)).where(
-                            StrategyJobLog.job_id == job_id,
-                            StrategyJobLog.attempt == attempt,
-                        )
-                    ).scalar_one()
-                )
-                max_seq = int(
-                    session.execute(
-                        select(func.coalesce(func.max(StrategyJobLog.seq), 0)).where(
-                            StrategyJobLog.job_id == job_id,
-                            StrategyJobLog.attempt == attempt,
-                        )
-                    ).scalar_one()
-                    or 0
-                )
-                next_seq = max_seq
-                stored = 0
-                discarded = False
+                existing = session.execute(
+                    select(StrategyJobLog.seq, StrategyJobLog.byte_len)
+                    .where(
+                        StrategyJobLog.job_id == job_id,
+                        StrategyJobLog.attempt == attempt,
+                    )
+                    .order_by(StrategyJobLog.seq.asc())
+                ).all()
+                retained: List[tuple] = [(int(seq), int(byte_len)) for seq, byte_len in existing]
+                next_seq = retained[-1][0] if retained else 0
+                new_seqs: List[int] = []
                 for chunk in chunks:
                     text = str(chunk or "")
                     if not text:
                         continue
                     size = len(text.encode("utf-8"))
-                    if current_bytes + size > cap:
-                        discarded = True
-                        break
                     next_seq += 1
                     session.add(
                         StrategyJobLog(
@@ -1480,16 +2391,40 @@ class SqlAlchemyStrategyRepository:
                             byte_len=size,
                         )
                     )
-                    current_bytes += size
-                    stored += 1
+                    retained.append((next_seq, size))
+                    new_seqs.append(next_seq)
+                total_bytes = sum(byte_len for _, byte_len in retained)
+                evicted = 0
+                drop_seqs: List[int] = []
+                while total_bytes > cap and evicted < len(retained):
+                    seq, byte_len = retained[evicted]
+                    drop_seqs.append(seq)
+                    total_bytes -= byte_len
+                    evicted += 1
+                dropped = set(drop_seqs)
+                if drop_seqs:
+                    session.execute(
+                        delete(StrategyJobLog).where(
+                            StrategyJobLog.job_id == job_id,
+                            StrategyJobLog.attempt == int(attempt),
+                            StrategyJobLog.seq.in_(drop_seqs),
+                        )
+                    )
+                # ``stored`` counts this request's chunks that survived eviction.
+                stored = sum(1 for seq in new_seqs if seq not in dropped)
                 job = session.get(StrategyJob, job_id)
                 if job is not None:
                     if job.logs_source is None:
-                        job.logs_source = "post_termination"
-                    if discarded:
+                        job.logs_source = str(source or "post_termination")
+                    if drop_seqs:
                         job.logs_discarded = True
                 session.commit()
-                return {"stored": stored, "truncated": discarded, "discarded": discarded, "next_seq": next_seq}
+                return {
+                    "stored": stored,
+                    "truncated": bool(drop_seqs),
+                    "discarded": bool(drop_seqs),
+                    "next_seq": next_seq,
+                }
             except IntegrityError:
                 session.rollback()
                 if attempt_no == 2:

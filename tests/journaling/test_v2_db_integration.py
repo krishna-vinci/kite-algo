@@ -1,6 +1,5 @@
 import os
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -105,7 +104,10 @@ def _table_index_defs(db, table_name: str) -> dict[str, str]:
     return {row[0]: row[1] for row in rows}
 
 
-@unittest.skipUnless(_db_ready(), "TEST_DATABASE_URL not configured")
+@unittest.skipUnless(
+    _db_ready(),
+    "Set TEST_DATABASE_URL to a disposable PostgreSQL database with test, ci or validation in its name",
+)
 class JournalV2DatabaseIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -594,42 +596,3 @@ class JournalV2DatabaseIntegrationTests(unittest.TestCase):
         assert set(grouped) == {first["episode_id"], second["episode_id"]}
         assert [fact.source_fact_key for fact in grouped[first["episode_id"]]] == ["paper:batch-db-fill-a"]
         assert [fact.source_fact_key for fact in grouped[second["episode_id"]]] == ["paper:batch-db-fill-b"]
-
-    def test_concurrent_note_updates_serialize_revisions(self):
-        run_id = self._create_run(execution_mode="paper", account_ref="kite:paper-journal-v2-db")
-        fill = self._record_fill(
-            mode="paper",
-            account_scope="kite:paper-journal-v2-db",
-            external_run_id="note-db-run",
-            source_type="paper_trade",
-            source_fact_key="paper:note-db-fill",
-            run_id=run_id,
-        )
-        note_id = self.service.create_v2_note(
-            environment_id=fill["environment_id"],
-            subject_type="episode",
-            subject_id=fill["episode_id"],
-            episode_id=fill["episode_id"],
-            note_type="thesis",
-            title="Initial thesis",
-            body_markdown="# Initial\n\n- setup",
-        )
-
-        def _update(idx: int) -> None:
-            repository = JournalRepository(self.SessionLocal)
-            service = JournalService(repository=repository)
-            service.update_v2_note(
-                note_id,
-                environment_id=fill["environment_id"],
-                subject_type="episode",
-                subject_id=fill["episode_id"],
-                title=f"Revision {idx}",
-                body_markdown=f"# Revision {idx}",
-                change_reason=f"db-concurrency-{idx}",
-            )
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            list(executor.map(_update, [1, 2]))
-
-        revisions = self.repository.list_note_revisions(note_id)
-        assert [rev.revision_no for rev in revisions] == [1, 2]

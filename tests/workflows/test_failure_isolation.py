@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -522,6 +523,190 @@ def test_repeated_crashes_give_up_and_report_failure():
     assert entry["state"] == "failed"
     assert "RuntimeError" in entry["last_exit_reason"]
     assert worker_entry.task_failures(results) == ["evaluation-worker"]
+
+
+def test_five_crashes_within_ten_minutes_stop_and_alert_owner():
+    worker = _StubWorker(["crash"] * 5)
+    alerts = []
+
+    async def scenario():
+        return await worker_entry.supervise(
+            worker,
+            None,
+            stop=_fake_stop(0.5),
+            restart_backoff_s=0.001,
+            max_consecutive_failures=5,
+            crash_window_s=600,
+            owner_alert=lambda **payload: alerts.append(payload),
+        )
+
+    results = asyncio.run(scenario())
+
+    assert worker_entry.task_failures(results) == ["evaluation-worker"]
+    assert worker._task_state["evaluation-worker"]["restarts"] == 5
+    assert alerts[0]["key"] == "alerts-component-down:evaluation-worker"
+
+
+def test_run_alerts_contains_component_failure(monkeypatch):
+    class FailingWorker(_StubWorker):
+        pass
+
+    class Lock:
+        async def acquire(self):
+            return True
+
+        async def keepalive(self, stop):
+            await stop.wait()
+
+        async def release(self):
+            return None
+
+    released = []
+
+    async def release_owner():
+        released.append(True)
+
+    async def start_owner():
+        return None
+
+    components = worker_entry.AlertsComponents(
+        worker=FailingWorker(["crash"]),
+        delivery_worker=None,
+        screener_scheduler=None,
+        engine=None,
+        owns_engine=False,
+        redis_client=None,
+        owner_lock=Lock(),
+        start_owner=start_owner,
+        release_owner=release_owner,
+        stats_extras=lambda: {},
+        embedded=True,
+    )
+    monkeypatch.setenv("ALERTS_TASK_RESTART_BACKOFF_S", "0")
+    monkeypatch.setenv("ALERTS_TASK_MAX_CONSECUTIVE_FAILURES", "1")
+    monkeypatch.setattr(
+        "backend.platform.owner_alerts.alert_owner_nowait", lambda **kwargs: None
+    )
+
+    results = asyncio.run(worker_entry.run_alerts(components, asyncio.Event()))
+
+    assert worker_entry.task_failures(results) == ["evaluation-worker"]
+    assert released == [True]
+
+
+@pytest.mark.parametrize("embedded", [True, False])
+def test_alerts_owner_loss_drains_before_reacquiring(monkeypatch, embedded):
+    order = []
+    alerts = []
+
+    class Lock:
+        lost_reason = None
+        acquisitions = 0
+
+        async def acquire(self):
+            self.acquisitions += 1
+            self.lost_reason = None
+            order.append("acquire")
+            return self.acquisitions != 2
+
+        async def wait_acquire(self, stop):
+            order.append("wait")
+            return await self.acquire()
+
+        async def keepalive(self, stop):
+            if self.acquisitions == 1:
+                await first_started.wait()
+                self.lost_reason = "owner lock lost"
+                stop.set()
+            else:
+                await stop.wait()
+
+        async def release(self):
+            order.append("release lock")
+
+    class Worker:
+        async def run(self):
+            order.append("start worker")
+            if first_started.is_set():
+                shutdown.set()
+            first_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                order.append("stop worker")
+
+    async def start_owner():
+        order.append("register owner")
+
+    async def release_owner():
+        order.append("release owner")
+
+    async def scenario():
+        nonlocal first_started, shutdown
+        first_started = asyncio.Event()
+        shutdown = asyncio.Event()
+        components = worker_entry.AlertsComponents(
+            worker=Worker(), delivery_worker=None, screener_scheduler=None,
+            engine=None, owns_engine=False, redis_client=None, owner_lock=Lock(),
+            start_owner=start_owner, release_owner=release_owner,
+            stats_extras=lambda: {}, embedded=embedded,
+        )
+        return await asyncio.wait_for(worker_entry.run_alerts(components, shutdown), timeout=2)
+
+    first_started = shutdown = None
+    monkeypatch.setattr(worker_entry, "OWNER_LOCK_RECOVERY_BACKOFF_S", 0.01, raising=False)
+    monkeypatch.setattr("backend.platform.owner_alerts.alert_owner_nowait", lambda **data: alerts.append(data))
+    failures = worker_entry.task_failures(asyncio.run(scenario()))
+    owned_run = ["register owner", "start worker", "stop worker", "release owner", "release lock"]
+    if embedded:
+        assert failures == []
+        assert order == ["acquire", *owned_run, "acquire", "wait", "acquire", *owned_run]
+        assert len(alerts) == 1
+    else:
+        assert failures == ["engine-lock"]
+        assert order == ["acquire", *owned_run]
+        assert not alerts
+
+
+@pytest.mark.skipif(not os.getenv("ALERTS_LOCK_TEST_DATABASE_URL"), reason="scratch PostgreSQL not configured")
+def test_postgres_owner_guard_blocks_takeover_after_redis_expiry():
+    class Redis:
+        token = None
+
+        async def set(self, key, token, **kwargs):
+            if self.token is not None:
+                return False
+            self.token = token
+            return True
+
+        async def eval(self, script, key_count, key, token, *args):
+            if self.token != token:
+                return 0
+            if "del" in script:
+                self.token = None
+            return 1
+
+    async def scenario():
+        redis = Redis()
+        first = worker_entry.AlertsEngineOwnerLock(redis, engine=engine)
+        second = worker_entry.AlertsEngineOwnerLock(redis, engine=engine)
+        try:
+            assert await first.acquire()
+            redis.token = None  # Redis lease expires while the first engine drains.
+            assert not await second.acquire()
+            assert redis.token is None
+            await first.release()
+            assert await second.acquire()
+        finally:
+            await first.release()
+            await second.release()
+
+    engine = create_engine(os.environ["ALERTS_LOCK_TEST_DATABASE_URL"])
+    try:
+        asyncio.run(scenario())
+    finally:
+        engine.dispose()
 
 
 def test_clean_stop_reports_no_task_failures():

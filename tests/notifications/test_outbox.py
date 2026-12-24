@@ -414,30 +414,3 @@ def test_record_attempt_rejected_after_another_worker_reclaimed(session_factory)
     )
     assert recorded.status == "delivered"
     assert recorded.attempts == 1
-
-
-def test_get_due_and_stale_partition(session_factory):
-    notification_repo = SqlAlchemyNotificationRepository(session_factory)
-    workflow_repo = SqlAlchemyWorkflowRepository(session_factory)
-    sub_id = _subscription_id(session_factory)
-    now = datetime(2026, 9, 8, 10, 0, tzinfo=timezone.utc)
-
-    _seed_event(workflow_repo, sub_id, "occ-partition", ["c1", "c2"], now)
-    claimed = notification_repo.claim_deliveries(now, limit=1)[0]
-
-    with session_factory() as session:
-        rows = session.execute(select(Delivery)).scalars().all()
-        pending = next(row for row in rows if row.status == "pending")
-
-    due, stale = notification_repo.get_due_and_stale(now)
-    assert [d.id for d in due] == [pending.id]
-    assert stale == []
-
-    with session_factory() as session:
-        row = session.get(Delivery, claimed.id)
-        row.lease_until = now - timedelta(seconds=1)
-        session.commit()
-
-    due, stale = notification_repo.get_due_and_stale(now)
-    assert [d.id for d in due] == [pending.id]
-    assert [d.id for d in stale] == [claimed.id]

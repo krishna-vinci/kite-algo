@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -257,12 +258,13 @@ def test_publish_is_atomic_so_a_reader_never_sees_a_torn_file(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _supervisor(tmp_path, api):
+def _supervisor(tmp_path, api, **overrides):
     config = SupervisorConfig(
         base_url="http://finance-app:8777/api",
         credential="credential-value",
         workspace_root=str(tmp_path / "ws"),
         lease_owner="runner:1",
+        **overrides,
     )
     return HostedSupervisor(config, api=api, sleep=lambda _s: None)
 
@@ -279,6 +281,9 @@ class _UnreachableApi:
 
 class _IdleApi:
     def list_jobs(self, **_kwargs):
+        return []
+
+    def list_orphan_candidates(self, **_kwargs):
         return []
 
 
@@ -326,7 +331,7 @@ def test_an_idle_cycle_records_success(tmp_path):
 def test_a_failed_child_keeps_the_supervisor_healthy(tmp_path, monkeypatch):
     """A job that fails is the job's outcome; the loop still did its work."""
 
-    class _JobApi:
+    class _JobApi(_IdleApi):
         def list_jobs(self, **_kwargs):
             return [
                 {
@@ -354,6 +359,60 @@ def test_a_failed_child_keeps_the_supervisor_healthy(tmp_path, monkeypatch):
     state = json.loads(supervisor.config.health_path().read_text(encoding="utf-8"))
     assert state["consecutive_failures"] == 0
     assert health.evaluate_health(state, now=datetime.now(timezone.utc)).healthy is True
+
+
+@pytest.mark.parametrize("error,kind,auth_failed", [
+    (SupervisorApiError(403, "denied"), "api_denied", True),
+    (SupervisorApiError(500, "error"), "api_error", False),
+    (SupervisorTransportError("unreachable"), "api_unreachable", False),
+])
+def test_discovery_updates_health_while_all_slots_are_busy(tmp_path, monkeypatch, error, kind, auth_failed):
+    started = threading.Event()
+    finish = threading.Event()
+    api = _IdleApi()
+    supervisor = _supervisor(tmp_path, api, concurrency=1, progress_poll_s=0.01)
+    snapshots = []
+    job = {"job_id": "hsj_1"}
+
+    def list_jobs(**kwargs):
+        if not snapshots and not started.is_set():
+            return [job]
+        snapshots.append(json.loads(supervisor.config.health_path().read_text(encoding="utf-8")))
+        if len(snapshots) == 1:
+            return []
+        raise error
+
+    def supervise(entry):
+        with supervisor._state_lock:
+            supervisor._active[entry["job_id"]] = object()
+        started.set()
+        still_active = finish.wait(timeout=2.0)
+        with supervisor._state_lock:
+            supervisor._active.pop(entry["job_id"])
+        return {"status": "finished", "saw_discovery_failure": still_active}
+
+    record_health = supervisor._record_health
+
+    def record_and_stop(failure, **kwargs):
+        record_health(failure, **kwargs)
+        if failure is not None:
+            supervisor.request_stop()
+            finish.set()
+
+    monkeypatch.setattr(api, "list_jobs", list_jobs)
+    monkeypatch.setattr(supervisor, "_supervise", supervise)
+    monkeypatch.setattr(supervisor, "_record_health", record_and_stop)
+
+    assert supervisor.run_once() == {"status": "finished", "saw_discovery_failure": True}
+    initial, refreshed = snapshots
+    assert refreshed["last_success_at"] > initial["last_success_at"]
+    assert refreshed["active_children"] == 1
+    failed = json.loads(supervisor.config.health_path().read_text(encoding="utf-8"))
+    assert failed["last_cycle_at"] > refreshed["last_cycle_at"]
+    assert failed["last_success_at"] == refreshed["last_success_at"]
+    assert failed["last_error"] == kind
+    assert failed["auth_failed"] is auth_failed
+    assert failed["consecutive_failures"] == 1
 
 
 def test_health_recording_never_breaks_supervision(tmp_path):

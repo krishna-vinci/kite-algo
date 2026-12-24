@@ -508,6 +508,91 @@ def test_create_schedule_derives_and_validates(repo):
     assert schedule.params_snapshot == {"lots": 1}
 
 
+def test_create_schedule_stores_a_monthly_day_of_month(repo):
+    """The real creation path supports monthly, not just daily/weekly."""
+    strategy = _strategy(repo)
+    version = _version(repo, strategy.id)
+    schedule = repo.create_schedule(
+        strategy_id=strategy.id,
+        version_id=version.id,
+        owner_id=OWNER,
+        job_kind="finite",
+        execution_mode="paper",
+        params={"lots": 1},
+        schedule_kind="monthly",
+        at_time="09:15",
+        day_of_month=15,
+    )
+    assert schedule.schedule_kind == "monthly"
+    assert schedule.day_of_month == 15
+    assert schedule.calendar_dates is None
+    # The scheduler reads exactly this row.
+    from backend.strategies.scheduling import ScheduleScheduler
+
+    stored = ScheduleScheduler(session_factory=repo.session_factory).enabled_schedules()
+    assert [row["id"] for row in stored] == [schedule.id]
+    assert stored[0]["day_of_month"] == 15
+    assert stored[0]["version_id"] == version.id
+    assert stored[0]["params_snapshot"] == {"lots": 1}
+
+
+def test_create_schedule_stores_calendar_dates_normalized(repo):
+    strategy = _strategy(repo)
+    version = _version(repo, strategy.id)
+    schedule = repo.create_schedule(
+        strategy_id=strategy.id,
+        version_id=version.id,
+        owner_id=OWNER,
+        job_kind="finite",
+        execution_mode="paper",
+        params={"lots": 1},
+        schedule_kind="calendar",
+        at_time="09:15",
+        calendar_dates=["2026-11-01", "2026-10-10", "2026-10-10"],
+    )
+    assert schedule.schedule_kind == "calendar"
+    # Sorted and de-duplicated, so an occurrence key is never ambiguous.
+    assert list(schedule.calendar_dates) == ["2026-10-10", "2026-11-01"]
+    assert schedule.day_of_month is None
+
+
+def test_create_schedule_rejects_a_kind_without_its_required_field(repo):
+    strategy = _strategy(repo)
+    version = _version(repo, strategy.id)
+    with pytest.raises(service.StrategyValidationError):
+        repo.create_schedule(
+            strategy_id=strategy.id,
+            version_id=version.id,
+            owner_id=OWNER,
+            job_kind="finite",
+            execution_mode="paper",
+            schedule_kind="monthly",
+            at_time="09:15",
+        )
+    with pytest.raises(service.StrategyValidationError):
+        repo.create_schedule(
+            strategy_id=strategy.id,
+            version_id=version.id,
+            owner_id=OWNER,
+            job_kind="finite",
+            execution_mode="paper",
+            schedule_kind="calendar",
+            at_time="09:15",
+            calendar_dates=[],
+        )
+    with pytest.raises(service.StrategyValidationError):
+        repo.create_schedule(
+            strategy_id=strategy.id,
+            version_id=version.id,
+            owner_id=OWNER,
+            job_kind="finite",
+            execution_mode="paper",
+            schedule_kind="calendar",
+            at_time="09:15",
+            calendar_dates=["not-a-date"],
+        )
+
+
 def test_create_schedule_rejects_wrong_owner_and_version(repo):
     strategy_a = _strategy(repo)
     strategy_b = _strategy(repo)
@@ -617,11 +702,40 @@ def test_record_progress_only_for_live_jobs(repo):
     _claim(repo, job, epoch=0, attempt=1)
 
     assert repo.get_job(OWNER, job.id).last_progress_at is None
-    assert repo.record_progress(job.id) is True
+    assert repo.reserve_child_token(job.id, lease_owner="sup-A", expected_lease_epoch=1,
+                                    expected_attempt=1, token_id="child")
+    job = repo.get_job(OWNER, job.id)
+    assert repo.record_progress(job) is True
     assert repo.get_job(OWNER, job.id).last_progress_at is not None
 
     repo.mark_recovery_required(
         job.id, lease_owner="sup-A", expected_lease_epoch=1, expected_attempt=1
     )
     # A fenced job accepts no progress.
-    assert repo.record_progress(job.id) is False
+    assert repo.record_progress(job) is False
+
+
+def test_session_activation_reserves_one_finite_child_even_after_pause(repo, monkeypatch):
+    from backend.api.services.hosted_lifecycle import list_jobs
+
+    monkeypatch.setenv("HOSTED_SESSION_CAPACITY", "1")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CONCURRENCY", "2")
+    first, second = _strategy(repo), _strategy(repo)
+    v1, v2 = _version(repo, first.id), _version(repo, second.id)
+    args = dict(owner_id=OWNER, job_kind="finite", execution_mode="paper", params={"lots": 1},
+                schedule_kind="market_session", at_time="09:15")
+    repo.create_schedule(strategy_id=first.id, version_id=v1.id, **args)
+    repo.create_schedule(strategy_id=second.id, version_id=v2.id, enabled=False, **args)
+    with pytest.raises(StrategyConflict, match="SESSION_CAPACITY_REACHED"):
+        repo.set_schedule_enabled(second.id, owner_id=OWNER, enabled=True)
+    with pytest.raises(StrategyConflict, match="SESSION_CAPACITY_REACHED"):
+        repo.save_schedule(strategy_id=second.id, version_id=v2.id, **args)
+    _job(repo, first, v1, job_kind="continuous")
+    repo.set_schedule_enabled(first.id, owner_id=OWNER, enabled=False)
+    with pytest.raises(StrategyConflict, match="SESSION_CAPACITY_REACHED"):
+        repo.set_schedule_enabled(second.id, owner_id=OWNER, enabled=True)
+    _job(repo, second, v2)
+    assert sorted(row["session_job"] for row in list_jobs(strategy_repo=repo)) == [False, True]
+
+    monkeypatch.delenv("HOSTED_SESSION_CAPACITY")
+    assert repo.set_schedule_enabled(second.id, owner_id=OWNER, enabled=True).enabled

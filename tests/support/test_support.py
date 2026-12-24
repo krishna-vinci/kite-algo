@@ -1,4 +1,5 @@
 import importlib.machinery
+import importlib.util
 import os
 import sys
 import types
@@ -44,39 +45,46 @@ def install_dependency_stubs(*, stub_kite_orders: bool = True) -> None:
     os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
     if "kiteconnect" not in sys.modules:
-        kiteconnect = _stub_module("kiteconnect")
+        if importlib.util.find_spec("kiteconnect") is not None:
+            importlib.import_module("kiteconnect")
+        else:
+            kiteconnect = _stub_module("kiteconnect")
 
-        class KiteConnect:
-            pass
-
-        class KiteTicker:
-            MODE_LTP = "ltp"
-            MODE_QUOTE = "quote"
-            MODE_FULL = "full"
-
-            def __init__(self, *args, **kwargs):
+            class KiteConnect:
                 pass
 
-        kiteconnect.KiteConnect = KiteConnect
-        kiteconnect.KiteTicker = KiteTicker
+            class KiteTicker:
+                MODE_LTP = "ltp"
+                MODE_QUOTE = "quote"
+                MODE_FULL = "full"
+
+                def __init__(self, *args, **kwargs):
+                    pass
+
+            kiteconnect.KiteConnect = KiteConnect
+            kiteconnect.KiteTicker = KiteTicker
 
     if "psycopg2" not in sys.modules:
-        psycopg2 = _stub_module("psycopg2")
-        psycopg2.connect = lambda *args, **kwargs: None
-        psycopg2.paramstyle = "pyformat"
-        extras = _stub_module("psycopg2.extras")
-        extras.execute_values = lambda *args, **kwargs: None
-        extras.execute_batch = lambda *args, **kwargs: None
+        if importlib.util.find_spec("psycopg2") is not None:
+            importlib.import_module("psycopg2")
+            importlib.import_module("psycopg2.extras")
+        else:
+            psycopg2 = _stub_module("psycopg2")
+            psycopg2.connect = lambda *args, **kwargs: None
+            psycopg2.paramstyle = "pyformat"
+            extras = _stub_module("psycopg2.extras")
+            extras.execute_values = lambda *args, **kwargs: None
+            extras.execute_batch = lambda *args, **kwargs: None
 
-        class DictCursor:
-            pass
+            class DictCursor:
+                pass
 
-        class RealDictCursor:
-            pass
+            class RealDictCursor:
+                pass
 
-        extras.DictCursor = DictCursor
-        extras.RealDictCursor = RealDictCursor
-        psycopg2.extras = extras
+            extras.DictCursor = DictCursor
+            extras.RealDictCursor = RealDictCursor
+            psycopg2.extras = extras
 
     if "databases" not in sys.modules:
         databases = _stub_module("databases")
@@ -154,7 +162,7 @@ def install_dependency_stubs(*, stub_kite_orders: bool = True) -> None:
         def get_correlation_id():
             return "test-corr-id"
 
-        async def run_kite_write_action(_action, _corr_id, callback, meta=None):
+        async def run_kite_write_action(_action, _corr_id, callback, meta=None, *, priority="normal", deadline=None):
             return callback()
 
         class PlaceOrderRequest(BaseModel):

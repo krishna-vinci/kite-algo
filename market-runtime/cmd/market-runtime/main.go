@@ -7,6 +7,10 @@ import (
 	"os/signal"
 	"syscall"
 
+	// The image has no zone files. Without these, the Kite SDK cannot parse order
+	// timestamps and silently drops every order update.
+	_ "time/tzdata"
+
 	"kitealgo/market-runtime/internal/config"
 	"kitealgo/market-runtime/internal/service"
 )

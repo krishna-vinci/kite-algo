@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import AnalyticsDashboardPage from "@/app/(app)/journal/analytics/page";
 import AnalyticsEquityPage from "@/app/(app)/journal/analytics/equity/page";
 import AnalyticsCostsPage from "@/app/(app)/journal/analytics/costs/page";
-import AnalyticsStrategiesIndexPage from "@/app/(app)/journal/analytics/strategies/page";
 import StrategyDeepDivePage from "@/app/(app)/journal/analytics/strategies/[templateId]/page";
 import { WorkspaceProvider } from "@/components/workspace/workspace-provider";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
@@ -18,9 +17,15 @@ const fetchAnalyticsSummaryMock = vi.hoisted(() => vi.fn());
 const fetchEquityCurveMock = vi.hoisted(() => vi.fn());
 const fetchCostAnalysisMock = vi.hoisted(() => vi.fn());
 const fetchStrategyDeepDiveMock = vi.hoisted(() => vi.fn());
+const fetchStrategiesAnalyticsMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/journal/api", () => ({
   fetchJournalEnvironments: fetchJournalEnvironmentsMock,
+}));
+
+vi.mock("@/lib/journal/v3", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/journal/v3")>()),
+  fetchStrategiesAnalytics: fetchStrategiesAnalyticsMock,
 }));
 
 vi.mock("@/lib/analytics/api", () => ({
@@ -87,7 +92,7 @@ const METRICS_FIXTURE = {
   hold_seconds_avg: 3600,
   win_count: 16,
   loss_count: 9,
-  win_rate: "64.0",
+  win_rate: "0.64",
   average_win: "3500.00",
   average_loss: "-1200.00",
   expectancy: "1700.00",
@@ -180,71 +185,48 @@ describe("analytics pages", () => {
     fetchEquityCurveMock.mockReset();
     fetchCostAnalysisMock.mockReset();
     fetchStrategyDeepDiveMock.mockReset();
+    fetchStrategiesAnalyticsMock.mockReset();
 
     fetchJournalEnvironmentsMock.mockResolvedValue([ENV_FIXTURE]);
   });
 
-  // ── Dashboard ────────────────────────────────────────────────────────────
+  // ── Strategy comparison (journal v3) ─────────────────────────────────────
 
-  it("dashboard: hydrates env/mode from workspace state when URL is bare", async () => {
-    window.history.pushState({}, "", "/journal/analytics");
-    fetchAnalyticsSummaryMock.mockResolvedValue(SUMMARY_FIXTURE);
+  const METRICS_V3 = {
+    trades: 4, wins: 3, win_rate: 0.75, gross: 1200, charges: 200, net: 1000, expectancy: 250,
+    avg_win: 500, avg_loss: -500, profit_factor: 3, max_drawdown: 300, avg_holding_seconds: 3600,
+    slippage: -20, by_exit_reason: {}, best_trade: null, worst_trade: null,
+    equity_curve: { per_trade: [], per_day: [] },
+  };
+
+  it("comparison: one row per strategy plus the account total, from the v3 endpoint", async () => {
+    window.history.pushState({}, "", "/journal/analytics?mode=paper&period=month");
+    fetchStrategiesAnalyticsMock.mockResolvedValue({
+      environment: "paper", from: "2026-12-01", to: "2026-12-16", as_of: "2026-12-16T10:00:00Z", group: "idea",
+      rows: [{ key: "NIFTY:iron_condor", name: "NIFTY iron condor", strategy_type: "options", strategy_ids: ["hs_1"], metrics: METRICS_V3 }],
+      account_total: METRICS_V3,
+    });
     withWorkspace(<AnalyticsDashboardPage />);
 
-    await waitFor(() =>
-      expect(fetchAnalyticsSummaryMock).toHaveBeenCalledWith(
-        expect.objectContaining({ environment_id: "env-1", period: "month" }),
-      ),
+    const link = await screen.findByRole("link", { name: /NIFTY iron condor/i });
+    expect(link).toHaveAttribute("href", expect.stringContaining("/strategies/hs_1"));
+    expect(fetchStrategiesAnalyticsMock).toHaveBeenCalledWith(
+      expect.objectContaining({ environment: "paper", group: "idea" }), expect.anything(),
     );
-
-    await waitFor(() => expect(window.location.search).toContain("env=env-1"));
-    await waitFor(() => expect(window.location.search).toContain("mode=paper"));
+    expect(screen.getByText("All strategies together")).toBeInTheDocument();
+    expect(screen.getAllByText("75.0%").length).toBeGreaterThanOrEqual(1);
+    // Net result sits right after the strategy name so a phone can read both before scrolling.
+    const [first, second] = screen.getAllByRole("columnheader");
+    expect(first).toHaveTextContent("Strategy");
+    expect(second).toHaveTextContent("Net result");
   });
 
-  it("dashboard: fetches summary and renders KPI cards", async () => {
-    window.history.pushState({}, "", "/journal/analytics?env=env-1&period=month");
-    fetchAnalyticsSummaryMock.mockResolvedValue(SUMMARY_FIXTURE);
-
+  it("comparison: shows an error with retry when the fetch fails", async () => {
+    window.history.pushState({}, "", "/journal/analytics?mode=paper&period=month");
+    fetchStrategiesAnalyticsMock.mockRejectedValue(new Error("Server error"));
     withWorkspace(<AnalyticsDashboardPage />);
 
-    await waitFor(() =>
-      expect(fetchAnalyticsSummaryMock).toHaveBeenCalledWith(
-        expect.objectContaining({ environment_id: "env-1", period: "month" }),
-      ),
-    );
-
-    await waitFor(() => expect(screen.getAllByText(/Net P&L/i).length).toBeGreaterThanOrEqual(1));
-    expect(screen.getAllByText(/Win Rate/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/Sharpe Ratio/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/Max Drawdown/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/Best strategy/i)).toBeInTheDocument();
-    expect(screen.getByText(/Worst strategy/i)).toBeInTheDocument();
-  });
-
-  it("dashboard: renders strategy breakdown table with formatted values", async () => {
-    window.history.pushState({}, "", "/journal/analytics?env=env-1&period=month");
-    fetchAnalyticsSummaryMock.mockResolvedValue(SUMMARY_FIXTURE);
-
-    withWorkspace(<AnalyticsDashboardPage />);
-
-    await waitFor(() => expect(fetchAnalyticsSummaryMock).toHaveBeenCalled());
-
-    await waitFor(() => expect(screen.getByRole("link", { name: /Iron Condor/i })).toBeInTheDocument());
-    expect(screen.getByText(/Strategy Breakdown/i)).toBeInTheDocument();
-    // win rate formatted
-    expect(screen.getAllByText(/64\.0%/).length).toBeGreaterThanOrEqual(1);
-  });
-
-  it("dashboard: shows error state when fetch fails", async () => {
-    window.history.pushState({}, "", "/journal/analytics?env=env-1&period=month");
-    fetchAnalyticsSummaryMock.mockRejectedValue(new Error("Server error"));
-
-    withWorkspace(<AnalyticsDashboardPage />);
-
-    await waitFor(() =>
-      expect(screen.getByText(/Failed to load analytics/i)).toBeInTheDocument(),
-    );
-    expect(screen.getByText(/Server error/i)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /retry|try again/i })).toBeInTheDocument();
   });
 
   // ── Equity curve ─────────────────────────────────────────────────────────
@@ -253,7 +235,7 @@ describe("analytics pages", () => {
     window.history.pushState({}, "", "/journal/analytics/equity");
     withWorkspace(<AnalyticsEquityPage />);
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
     expect(fetchEquityCurveMock).not.toHaveBeenCalled();
   });
 
@@ -270,8 +252,8 @@ describe("analytics pages", () => {
     );
 
     await waitFor(() => expect(screen.getByText(/Equity Curve/i)).toBeInTheDocument());
-    expect(screen.getByText(/Cumulative Return/i)).toBeInTheDocument();
-    expect(screen.getByText(/Total Charges/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total return/i)).toBeInTheDocument();
+    expect(screen.getByText(/^Charges$/i)).toBeInTheDocument();
   });
 
   it("equity: shows error state when fetch fails", async () => {
@@ -281,7 +263,7 @@ describe("analytics pages", () => {
     withWorkspace(<AnalyticsEquityPage />);
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load equity curve/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load equity curve/i)).toBeInTheDocument(),
     );
   });
 
@@ -291,7 +273,7 @@ describe("analytics pages", () => {
     window.history.pushState({}, "", "/journal/analytics/costs");
     withWorkspace(<AnalyticsCostsPage />);
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
     expect(fetchCostAnalysisMock).not.toHaveBeenCalled();
   });
 
@@ -321,7 +303,7 @@ describe("analytics pages", () => {
     withWorkspace(<AnalyticsCostsPage />);
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load cost analysis/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load cost analysis/i)).toBeInTheDocument(),
     );
   });
 
@@ -342,21 +324,8 @@ describe("analytics pages", () => {
     window.history.pushState({}, "", "/journal/analytics/strategies/tmpl-1");
     withWorkspace(<StrategyDeepDivePage />);
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
     expect(fetchStrategyDeepDiveMock).not.toHaveBeenCalled();
-  });
-
-  it("strategies index: hydrates scope from workspace when URL is bare", async () => {
-    window.history.pushState({}, "", "/journal/analytics/strategies");
-    withWorkspace(<AnalyticsStrategiesIndexPage />);
-
-    await waitFor(() =>
-      expect(screen.queryByText(/Select an environment to view strategy analytics/i)).not.toBeInTheDocument(),
-    );
-
-    const overviewLink = screen.getByRole("link", { name: /Analytics Overview/i });
-    expect(overviewLink).toHaveAttribute("href", expect.stringContaining("env=env-1"));
-    expect(overviewLink).toHaveAttribute("href", expect.stringContaining("mode=paper"));
   });
 
   it("strategy: fetches data and renders strategy name + metrics", async () => {
@@ -373,9 +342,9 @@ describe("analytics pages", () => {
 
     await waitFor(() => expect(screen.getByText(/Iron Condor/i)).toBeInTheDocument());
     // metric sections rendered
-    expect(screen.getByText(/Performance Breakdown/i)).toBeInTheDocument();
+    expect(screen.getByText(/^Performance$/i)).toBeInTheDocument();
     expect(screen.getByText(/Wins \/ Losses/i)).toBeInTheDocument();
-    expect(screen.getByText(/Win \/ Loss Distribution/i)).toBeInTheDocument();
+    expect(screen.getByText(/Wins and losses/i)).toBeInTheDocument();
     expect(screen.getByText(/Equity Curve/i)).toBeInTheDocument();
   });
 
@@ -386,22 +355,8 @@ describe("analytics pages", () => {
     withWorkspace(<StrategyDeepDivePage />);
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load strategy data/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load strategy data/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Strategy not found/i)).toBeInTheDocument();
-  });
-
-  it("dashboard: strategy row links to deep-dive page with params", async () => {
-    window.history.pushState({}, "", "/journal/analytics?env=env-1&mode=paper&period=month");
-    fetchAnalyticsSummaryMock.mockResolvedValue(SUMMARY_FIXTURE);
-
-    withWorkspace(<AnalyticsDashboardPage />);
-
-    await waitFor(() => expect(screen.getByRole("link", { name: /Iron Condor/i })).toBeInTheDocument());
-
-    const link = screen.getByRole("link", { name: /Iron Condor/i });
-    expect(link).toHaveAttribute("href", expect.stringContaining("/journal/analytics/strategies/tmpl-1"));
-    expect(link).toHaveAttribute("href", expect.stringContaining("env=env-1"));
-    expect(link).toHaveAttribute("href", expect.stringContaining("period=month"));
   });
 });

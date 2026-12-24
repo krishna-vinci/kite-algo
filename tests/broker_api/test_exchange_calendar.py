@@ -219,6 +219,17 @@ def test_calendar_status_incomplete_when_coverage_has_expired():
     assert status["expiry_warning"] is True
 
 
+def test_calendar_coverage_must_include_today_at_indian_midnight():
+    midnight = datetime(2026, 12, 31, 18, 30, tzinfo=timezone.utc)
+    previous = _status_connection(coverage=_full_coverage(date(2026, 1, 1), date(2026, 12, 31)))
+    upcoming = _status_connection(coverage=_full_coverage(date(2027, 1, 1), date(2027, 12, 31)))
+    before = midnight - timedelta(seconds=1)
+    assert get_calendar_status(previous, "NSE", "CM", now=before)["complete"]
+    assert not get_calendar_status(upcoming, "NSE", "CM", now=before)["complete"]
+    assert not get_calendar_status(previous, "NSE", "CM", now=midnight)["complete"]
+    assert get_calendar_status(upcoming, "NSE", "CM", now=midnight)["complete"]
+
+
 def test_calendar_status_normalizes_identity_and_reports_fresh_state_when_row_missing():
     conn = _status_connection(refresh_row=None)
     status = get_calendar_status(conn, "nse", "cm", now=datetime(2026, 9, 5, tzinfo=timezone.utc))

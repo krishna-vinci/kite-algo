@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/url"
 	"testing"
+
+	"kitealgo/kite-algo-mcp/internal/catalog"
 )
 
 func buildRequest(t *testing.T, tool string, requestObj map[string]any) (string, string, string) {
@@ -383,5 +385,37 @@ func TestGetFundsQuery(t *testing.T) {
 	}
 	if _, has := got["account_scope"]; has {
 		t.Fatalf("account_scope must be omitted when absent")
+	}
+}
+
+func TestMarketDataToolsAreReadOnlyWorkerRoutes(t *testing.T) {
+	want := map[string]string{
+		"market_indices":          "/worker/market-data/indices",
+		"market_candles":          "/worker/market-data/candles",
+		"market_movers":           "/worker/market-data/movers",
+		"market_volatility":       "/worker/market-data/volatility",
+		"market_returns":          "/worker/market-data/returns",
+		"market_options_snapshot": "/worker/market-data/options-snapshot",
+		"market_global":           "/worker/market-data/global",
+		"market_calendar":         "/worker/market-data/calendar",
+	}
+	for tool, path := range want {
+		entry, ok := Table[tool]
+		if !ok || entry.Path != path || entry.Method != "GET" || entry.Lease || entry.PreCheckSafety {
+			t.Fatalf("%s dispatch = %+v, want read-only GET %s", tool, entry, path)
+		}
+		spec, ok := catalog.ByName[tool]
+		if !ok || spec.Effect != "read" || spec.RequiredAction != "market:read" {
+			t.Fatalf("%s catalog spec = %+v, want a market:read read tool", tool, spec)
+		}
+	}
+}
+
+func TestMarketDataQueryPassthrough(t *testing.T) {
+	args := map[string]any{"symbol": "NIFTY 50", "interval": "1D", "from": "2026-06-01", "lookback_years": float64(5)}
+	got := queryString(args, args)
+	want := "from=2026-06-01&interval=1D&lookback_years=5&symbol=NIFTY+50"
+	if got != want {
+		t.Fatalf("query = %q, want %q", got, want)
 	}
 }

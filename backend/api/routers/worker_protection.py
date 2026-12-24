@@ -6,7 +6,7 @@ import json
 import os
 import uuid
 from datetime import datetime, timedelta
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, NoReturn, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
@@ -15,9 +15,20 @@ from backend.api.services.safety import build_safety_fingerprint, build_signed_s
 from backend.broker_api.core.redis_events import get_redis, publish_event
 from backend.broker_api.timeline.worker_timeline import worker_timeline_store
 from backend.app.database import SessionLocal
-from backend.api.schemas.worker import WorkerDecisionEventRequest, WorkerProtectionPatchRequest, WorkerRiskPatchRequest, WorkerRunPnlLeg, WorkerRunPnlSnapshot, WorkerRunPnlTotals, WorkerFundsSegment, WorkerFundsSnapshot, WorkerExitRequest
+from backend.options.protection.ownership import (
+    OWNER_UNKNOWN as _OPTION_PROTECTION_OWNER_UNKNOWN,
+    OptionProtectionOwnerRefusal,
+)
+from backend.api.schemas.worker import WorkerDecisionEventRequest, WorkerProtectionPatchRequest, WorkerRiskPatchRequest, WorkerRunPnlLeg, WorkerRunPnlSnapshot, WorkerRunPnlTotals, WorkerFundsSegment, WorkerFundsSnapshot
 from backend.api.routers.worker_shared import *
-from backend.api.services.hosted_attempt import enforce_hosted_attempt_authority
+from backend.api.services.hosted_attempt import (
+    assert_hosted_discretionary_mutation_allowed,
+    assert_hosted_owner_policy_keys_untouched,
+    assert_hosted_risk_update_within_mandate,
+    hosted_job_for_run,
+    enforce_hosted_attempt_authority,
+    enforce_hosted_read_authority,
+)
 
 router = APIRouter(prefix='/algo-workers', tags=['Algo Workers'])
 
@@ -586,17 +597,6 @@ async def _worker_run_pnl_stream(request: Request, run: Dict[str, Any], *, inter
                 heartbeat_counter = 0
         await asyncio.sleep(safe_interval)
 
-async def _option_run_status_for_worker(request: Request, strategy_run_id: str) -> str | None:
-    try:
-        from backend.options.execution.store import get_option_run_store
-
-        store = get_option_run_store()
-        run = await asyncio.to_thread(store.get_run, strategy_run_id)
-        return str(run.status or "")
-    except KeyError:
-        return None
-    except Exception:
-        return _OPTION_PROTECTION_STATE_UNAVAILABLE
 
 async def _option_run_protection_snapshot_for_worker(
     request: Request,
@@ -626,6 +626,7 @@ def _safety_blocking_reasons(
     generic_status: str,
     generic_exit_submitted: bool,
     option_status: str | None,
+    option_owner_unknown: bool = False,
 ) -> list[str]:
     blocking_reasons: list[str] = []
     if run_status != "open":
@@ -634,11 +635,33 @@ def _safety_blocking_reasons(
         blocking_reasons.append("GENERIC_PROTECTION_TRIGGERED")
     if generic_exit_submitted:
         blocking_reasons.append("GENERIC_EXIT_IN_PROGRESS")
-    if option_status == _OPTION_PROTECTION_STATE_UNAVAILABLE:
+    if option_owner_unknown:
+        # The worker run HAS an option structure but its protection owner could
+        # not be read: new exposure is refused by name rather than shown a clean
+        # state the platform cannot actually vouch for (B2.4 decision 7).
+        blocking_reasons.append(_OPTION_PROTECTION_OWNER_UNKNOWN)
+    elif option_status == _OPTION_PROTECTION_STATE_UNAVAILABLE:
         blocking_reasons.append("OPTIONS_PROTECTION_STATE_UNAVAILABLE")
     elif option_status and option_run_status_blocks_trading(option_status):
         blocking_reasons.append("OPTIONS_RUN_NOT_ACTIVE")
     return blocking_reasons
+
+def _option_gate_status(snapshot: Dict[str, Any]) -> str | None:
+    """The option status the safety check and its fingerprint are keyed by.
+
+    Both "the option run could not be read" and "its protection owner could not
+    be read" collapse to the unavailable sentinel: the fingerprint only has to
+    CHANGE when the state does, and a clean run must never share one with either.
+    """
+
+    reason = snapshot.get("blocking_reason")
+    if reason in (
+        "OPTIONS_PROTECTION_STATE_UNAVAILABLE",
+        "OPTIONS_PROTECTION_METRIC_UNAVAILABLE",
+        _OPTION_PROTECTION_OWNER_UNKNOWN,
+    ):
+        return _OPTION_PROTECTION_STATE_UNAVAILABLE
+    return snapshot.get("run_status")
 
 def _compute_option_observation_fingerprint(snapshot: Dict[str, Any]) -> str:
     canonical = {
@@ -649,6 +672,7 @@ def _compute_option_observation_fingerprint(snapshot: Dict[str, Any]) -> str:
         "blocking_reason": snapshot.get("blocking_reason"),
         "matched_rule": dict(snapshot.get("matched_rule") or {}) if isinstance(snapshot.get("matched_rule"), dict) else snapshot.get("matched_rule"),
         "metrics": dict(snapshot.get("metrics") or {}),
+        "unavailable_metrics": list(snapshot.get("unavailable_metrics") or []),
         "recommended_exit_orders_count": _to_int(snapshot.get("recommended_exit_orders_count"), default=0),
     }
     return hashlib.sha1(json.dumps(canonical, sort_keys=True, default=_json_default, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -659,9 +683,12 @@ def _build_option_observation_snapshot(run: Any) -> Dict[str, Any]:
     run_status = str(getattr(run, "status", "") or "")
     verdict = evaluate_option_protection_state(run=run)
     triggered = bool(verdict.get("triggered"))
+    unavailable_metrics = list(verdict.get("unavailable_metrics") or [])
     status_blocks = bool(run_status and option_run_status_blocks_trading(run_status))
     if triggered:
         blocking_reason = "OPTIONS_PROTECTION_TRIGGERED"
+    elif unavailable_metrics:
+        blocking_reason = "OPTIONS_PROTECTION_METRIC_UNAVAILABLE"
     elif status_blocks:
         blocking_reason = "OPTIONS_RUN_NOT_ACTIVE"
     else:
@@ -672,12 +699,164 @@ def _build_option_observation_snapshot(run: Any) -> Dict[str, Any]:
         "run_status": run_status,
         "evaluation_mode": "run_state",
         "triggered": triggered,
-        "blocking": bool(triggered or status_blocks),
+        "blocking": bool(blocking_reason),
         "blocking_reason": blocking_reason,
         "matched_rule": verdict.get("matched_rule"),
         "metrics": dict(verdict.get("metrics") or {}),
+        "unavailable_metrics": unavailable_metrics,
+        "metric_unavailable_since": min(
+            (str(item["unavailable_since"]) for item in unavailable_metrics if item.get("unavailable_since")),
+            default=None,
+        ),
         "recommended_exit_orders_count": len(recommended_exit_orders),
     }
+
+def _option_observation_snapshot(
+    *,
+    applicable: bool,
+    blocking_reason: Optional[str],
+    run_status: Optional[str] = None,
+    triggered: bool = False,
+) -> Dict[str, Any]:
+    return {
+        "applicable": bool(applicable),
+        "run_status": run_status,
+        "evaluation_mode": "run_state",
+        "triggered": bool(triggered),
+        "blocking": bool(blocking_reason),
+        "blocking_reason": blocking_reason,
+        "matched_rule": None,
+        "metrics": {},
+        "recommended_exit_orders_count": 0,
+    }
+
+def _option_run_ids_owned_by_worker(session: Any, strategy_run_id: str) -> List[str]:
+    """The option runs whose ACTIVE protection owner row names this worker run.
+
+    A hosted, plan-created option run is ``opt_run_<uuid>``: it shares NOTHING
+    with the worker run id, so the primary-key lookup that works for the direct
+    options API cannot find it. The owner row is the relation between the two
+    identities, and reading it is what makes the ``OPTIONS_*`` reasons reachable
+    for a hosted strategy at all (B2.4 decision 7).
+    """
+
+    from backend.options.protection.ownership import OptionProtectionOwnerStore
+
+    rows = OptionProtectionOwnerStore().list_protection_owners(
+        db=session, owner_run_id=strategy_run_id
+    )
+    return [
+        str(row.get("option_run_id") or "")
+        for row in rows
+        if str(row.get("option_run_id") or "")
+    ]
+
+def _worker_run_has_option_runs(session: Any, strategy_run_id: str) -> bool:
+    """Whether ANY option run names this worker run, by either identity.
+
+    Only asked when the owner row could not be read: the run that is protected
+    must not be shown as "nothing to protect" merely because the owner reader
+    failed. Both shapes count - the primary key the direct options API chooses
+    and the ``metadata.worker_run_id`` binding the plan path writes.
+    """
+
+    row = session.execute(
+        text(
+            """
+            SELECT strategy_run_id
+            FROM public.option_run_states
+            WHERE strategy_run_id = :run
+               OR metadata ->> 'worker_run_id' = :run
+            LIMIT 1
+            """
+        ),
+        {"run": str(strategy_run_id)},
+    ).fetchone()
+    return row is not None
+
+def _resolve_option_observation_snapshot(
+    store: Any, session: Any, strategy_run_id: str
+) -> Dict[str, Any]:
+    """The option observation the safety gate blocks on, resolved OWNER ROW first.
+
+    1. the ACTIVE protection owner rows whose ``owner_run_id`` is this worker run
+       (the hosted, plan-created shape);
+    2. the legacy primary-key lookup, for runs created through the direct options
+       API, where the caller chose the worker run id as the option run id.
+
+    An unreadable owner row is NOT "no owner": when the worker run has option runs
+    the caller must not be handed an ``applicable: False`` it cannot trust, so new
+    exposure fails closed by name instead.
+    """
+
+    owner_read_failed = False
+    option_run_ids: List[str] = []
+    try:
+        option_run_ids = _option_run_ids_owned_by_worker(session, strategy_run_id)
+    except Exception:
+        owner_read_failed = True
+        try:
+            session.rollback()
+        except Exception:
+            pass
+
+    if owner_read_failed:
+        # The fallback is safe only after we know there is NO owner row. While
+        # the authoritative owner read itself failed, even a clean-looking second
+        # read cannot rule out a hosted structure keyed by another identity.
+        return _option_observation_snapshot(
+            applicable=True,
+            blocking_reason=_OPTION_PROTECTION_OWNER_UNKNOWN,
+        )
+
+    if not option_run_ids:
+        try:
+            # Preserves the direct-options-API semantics exactly: a worker run
+            # with no option run under that id is not applicable, while an
+            # unreadable run state stays an unavailable block.
+            option_run_ids = [
+                str(store.get_run_in_session(session, strategy_run_id).strategy_run_id)
+            ]
+        except KeyError:
+            return _option_observation_snapshot(applicable=False, blocking_reason=None)
+        except Exception:
+            return _option_observation_snapshot(
+                applicable=True,
+                blocking_reason="OPTIONS_PROTECTION_STATE_UNAVAILABLE",
+            )
+
+    snapshots: List[Dict[str, Any]] = []
+    for option_run_id in option_run_ids:
+        try:
+            option_run = store.get_run_in_session(session, option_run_id)
+        except KeyError:
+            continue
+        except Exception:
+            snapshots.append(
+                _option_observation_snapshot(
+                    applicable=True,
+                    blocking_reason="OPTIONS_PROTECTION_STATE_UNAVAILABLE",
+                )
+            )
+            continue
+        try:
+            snapshots.append(_build_option_observation_snapshot(option_run))
+        except Exception:
+            snapshots.append(
+                _option_observation_snapshot(
+                    applicable=True,
+                    blocking_reason="OPTIONS_PROTECTION_STATE_UNAVAILABLE",
+                )
+            )
+
+    if not snapshots:
+        return _option_observation_snapshot(applicable=False, blocking_reason=None)
+    # ONE worker run can own more than one structure; the gate reports the first
+    # one that BLOCKS, so a clean structure can never mask a blocked one.
+    for snapshot in snapshots:
+        if snapshot.get("blocking"):
+            return snapshot
+    return snapshots[0]
 
 def _observe_worker_option_protection_timeline_state_sync(
     *,
@@ -689,67 +868,24 @@ def _observe_worker_option_protection_timeline_state_sync(
     store = get_option_run_store()
     session_factory = getattr(store, "_session_factory", SessionLocal)
 
+    timeline_events: List[Dict[str, Any]] = []
     session = session_factory()
     try:
-        option_run = store.get_run_in_session(session, strategy_run_id)
-    except KeyError:
         try:
-            session.rollback()
+            snapshot = _resolve_option_observation_snapshot(store, session, strategy_run_id)
         except Exception:
-            pass
-        session.close()
-        return (
-            {
-                "applicable": False,
-                "run_status": None,
-                "evaluation_mode": "run_state",
-                "triggered": False,
-                "blocking": False,
-                "blocking_reason": None,
-                "matched_rule": None,
-                "metrics": {},
-                "recommended_exit_orders_count": 0,
-            },
-            [],
-        )
-    except Exception:
-        try:
+            snapshot = _option_observation_snapshot(
+                applicable=True,
+                blocking_reason="OPTIONS_PROTECTION_STATE_UNAVAILABLE",
+            )
+        if not snapshot.get("applicable"):
+            # No option run is reachable for this worker run: the same answer this
+            # gate has always given, and nothing to record on the timeline.
             session.rollback()
-        except Exception:
-            pass
-        session.close()
-        unavailable = {
-            "applicable": True,
-            "run_status": None,
-            "evaluation_mode": "run_state",
-            "triggered": False,
-            "blocking": True,
-            "blocking_reason": "OPTIONS_PROTECTION_STATE_UNAVAILABLE",
-            "matched_rule": None,
-            "metrics": {},
-            "recommended_exit_orders_count": 0,
-        }
-        return unavailable, []
+            return snapshot, []
 
-    try:
-        snapshot = _build_option_observation_snapshot(option_run)
-    except Exception:
-        snapshot = {
-            "applicable": True,
-            "run_status": None,
-            "evaluation_mode": "run_state",
-            "triggered": False,
-            "blocking": True,
-            "blocking_reason": "OPTIONS_PROTECTION_STATE_UNAVAILABLE",
-            "matched_rule": None,
-            "metrics": {},
-            "recommended_exit_orders_count": 0,
-        }
+        fingerprint = _compute_option_observation_fingerprint(snapshot)
 
-    fingerprint = _compute_option_observation_fingerprint(snapshot)
-
-    timeline_events: List[Dict[str, Any]] = []
-    try:
         account_id = str((worker_run or {}).get("account_scope") or "")
         if worker_run is not None:
             session.execute(
@@ -835,11 +971,7 @@ async def validate_worker_run_safety_token(
     runtime_state = dict(current_run.get("runtime_state") or {})
     generic = dict(runtime_state.get("backend_protection_state") or {})
     option_snapshot = await _option_run_protection_snapshot_for_worker(request, strategy_run_id)
-    option_status = (
-        _OPTION_PROTECTION_STATE_UNAVAILABLE
-        if option_snapshot.get("blocking_reason") == "OPTIONS_PROTECTION_STATE_UNAVAILABLE"
-        else option_snapshot.get("run_status")
-    )
+    option_status = _option_gate_status(option_snapshot)
     run_status = str(current_run.get("status") or "open")
     generic_status = str(generic.get("status") or "active")
     generic_exit_submitted = bool(generic.get("exit_submitted"))
@@ -862,6 +994,8 @@ async def validate_worker_run_safety_token(
             generic_status=generic_status,
             generic_exit_submitted=generic_exit_submitted,
             option_status=option_status,
+            option_owner_unknown=option_snapshot.get("blocking_reason")
+            == _OPTION_PROTECTION_OWNER_UNKNOWN,
         )
         if option_snapshot.get("triggered"):
             blocking_reasons.append("OPTIONS_PROTECTION_TRIGGERED")
@@ -898,6 +1032,67 @@ def _next_backend_protection_for_patch(protection: Dict[str, Any], previous_runt
     next_protection = dict(protection)
     next_protection["version"] = max(_to_int(next_protection.get("version"), default=1), previous_version + 1)
     return next_protection
+
+
+def _protection_owner_policy_for_patch(
+    current_policy: Any, protection: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The owner row's policy after the platform patches a run's protection.
+
+    B2.4 S4: the owner row records WHAT a structure is protected by, and the
+    patch is the platform's own config write. The facts the plan declared (the
+    structure id, the underlying, the expiry) SURVIVE from the row's current
+    policy; the keys the patch actually determines - the structure digest, the
+    rules and the operational block - are replaced, so the digest moves exactly
+    when the protection did.
+    """
+
+    from backend.options.protection.ownership import option_protection_policy_for_patch
+
+    return option_protection_policy_for_patch(current_policy, protection)
+
+
+def _sync_protection_owner_policy(
+    strategy_run_id: str, protection: Dict[str, Any], *, db: Any = None
+) -> Optional[str]:
+    """Mirror a patched protection policy onto the run's ACTIVE owner row.
+
+    Pass ``db`` to freeze the policy on the CALLER'S transaction; the worker API
+    joins this to the run-config CAS. Without ``db`` this is a separate,
+    authoritative pre-write used only by repositories that cannot share a
+    session. Any refusal or database failure propagates: a protection patch may
+    not silently leave the owner row stale.
+    """
+
+    from backend.options.protection.ownership import OptionProtectionOwnerStore
+
+    store = OptionProtectionOwnerStore()
+    rows = store.list_protection_owners(owner_run_id=str(strategy_run_id), db=db)
+    mirrored: Optional[str] = None
+    for row in rows:
+        option_run_id = str(row.get("option_run_id") or "")
+        if not option_run_id:
+            continue
+        store.update_policy(
+            option_run_id,
+            _protection_owner_policy_for_patch(row.get("policy"), protection),
+            int(row.get("owner_epoch") or 0),
+            owner_run_id=str(strategy_run_id),
+            db=db,
+        )
+        mirrored = option_run_id
+    return mirrored
+
+def _raise_owner_sync_failure(exc: Exception) -> NoReturn:
+    if isinstance(exc, OptionProtectionOwnerRefusal):
+        raise HTTPException(
+            status_code=409,
+            detail="Protection ownership changed concurrently; reload and retry",
+        ) from exc
+    raise HTTPException(
+        status_code=503,
+        detail="Protection owner policy could not be synchronized",
+    ) from exc
 
 def _preserve_backend_trailing_state(next_state: Dict[str, Any], previous_state: Dict[str, Any]) -> Dict[str, Any]:
     preserved = dict(next_state)
@@ -952,11 +1147,7 @@ async def get_worker_run_safety_check(request: Request, strategy_run_id: str):
         strategy_run_id,
         worker_run=run,
     )
-    option_status = (
-        _OPTION_PROTECTION_STATE_UNAVAILABLE
-        if option_snapshot.get("blocking_reason") == "OPTIONS_PROTECTION_STATE_UNAVAILABLE"
-        else option_snapshot.get("run_status")
-    )
+    option_status = _option_gate_status(option_snapshot)
     generic_status = str(generic.get("status") or "active")
     generic_exit_submitted = bool(generic.get("exit_submitted"))
     run_status = str(run.get("status") or "open")
@@ -966,6 +1157,8 @@ async def get_worker_run_safety_check(request: Request, strategy_run_id: str):
         generic_status=generic_status,
         generic_exit_submitted=generic_exit_submitted,
         option_status=option_status,
+        option_owner_unknown=option_snapshot.get("blocking_reason")
+        == _OPTION_PROTECTION_OWNER_UNKNOWN,
     )
     if option_snapshot.get("triggered"):
         blocking_reasons.append("OPTIONS_PROTECTION_TRIGGERED")
@@ -1044,6 +1237,7 @@ async def patch_worker_run_risk(request: Request, strategy_run_id: str, payload:
     _assert_run_access(token, run)
     await enforce_hosted_attempt_authority(request, token, run)
     await require_active_worker_run_session(request, run)
+    await assert_hosted_risk_update_within_mandate(request, run, payload.patch)
     if run.get("status") in {"closed", "failed"}:
         raise HTTPException(status_code=409, detail="Closed strategy runs cannot be risk-edited")
     return await _repo(request).update_run_risk(strategy_run_id, payload.patch)
@@ -1057,10 +1251,19 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
     _assert_run_access(token, run)
     await enforce_hosted_attempt_authority(request, token, run)
     await require_active_worker_run_session(request, run)
+    # Hosted interval jobs may replace the MIS price rules. The server's
+    # operational rules still come from the stored job policy.
+    runtime_state = dict(run.get("runtime_state") or {})
+    job = await hosted_job_for_run(request, run) if runtime_state.get("interval_protection") else None
+    interval = job is not None and bool((job.identity_json or {}).get("slot_expires_at"))
+    if not interval:
+        assert_hosted_discretionary_mutation_allowed(run, operation="protection:patch")
+    assert_hosted_owner_policy_keys_untouched(
+        run, payload.backend_protection, operation="protection:patch"
+    )
     if run.get("status") in {"closed", "failed"}:
         raise HTTPException(status_code=409, detail="Closed strategy runs cannot be protection-edited")
 
-    runtime_state = dict(run.get("runtime_state") or {})
     previous_state = dict(runtime_state.get("backend_protection_state") or {})
     if previous_state.get("exit_submitted"):
         raise HTTPException(status_code=409, detail="Backend protection cannot be reset after a terminal protection exit")
@@ -1077,6 +1280,14 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if interval:
+        if (not protection.get("enabled") or protection.get("structure")
+                or not (protection.get("positions") or protection.get("basket"))
+                or any(position.get("product") != "MIS" for position in protection.get("positions", []))):
+            raise HTTPException(status_code=422, detail="Interval protection updates must protect the strategy's MIS positions")
+        # Only the price rules are editable by the slot. The server still
+        # owns the stale-worker policy and the exchange square-off clock.
+        protection["operations"] = (runtime_state.get("backend_protection") or {}).get("operations", {})
     next_generation = _to_int(previous_state.get("generation"), default=0) + 1
     protection = _next_backend_protection_for_patch(protection, runtime_state)
     runtime_state["backend_protection"] = protection
@@ -1085,9 +1296,9 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
         generation=next_generation,
         reason=payload.reason,
     )
-    if not payload.reset_trailing:
+    if interval or not payload.reset_trailing:
         next_state = _preserve_backend_trailing_state(next_state, previous_state)
-    next_state["reset_trailing"] = payload.reset_trailing
+    next_state["reset_trailing"] = payload.reset_trailing and not interval
     reset_event = _protection_reset_timeline_event(
         strategy_run_id=strategy_run_id,
         previous_state=previous_state,
@@ -1095,7 +1306,53 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
         reason=payload.reason,
     )
     previous_generation = _to_int(previous_state.get("generation"), default=0)
+    if hasattr(_repo(request), "update_run_backend_protection_with_owner_policy"):
+        def owner_policy_writer(db: Any) -> Optional[str]:
+            if interval:
+                if _worker_run_has_option_runs(db, strategy_run_id):
+                    raise HTTPException(status_code=409, detail="Use the option structure's protection policy")
+                return None
+            return _sync_protection_owner_policy(
+                strategy_run_id, protection, db=db
+            )
+
+        try:
+            result = await _repo(
+                request
+            ).update_run_backend_protection_with_owner_policy(
+                strategy_run_id,
+                protection,
+                next_state,
+                expected_generation=previous_generation,
+                expected_triggered_rule=previous_state.get("triggered_rule") or "",
+                expected_exit_claim_id=previous_state.get("exit_claim_id") or "",
+                timeline_events=[reset_event] if reset_event else [],
+                owner_policy_writer=owner_policy_writer,
+            )
+        except OptionProtectionOwnerRefusal as exc:
+            _raise_owner_sync_failure(exc)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_owner_sync_failure(exc)
+        if result is None:
+            raise HTTPException(status_code=409, detail="Backend protection changed concurrently; reload and retry")
+        for event in list(result.get("timeline_events") or []):
+            await publish_event(f"worker.execution.events:{strategy_run_id}", event)
+        return result.get("run")
+
     if hasattr(_repo(request), "update_run_backend_protection_with_events"):
+        try:
+            # This fallback is used by older test doubles only: the owner CAS is
+            # authoritative before the config write, so an owner refusal cannot
+            # leave a new run config behind.
+            await asyncio.to_thread(
+                _sync_protection_owner_policy, strategy_run_id, protection
+            )
+        except OptionProtectionOwnerRefusal as exc:
+            _raise_owner_sync_failure(exc)
+        except Exception as exc:
+            _raise_owner_sync_failure(exc)
         result = await _repo(request).update_run_backend_protection_with_events(
             strategy_run_id,
             protection,
@@ -1111,6 +1368,14 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
             await publish_event(f"worker.execution.events:{strategy_run_id}", event)
         return result.get("run")
 
+    try:
+        await asyncio.to_thread(
+            _sync_protection_owner_policy, strategy_run_id, protection
+        )
+    except OptionProtectionOwnerRefusal as exc:
+        _raise_owner_sync_failure(exc)
+    except Exception as exc:
+        _raise_owner_sync_failure(exc)
     updated = await _repo(request).update_run_backend_protection(
         strategy_run_id,
         protection,
@@ -1380,12 +1645,23 @@ async def create_worker_decision_event(
     _assert_run_access(token, run)
     await require_active_worker_run_session(request, run)
 
+    is_report = "strategy_report" in payload.metadata
+    if is_report:
+        await enforce_hosted_attempt_authority(request, token, run)
     account_id = str(run.get("account_scope") or "")
 
     def _persist() -> Dict[str, Any]:
         db = SessionLocal()
         try:
-            if payload.related_resource_type and payload.related_resource_id:
+            related_type, related_id = payload.related_resource_type, payload.related_resource_id
+            if is_report:
+                from backend.platform.strategy_reports import report_identity
+
+                related_type = "strategy_report"
+                related_id, previous = report_identity(db, strategy_run_id, account_id, payload)
+                if previous is not None:
+                    return {"cursor": previous, "duplicate": True}
+            elif payload.related_resource_type and payload.related_resource_id:
                 _validate_decision_related_ref(
                     db=db,
                     strategy_run_id=strategy_run_id,
@@ -1401,8 +1677,8 @@ async def create_worker_decision_event(
                 event_kind="decision",
                 event_source="worker",
                 event_type=f"decision.{payload.decision_type}",
-                related_resource_type=payload.related_resource_type,
-                related_resource_id=payload.related_resource_id,
+                related_resource_type=related_type,
+                related_resource_id=related_id,
                 summary=payload.summary,
                 payload={
                     "decision_type": payload.decision_type,
@@ -1423,11 +1699,13 @@ async def create_worker_decision_event(
             db.close()
 
     event = await asyncio.to_thread(_persist)
-    await publish_event(f"worker.execution.events:{strategy_run_id}", event)
+    if not event.get("duplicate"):
+        await publish_event(f"worker.execution.events:{strategy_run_id}", event)
     return event
 
 async def worker_ticks_ws(websocket: WebSocket):
     token = await require_worker_ws_token(websocket)
+    await enforce_hosted_read_authority(websocket, token)
     _require_action(token, "market:stream")
     await websocket.accept()
     symbols = _parse_csv_values(websocket.query_params.get("symbols"))
@@ -1444,12 +1722,14 @@ async def worker_ticks_ws(websocket: WebSocket):
 
 async def worker_candles_ws(websocket: WebSocket):
     token = await require_worker_ws_token(websocket)
+    await enforce_hosted_read_authority(websocket, token)
     _require_action(token, "market:stream")
     await websocket.accept()
     instrument_token_param = websocket.query_params.get("instrument_token")
     instrument_token = normalize_instrument_token(instrument_token_param) if instrument_token_param else None
     async for event, payload in _market_data_service(websocket).stream_candles_ws(
         websocket,
+        token=token,
         symbol=websocket.query_params.get("symbol"),
         instrument_token=instrument_token,
         interval=websocket.query_params.get("interval") or "5minute",

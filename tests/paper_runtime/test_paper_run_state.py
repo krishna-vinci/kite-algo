@@ -35,8 +35,8 @@ class PaperRunStateTests(unittest.IsolatedAsyncioTestCase):
             default_starting_balance=Decimal("100000.00"),
         )
         self.run_state_service = PaperRunStateService(self.repository)
-        self.to_thread_patch = patch("paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
-        self.publish_patch = patch("paper_runtime.service.publish_event", autospec=True)
+        self.to_thread_patch = patch("backend.paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
+        self.publish_patch = patch("backend.paper_runtime.service.publish_event", autospec=True)
         self.to_thread_patch.start()
         self.publish_patch.start()
 
@@ -91,3 +91,38 @@ class PaperRunStateTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_paper_strategy_exit_buys_back_shorts_before_selling_longs():
+    import asyncio
+    from types import SimpleNamespace
+
+    from backend.paper_runtime.service import PaperTradingService
+
+    positions = [
+        {"instrument_token": 1, "exchange": "NFO", "tradingsymbol": "LONG-HEDGE", "product": "NRML", "net_quantity": 75},
+        {"instrument_token": 2, "exchange": "NFO", "tradingsymbol": "SHORT-LEG", "product": "NRML", "net_quantity": -75},
+    ]
+    placed = {}
+
+    async def place_basket(**kwargs):
+        placed.update(kwargs)
+        return {"status": "success"}
+
+    async def list_positions(*_args, **_kwargs):
+        return []
+
+    async def lot_check(**_kwargs):
+        return []
+
+    service = PaperTradingService.__new__(PaperTradingService)
+    service.run_state_service = SimpleNamespace(get_run_state=lambda *_a: {"positions": positions})
+    service.repository = SimpleNamespace(list_orders=lambda *_a, **_k: [], list_trades=lambda *_a, **_k: [])
+    service.list_positions = list_positions
+    service._resolve_strategy_exit_lot_ambiguity = lot_check
+    service.place_basket = place_basket
+
+    asyncio.run(service.exit_strategy(account_scope="acct", strategy_id="run-1"))
+
+    sides = [order["transaction_type"] for order in placed["basket_payload"]["orders"]]
+    assert sides == ["BUY", "SELL"]

@@ -7,10 +7,12 @@ import logging
 import asyncio
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
-import pytz
 from kiteconnect import KiteConnect
 
+from backend.market.envelope import MarketSourceUnavailable
+
 from .candle_storage import CandleStorage, IST
+from .historical_limiter import get_historical_limiter, is_kite_too_many_requests
 
 logger = logging.getLogger(__name__)
 
@@ -195,20 +197,23 @@ class CandleIngestion:
         target_from = from_date.astimezone(IST)
         
         # Fetch in reverse chronological order (most recent first)
+        limiter = get_historical_limiter()
         while current_to > target_from:
             current_from = max(current_to - timedelta(days=max_days), target_from)
             
             try:
                 logger.debug(f"Fetching chunk: {instrument_token}|{interval} from {current_from} to {current_to}")
                 
-                records = await asyncio.to_thread(
-                    self.kite.historical_data,
-                    instrument_token,
-                    current_from,
-                    current_to,
-                    interval,
-                    continuous=False,
-                    oi=True
+                records = await limiter.run_async(
+                    lambda: asyncio.to_thread(
+                        self.kite.historical_data,
+                        instrument_token,
+                        current_from,
+                        current_to,
+                        interval,
+                        continuous=False,
+                        oi=True
+                    )
                 )
                 
                 if records:
@@ -221,7 +226,15 @@ class CandleIngestion:
                 # Rate limiting: Kite allows ~3 requests/second
                 await asyncio.sleep(0.35)
                 
+            except MarketSourceUnavailable:
+                raise
             except Exception as e:
+                if is_kite_too_many_requests(e):
+                    logger.error(
+                        f"Historical data still rate limited after one retry for "
+                        f"{instrument_token}|{interval}: {e}"
+                    )
+                    raise
                 logger.error(
                     f"Error fetching chunk for {instrument_token}|{interval} "
                     f"from {current_from} to {current_to}: {e}",
@@ -283,151 +296,3 @@ class CandleIngestion:
             'day': timedelta(days=1)
         }
         return interval_map.get(interval, timedelta(minutes=1))
-
-
-class IngestionScheduler:
-    """
-    Manages scheduled background ingestion for multiple instruments.
-    Runs periodically to keep data up-to-date.
-    """
-    
-    def __init__(self, kite: KiteConnect):
-        self.kite = kite
-        self.ingestion = CandleIngestion(kite)
-        self.running = False
-        self.task: Optional[asyncio.Task] = None
-        
-        # Configuration
-        self.intervals: List[str] = []
-        self.owner_scope: str = "all"
-        self.schedule_seconds: int = 900  # 15 minutes
-        
-        # Stats
-        self.stats = {
-            'last_run': None,
-            'last_success': None,
-            'total_ingested': 0,
-            'total_errors': 0,
-            'last_error': None
-        }
-    
-    async def start(
-        self,
-        intervals: List[str],
-        owner_scope: str = "all",
-        schedule_seconds: int = 900
-    ):
-        """Start the ingestion scheduler."""
-        if self.running:
-            logger.warning("Ingestion scheduler already running")
-            return
-        
-        self.intervals = intervals
-        self.owner_scope = owner_scope
-        self.schedule_seconds = schedule_seconds
-        self.running = True
-        
-        self.task = asyncio.create_task(self._schedule_loop())
-        logger.info(f"Ingestion scheduler started: intervals={intervals}, schedule={schedule_seconds}s")
-    
-    async def stop(self):
-        """Stop the ingestion scheduler."""
-        if not self.running:
-            return
-        
-        self.running = False
-        
-        if self.task and not self.task.done():
-            self.task.cancel()
-            try:
-                await self.task
-            except asyncio.CancelledError:
-                pass
-        
-        logger.info("Ingestion scheduler stopped")
-    
-    async def _schedule_loop(self):
-        """Main scheduling loop."""
-        while self.running:
-            try:
-                await self._run_ingestion_cycle()
-                await asyncio.sleep(self.schedule_seconds)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Error in ingestion schedule loop: {e}", exc_info=True)
-                self.stats['total_errors'] += 1
-                self.stats['last_error'] = str(e)
-                await asyncio.sleep(self.schedule_seconds)
-    
-    async def _run_ingestion_cycle(self):
-        """Run one ingestion cycle for all configured instruments."""
-        self.stats['last_run'] = datetime.now(timezone.utc).isoformat()
-        
-        try:
-            # Get target tokens from watchlist
-            tokens = await self._get_watchlist_tokens()
-            
-            if not tokens:
-                logger.info("No instruments in watchlist, skipping ingestion cycle")
-                return
-            
-            logger.info(f"Starting ingestion cycle for {len(tokens)} tokens and {len(self.intervals)} intervals")
-            
-            # Ingest each token/interval combination
-            for token in tokens:
-                for interval in self.intervals:
-                    try:
-                        result = await self.ingestion.ingest_historical_data(
-                            token,
-                            interval,
-                            force_refresh=False
-                        )
-                        
-                        if result['status'] == 'success':
-                            self.stats['total_ingested'] += result['fetched']
-                        
-                    except Exception as e:
-                        logger.error(f"Failed to ingest {token}|{interval}: {e}", exc_info=True)
-                        self.stats['total_errors'] += 1
-                        self.stats['last_error'] = str(e)
-            
-            self.stats['last_success'] = datetime.now(timezone.utc).isoformat()
-            logger.info("Ingestion cycle completed")
-            
-        except Exception as e:
-            logger.error(f"Error in ingestion cycle: {e}", exc_info=True)
-            self.stats['total_errors'] += 1
-            self.stats['last_error'] = str(e)
-    
-    async def _get_watchlist_tokens(self) -> List[int]:
-        """Get instrument tokens from watchlist."""
-        try:
-            from backend.app.database import get_db
-            from sqlalchemy import text
-            
-            db_session = next(get_db())
-            try:
-                if self.owner_scope == "all":
-                    stmt = text("SELECT DISTINCT instrument_token FROM public.user_watchlists")
-                    results = db_session.execute(stmt).fetchall()
-                else:
-                    stmt = text("SELECT instrument_token FROM public.user_watchlists WHERE owner_id = :owner_id")
-                    results = db_session.execute(stmt, {"owner_id": self.owner_scope}).fetchall()
-                
-                return [row[0] for row in results]
-            finally:
-                db_session.close()
-        except Exception as e:
-            logger.error(f"Failed to fetch watchlist tokens: {e}", exc_info=True)
-            return []
-    
-    def get_status(self) -> Dict[str, Any]:
-        """Get scheduler status."""
-        return {
-            'running': self.running,
-            'intervals': self.intervals,
-            'owner_scope': self.owner_scope,
-            'schedule_seconds': self.schedule_seconds,
-            'stats': self.stats
-        }

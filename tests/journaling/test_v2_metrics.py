@@ -3,56 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from backend.journaling.v2.metrics import (
     build_environment_episode_metrics,
     build_episode_outcome,
-    build_paper_live_comparison,
 )
-from scripts.recompute_journal_v2_metrics import run_recompute
-
-
-def test_recompute_script_returns_counter_shape():
-    with patch("scripts.recompute_journal_v2_metrics.JournalService") as service_cls:
-        service = service_cls.return_value
-        service.recompute_v2_metrics.return_value = {
-            "closed_episode_count": 3,
-            "metrics": {"net_pnl": "12"},
-        }
-
-        result = run_recompute(
-            environment_id="env-1",
-            subject_type="environment",
-            subject_id="env-1",
-            window="since_inception",
-            calc_version="journal_v2_metrics_v1",
-        )
-
-    assert result["scanned"] == 3
-    assert result["created"] == 1
-    assert result["updated"] == 0
-    assert result["unresolved"] == 0
-    assert result["skipped"] == 0
-    assert result["failed"] == 0
-
-
-def test_backfill_script_dry_run_and_apply_flags():
-    from scripts.backfill_journal_v2 import run_backfill
-
-    with patch("scripts.backfill_journal_v2.JournalService") as service_cls:
-        service = service_cls.return_value
-        service.backfill_v1_review_notes_to_v2.return_value = {"apply": False, "created": 0}
-        dry_result = run_backfill(apply=False, limit=5, mode="paper", account_scope="kite:paper-e2e")
-
-    assert dry_result["apply"] is False
-
-    with patch("scripts.backfill_journal_v2.JournalService") as service_cls:
-        service = service_cls.return_value
-        service.backfill_v1_review_notes_to_v2.return_value = {"apply": True, "created": 1}
-        apply_result = run_backfill(apply=True, limit=5, mode="paper", account_scope="kite:paper-e2e")
-
-    assert apply_result["apply"] is True
 
 
 def test_episode_outcome_entry_and_exit_produces_single_episode_metrics():
@@ -154,16 +109,3 @@ def test_episode_outcome_falls_back_to_legacy_charges_when_itemized_total_is_zer
     assert outcome.total_charges == Decimal("2.0")
     assert outcome.cost_breakdown.total_charges == Decimal("2.0")
     assert outcome.cost_breakdown.total_taxes == Decimal("0")
-
-
-def test_paper_live_comparison_payload_never_returns_combined_totals():
-    payload = build_paper_live_comparison(
-        template_id="tmpl-1",
-        paper_metrics={"closed_episode_count": 2, "net_pnl": Decimal("20")},
-        live_metrics={"closed_episode_count": 1, "net_pnl": Decimal("5")},
-    )
-
-    assert payload["template_id"] == "tmpl-1"
-    assert payload["paper"]["net_pnl"] == Decimal("20")
-    assert payload["live"]["net_pnl"] == Decimal("5")
-    assert payload["combined"] is None

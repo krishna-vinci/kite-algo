@@ -153,9 +153,7 @@ provenance but are rejected for new activation.
 The following consumers still read the legacy compatibility projection and are
 PRESERVED as-is until their migration slice:
 
-- `backend/api/routers/marketwatch.py` — last_close lookup by token;
 - `backend/broker_api/instruments/index_ingestion.py` — index ingestion;
-- `backend/broker_api/market/candles_api.py` — token existence checks;
 - `backend/broker_api/instruments/instruments_repository.py` — explicit
   compatibility fallbacks (legacy Go/SQL paths apply only while the catalog
   is uninitialized);

@@ -1,5 +1,7 @@
 "use client";
 
+import { percentOf } from "@/lib/journal/format";
+import { useStrategyName } from "@/components/journal/strategy-name";
 import { Badge } from "@/components/ui/badge";
 import { MetricValue } from "@/components/shared/metric-value";
 import { PnlBadge } from "@/components/shared/pnl-badge";
@@ -19,12 +21,6 @@ function fmtNum(v: string | number | null | undefined, dp = 2): string | null {
     minimumFractionDigits: dp,
     maximumFractionDigits: dp,
   });
-}
-
-function fmtPct(v: string | number | null | undefined): string | null {
-  const n = Number(v);
-  if (v === null || v === undefined || v === "" || isNaN(n)) return null;
-  return `${n.toFixed(1)}%`;
 }
 
 function fmtRatio(v: string | number | null | undefined): string | null {
@@ -65,17 +61,17 @@ export function PeriodKpiGrid({ metrics }: { metrics: AnalyticsMetrics }) {
         <PnlBadge value={metrics.net_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Gross P&L">
+      <JournalKpiCard label="P&L before charges">
         <PnlBadge value={metrics.gross_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Total Charges">
+      <JournalKpiCard label="Charges">
         <span className="text-base font-semibold tabular-nums text-[var(--red)]">
           <MetricValue value={fmtNum(metrics.total_charges)} />
         </span>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Episodes">
+      <JournalKpiCard label="Trades">
         <div className="flex flex-wrap items-baseline gap-2">
           <span className="text-base font-semibold tabular-nums">
             {metrics.closed_episode_count}
@@ -84,9 +80,9 @@ export function PeriodKpiGrid({ metrics }: { metrics: AnalyticsMetrics }) {
         </div>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Win Rate">
+      <JournalKpiCard label="Win rate">
         <span className="text-base font-semibold tabular-nums">
-          <MetricValue value={fmtPct(metrics.win_rate)} />
+          <MetricValue value={percentOf(metrics.win_rate)} />
         </span>
       </JournalKpiCard>
     </div>
@@ -103,25 +99,25 @@ export function PeriodKpiGridExtended({ metrics }: { metrics: AnalyticsMetrics }
         <PnlBadge value={metrics.net_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Gross P&L">
+      <JournalKpiCard label="P&L before charges">
         <PnlBadge value={metrics.gross_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Total Charges">
+      <JournalKpiCard label="Charges">
         <span className="text-base font-semibold tabular-nums text-[var(--red)]">
           <MetricValue value={fmtNum(metrics.total_charges)} />
         </span>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Episodes">
+      <JournalKpiCard label="Trades">
         <span className="text-base font-semibold tabular-nums">
           {metrics.closed_episode_count}
         </span>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Win Rate">
+      <JournalKpiCard label="Win rate">
         <span className="text-base font-semibold tabular-nums">
-          <MetricValue value={fmtPct(metrics.win_rate)} />
+          <MetricValue value={percentOf(metrics.win_rate)} />
         </span>
       </JournalKpiCard>
 
@@ -146,6 +142,7 @@ export function StrategySummaryTable({
     episode_count: number;
   }>;
 }) {
+  const nameOf = useStrategyName();
   if (strategies.length === 0) {
     return (
       <p className="py-4 text-center text-xs text-muted-foreground">
@@ -160,18 +157,15 @@ export function StrategySummaryTable({
         <thead>
           <tr className="border-b border-border">
             <th className="pb-2 pr-4 text-left font-medium text-muted-foreground">Strategy</th>
-            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Episodes</th>
-            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Win Rate</th>
+            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Trades</th>
+            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Win rate</th>
             <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Net P&L</th>
             <th className="pb-2 text-right font-medium text-muted-foreground">Charges</th>
           </tr>
         </thead>
         <tbody>
           {strategies.map((item) => {
-            const name =
-              item.strategy.display_name ??
-              item.strategy.template_key ??
-              item.strategy.template_id;
+            const name = nameOf(item.strategy);
             return (
               <tr
                 key={item.strategy.template_id}
@@ -184,7 +178,7 @@ export function StrategySummaryTable({
                   {item.episode_count}
                 </td>
                 <td className="py-1.5 pr-4 text-right tabular-nums">
-                  <MetricValue value={fmtPct(item.metrics.win_rate)} />
+                  <MetricValue value={percentOf(item.metrics.win_rate)} />
                 </td>
                 <td className="py-1.5 pr-4 text-right">
                   <PnlBadge value={item.metrics.net_pnl} />

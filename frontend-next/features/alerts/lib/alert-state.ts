@@ -47,7 +47,7 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
       state: "archived",
       label: "Archived",
       tone: "neutral",
-      hint: "Archived alerts are not evaluated.",
+      hint: "Archived alerts are not checked.",
     };
   }
   if (input.hasErrorWarning) {
@@ -63,7 +63,7 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
       state: "draft",
       label: "Draft",
       tone: "neutral",
-      hint: "A draft is stored but nothing is evaluating it yet.",
+      hint: "A draft is saved but nothing is checking it yet.",
     };
   }
   if (lifecycle === "paused") {
@@ -71,7 +71,7 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
       state: "paused",
       label: "Paused",
       tone: "warning",
-      hint: "Paused alerts keep their definition and stop being evaluated.",
+      hint: "Paused alerts keep their settings and stop being checked.",
     };
   }
 
@@ -105,7 +105,7 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
       state: "waiting-first-crossing",
       label: "Waiting for the first crossing",
       tone: "neutral",
-      hint: "Activated recently; nothing has been evaluated yet, and activation itself is silent.",
+      hint: "Turned on recently. Nothing has been checked yet, and turning it on sends no message.",
     };
   }
   if (freshness === "LIVE" || freshness === "DELAYED") {
@@ -115,7 +115,7 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
       tone: "positive",
       hint: input.hasWarning
         ? "Watching, with a warning worth reading."
-        : "Watching the market and evaluating on every update.",
+        : "Watching the market and checking on every update.",
     };
   }
   return {
@@ -147,9 +147,9 @@ export function describeLastChecked(
     if (hours < 24) return `checked ${hours}h ago`;
     return `checked ${Math.round(hours / 24)}d ago`;
   }
-  if (!lastEvaluatedAt) return "not evaluated yet";
+  if (!lastEvaluatedAt) return "not checked yet";
   const parsed = Date.parse(lastEvaluatedAt);
-  if (Number.isNaN(parsed)) return "not evaluated yet";
+  if (Number.isNaN(parsed)) return "not checked yet";
   return `checked at ${new Date(parsed).toLocaleTimeString()}`;
 }
 

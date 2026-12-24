@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -21,12 +21,19 @@ class OptionProtectionRuleSpec:
     threshold: float
 
 
+NET_GREEK_KEYS = ("net_delta", "net_gamma", "net_theta", "net_vega")
+
 SUPPORTED_PROTECTION_METRIC_KEYS = {
     "index_ltp",
     "combined_premium",
     "combined_premium_change_pct",
+    "premium_change_pct",
+    "max_profit_captured_pct",
+    "nse_minutes",
     "strategy_mtm",
+    "residual_mtm",
     "open_quantity",
+    *NET_GREEK_KEYS,
 }
 
 
@@ -39,6 +46,11 @@ class OptionProtectionRuleModel(BaseModel):
     operator: str
     threshold: float
     action: Literal["exit"] = "exit"
+    label: str | None = None
+    required: bool | None = None
+    source: str | None = None
+    activate_at: float | None = None
+    trail_by: float | None = None
 
 
 class OptionProtectionConfigModel(BaseModel):
@@ -61,8 +73,15 @@ class OptionProtectionMetricSnapshotModel(BaseModel):
     index_ltp: float | None = None
     combined_premium: float | None = None
     combined_premium_change_pct: float | None = None
+    premium_change_pct: float | None = None
+    max_profit_captured_pct: float | None = None
     strategy_mtm: float | None = None
+    residual_mtm: float | None = None
     open_quantity: float | int | None = None
+    net_delta: float | None = Field(default=None, allow_inf_nan=False)
+    net_gamma: float | None = Field(default=None, allow_inf_nan=False)
+    net_theta: float | None = Field(default=None, allow_inf_nan=False)
+    net_vega: float | None = Field(default=None, allow_inf_nan=False)
 
 
 class OptionProtectionReplayRequest(BaseModel):
@@ -70,11 +89,3 @@ class OptionProtectionReplayRequest(BaseModel):
 
     metric_snapshots: list[OptionProtectionMetricSnapshotModel] = Field(default_factory=list)
     protection: OptionProtectionConfigModel | None = None
-
-
-class OptionProtectionStateResponse(BaseModel):
-    strategy_run_id: str
-    triggered: bool
-    matched_rule: dict[str, Any] | None = None
-    metrics: dict[str, Any] = Field(default_factory=dict)
-    recommended_exit_orders: list[dict[str, Any]] = Field(default_factory=list)

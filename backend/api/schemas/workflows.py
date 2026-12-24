@@ -52,9 +52,6 @@ class WorkflowCreateRequest(BaseModel):
     idempotency_key: Optional[str] = None
 
 
-class WorkflowImportRequest(BaseModel):
-    yaml_text: str
-    idempotency_key: Optional[str] = None
 
 
 class WorkflowPatchRequest(BaseModel):

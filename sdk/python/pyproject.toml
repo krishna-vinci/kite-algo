@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kite-algo-worker"
-version = "0.13.0"
+version = "0.15.1"
 description = "Thin Python SDK for external Kite Algo strategy workers"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { text = "Apache-2.0" }
@@ -23,7 +23,11 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
+[project.scripts]
+kite-algo = "kite_algo_worker.cli:main"
+
 [project.optional-dependencies]
+research = ["pyarrow>=14"]
 dataframe = ["pandas>=2", "numpy>=1.24"]
 indicators = ["pandas>=2", "numpy>=1.24", "numba>=0.59"]
 
@@ -36,3 +40,6 @@ Issues = "https://github.com/krishna-vinci/kite-algo/issues"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["kite_algo_worker*"]
+
+[tool.setuptools.package-data]
+kite_algo_worker = ["skills/*/SKILL.md"]

@@ -40,7 +40,6 @@ from backend.workflows.parser import parse_workflow_dict  # noqa: E402
 from backend.workflows.repository import (  # noqa: E402
     Base,
     SqlAlchemyWorkflowRepository,
-    Workflow as WorkflowModel,
 )
 from backend.workflows.service import EvaluationService  # noqa: E402
 from backend.workflows.universes import UniverseService  # noqa: E402
@@ -186,7 +185,6 @@ MUTATIONS = [
     ("POST", f"{BASE}/universes/u/resolve", None),
     ("POST", f"{BASE}/screeners/w/runs", None),
     ("POST", f"{BASE}/screeners/w/warm-candles", None),
-    ("POST", f"{BASE}/screeners/preview", {"document": PLAIN_DOCUMENT}),
     ("POST", f"{BASE}/signals/producers", {"name": "p"}),
     ("POST", f"{BASE}/signals/producers/p/revoke", None),
     ("POST", f"{BASE}/signals/producers/p/credentials", None),
@@ -199,7 +197,6 @@ READS = [
     f"{BASE}/universes/u/revisions",
     f"{BASE}/screeners/w/runs",
     f"{BASE}/screeners/w/data-status",
-    f"{BASE}/screeners/w/events",
     f"{BASE}/screeners/w/attachments",
     f"{BASE}/screener-runs/r",
     f"{BASE}/signals/producers",
@@ -281,8 +278,6 @@ def test_universe_lifecycle_is_owner_scoped(session_factory, monkeypatch):
 
 def test_a_foreign_universe_is_404_even_though_it_exists(session_factory, monkeypatch):
     """The universe belongs to another scope; the operator must not see it."""
-    with session_factory() as session:
-        pass
     UniverseService(session_factory).create_universe(
         FOREIGN_SCOPE, "foreign", "explicit", {"members": ["NSE:INFY"]}
     )
@@ -330,7 +325,6 @@ def test_a_non_screener_is_409_not_404_for_the_screener_routes(session_factory, 
     client = _app(session_factory, monkeypatch)
     for url in (
         f"{BASE}/screeners/{workflow.id}/runs",
-        f"{BASE}/screeners/{workflow.id}/events",
         f"{BASE}/screeners/{workflow.id}/attachments",
     ):
         assert client.get(url).status_code == 409, url
@@ -680,7 +674,7 @@ def _install_fake_warmer(monkeypatch, warmer):
 def test_screener_data_status_reports_which_members_need_candles(session_factory, monkeypatch):
     workflow, _revision = _seed_workflow(session_factory, SCREENER_DOCUMENT)
     client = _app(session_factory, monkeypatch)
-    warmer = _install_fake_warmer(monkeypatch, _FakeWarmer())
+    _install_fake_warmer(monkeypatch, _FakeWarmer())
 
     response = client.get(f"{BASE}/screeners/{workflow.id}/data-status")
 

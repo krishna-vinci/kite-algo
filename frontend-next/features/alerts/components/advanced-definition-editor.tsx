@@ -135,7 +135,7 @@ export function AdvancedDefinitionEditor({
       <SectionLabel
         eyebrow="Advanced"
         title={`Edit ${name} as ${mode === "yaml" ? "YAML" : "JSON"}`}
-        description="The canonical definition, saved through the normal revisioned path."
+        description="The full definition. Saving keeps the earlier versions."
       />
 
       <Alert>
@@ -150,7 +150,7 @@ export function AdvancedDefinitionEditor({
             revision you loaded (revision {expectedRevision}).
           </p>
           <p className="mt-2">
-            A no-op save keeps the canonical semantics.{" "}
+            Saving without changes keeps the alert as it is.{" "}
             <Link href={`/alerts/${workflowId}`} className="underline">
               Open the read-only definition
             </Link>{" "}

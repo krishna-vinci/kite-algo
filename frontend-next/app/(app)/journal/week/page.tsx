@@ -1,5 +1,6 @@
 "use client";
 
+import { percentOf } from "@/lib/journal/format";
 import { useSearchParams, useRouter } from "next/navigation";
 import { useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -23,6 +24,7 @@ import {
   PeriodKpiSkeleton,
   StrategySummaryTable,
 } from "@/components/journal/period-kpi-grid";
+import { istDate } from "@/features/journal/lib/ranges";
 import type { JournalV2PeriodBucket } from "@/lib/journal/types-v2";
 
 // ---------------------------------------------------------------------------
@@ -39,10 +41,6 @@ function toIso(d: Date): string {
   const m = String(d.getUTCMonth() + 1).padStart(2, "0");
   const day = String(d.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
-}
-
-function todayIso(): string {
-  return toIso(new Date());
 }
 
 /**
@@ -120,11 +118,7 @@ function DayRow({
         </span>
         <span className="hidden w-14 text-muted-foreground sm:block">
           <MetricValue
-            value={
-              metrics.win_rate !== null && metrics.win_rate !== undefined
-                ? `${Number(metrics.win_rate).toFixed(0)}%`
-                : null
-            }
+            value={metrics.win_rate !== null && metrics.win_rate !== undefined ? percentOf(metrics.win_rate, 0) : null}
           />
         </span>
         <PnlBadge value={metrics.net_pnl} className="w-20 justify-end text-xs" />
@@ -159,7 +153,7 @@ export default function JournalWeekPage() {
   const { selectedEnvironmentId, selectedMode } = useWorkspace();
 
   const environmentId = searchParams?.get("env") ?? selectedEnvironmentId ?? "";
-  const anchorDate = searchParams?.get("date") ?? todayIso();
+  const anchorDate = searchParams?.get("date") ?? istDate(new Date());
   const [from, to] = weekRange(anchorDate);
 
   const queryEnabled = Boolean(environmentId);
@@ -195,7 +189,7 @@ export default function JournalWeekPage() {
   if (!queryEnabled) {
     return (
       <div className="rounded-xl border border-dashed border-border/70 bg-background/40 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view the weekly journal.
+        Choose an account to see the weekly journal.
       </div>
     );
   }
@@ -212,9 +206,9 @@ export default function JournalWeekPage() {
       ) : error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Failed to load week view</AlertTitle>
+          <AlertTitle>Could not load the week</AlertTitle>
           <AlertDescription>
-            {error instanceof Error ? error.message : "Unknown error"}
+            {error instanceof Error ? error.message : "Something went wrong"}
           </AlertDescription>
         </Alert>
       ) : !data ? (
@@ -275,20 +269,20 @@ function WeekContent({
       {hasBuckets && (
         <section aria-label="Daily breakdown">
           <div className="mb-2 flex items-center gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
-              Daily Breakdown
+            <h3 className="text-xs font-semibold text-muted-foreground">
+              Daily breakdown
             </h3>
-            <Badge variant="secondary" className="text-[10px]">
+            <Badge variant="secondary" className="text-xs">
               {buckets.length} days
             </Badge>
           </div>
           <Card className="gap-0 py-0">
             <CardContent className="px-4 py-2">
               {/* Column headers */}
-              <div className="flex items-center justify-between gap-3 pb-1 text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+              <div className="flex items-center justify-between gap-3 pb-1 text-xs font-medium text-muted-foreground">
                 <span>Date</span>
                 <div className="flex shrink-0 items-center gap-4">
-                  <span className="hidden w-14 text-right sm:block">Episodes</span>
+                  <span className="hidden w-14 text-right sm:block">Trades</span>
                   <span className="hidden w-14 text-right sm:block">Win %</span>
                   <span className="w-20 text-right">Net P&L</span>
                 </div>
@@ -313,8 +307,8 @@ function WeekContent({
       {hasStrategies && (
         <section aria-label="Strategy performance">
           <div className="mb-2">
-            <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
-              Strategy Performance
+            <h3 className="text-xs font-semibold text-muted-foreground">
+              Strategy performance
             </h3>
           </div>
           <Card className="py-4">
@@ -328,8 +322,8 @@ function WeekContent({
       {/* Cost breakdown */}
       <section aria-label="Cost breakdown">
         <div className="mb-2">
-          <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
-            Cost Breakdown
+          <h3 className="text-xs font-semibold text-muted-foreground">
+            Cost breakdown
           </h3>
         </div>
         <Card className="py-4">

@@ -23,6 +23,8 @@ const (
 type OwnerSubscriptions map[uint32]Mode
 
 type NormalizedTick struct {
+	FeedEpoch          string           `json:"feed_epoch"`
+	Sequence           uint64           `json:"sequence"`
 	InstrumentToken    uint32           `json:"instrument_token"`
 	Mode               string           `json:"mode"`
 	LastPrice          float64          `json:"last_price"`
@@ -83,17 +85,22 @@ type OrderUpdateEnvelope struct {
 }
 
 type ShardRuntimeStatus struct {
-	ShardID          int            `json:"shard_id"`
-	Status           string         `json:"status"`
-	Tokens           int            `json:"tokens"`
-	Modes            map[string]int `json:"modes"`
-	Connected        bool           `json:"connected"`
-	LastConnectAt    *time.Time     `json:"last_connect_at,omitempty"`
-	LastDisconnectAt *time.Time     `json:"last_disconnect_at,omitempty"`
-	LastError        string         `json:"last_error,omitempty"`
+	LastPublishedTickAt *time.Time     `json:"last_published_tick_at,omitempty"`
+	FeedEpoch           string         `json:"feed_epoch,omitempty"`
+	Sequence            uint64         `json:"sequence"`
+	ShardID             int            `json:"shard_id"`
+	Status              string         `json:"status"`
+	Tokens              int            `json:"tokens"`
+	Modes               map[string]int `json:"modes"`
+	Connected           bool           `json:"connected"`
+	LastConnectAt       *time.Time     `json:"last_connect_at,omitempty"`
+	LastDisconnectAt    *time.Time     `json:"last_disconnect_at,omitempty"`
+	LastError           string         `json:"last_error,omitempty"`
 }
 
 type RuntimeStatus struct {
+	ReplayEnabled       bool                 `json:"replay_enabled"`
+	ReplayDropped       uint64               `json:"replay_dropped"`
 	Status              string               `json:"status"`
 	SystemSessionID     string               `json:"system_session_id"`
 	ActiveShards        int                  `json:"active_shards"`
@@ -101,6 +108,7 @@ type RuntimeStatus struct {
 	HardLimitPerShard   int                  `json:"hard_limit_per_shard"`
 	Owners              int                  `json:"owners"`
 	EffectiveTokens     int                  `json:"effective_tokens"`
+	SessionVersion      string               `json:"session_version,omitempty"`
 	TokenStoreAvailable bool                 `json:"token_store_available"`
 	LastTokenRotateAt   *time.Time           `json:"last_token_rotate_at,omitempty"`
 	Shards              []ShardRuntimeStatus `json:"shards"`
@@ -130,7 +138,7 @@ func parseOwnerSubscriptions(raw map[string]string) (OwnerSubscriptions, error) 
 	result := make(OwnerSubscriptions, len(raw))
 	for tokenRaw, modeRaw := range raw {
 		tokenValue, err := strconv.ParseUint(strings.TrimSpace(tokenRaw), 10, 32)
-		if err != nil {
+		if err != nil || tokenValue == 0 || tokenRaw != strconv.FormatUint(tokenValue, 10) {
 			return nil, fmt.Errorf("invalid token %q", tokenRaw)
 		}
 		mode, err := normalizeMode(modeRaw)

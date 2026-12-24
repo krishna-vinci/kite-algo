@@ -142,11 +142,11 @@ describe("HostedJobDetailPage", () => {
     });
     renderPage();
 
-    expect(await screen.findByText(/Queued; no stop requested/)).toBeInTheDocument();
-    expect(screen.getByText(/never launched; stopping it prevents launch/)).toBeInTheDocument();
+    expect(await screen.findByText("Queued")).toBeInTheDocument();
+    expect(screen.getByText(/does not cancel orders and does not sell/)).toBeInTheDocument();
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /stop attempt #2/i }));
+    await user.click(screen.getByRole("button", { name: /stop this run/i }));
     await waitFor(() => expect(stopHostedJob).toHaveBeenCalledWith("s-1", "j-1", { attempt: 2 }));
   });
 
@@ -178,8 +178,9 @@ describe("HostedJobDetailPage", () => {
     });
     renderPage();
 
-    expect(await screen.findByText(/Cleanup unresolved/)).toBeInTheDocument();
-    expect(screen.getByText(/Unknown cleanup is not confirmed stopped/)).toBeInTheDocument();
+    expect(await screen.findByText(/could not confirm it ended/)).toBeInTheDocument();
+    expect(screen.getByText("unconfirmed")).toBeInTheDocument();
+    expect(screen.getByText("Practice")).toBeInTheDocument();
     expect(await screen.findByText(/Logs not collected/)).toBeInTheDocument();
   });
 
@@ -214,8 +215,8 @@ describe("HostedJobDetailPage", () => {
     });
     renderPage();
 
-    expect(await screen.findByText(/Output was truncated/)).toBeInTheDocument();
-    expect(await screen.findByText(/not dismissible/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /request reconciliation/i })).toBeDisabled();
+    expect(await screen.findByText(/log is incomplete/i)).toBeInTheDocument();
+    expect(await screen.findByText(/cannot yet tell that the run stopped trading/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /check it and allow it to run again/i })).toBeDisabled();
   });
 });

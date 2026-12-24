@@ -28,9 +28,9 @@ export function AlertsScopeGate({
     return (
       <Alert variant="destructive">
         <AlertCircleIcon />
-        <AlertTitle>Could not load authorized scopes</AlertTitle>
+        <AlertTitle>Could not load accounts</AlertTitle>
         <AlertDescription>
-          {alertsErrorMessage(error, "The scopes request failed.")}
+          {alertsErrorMessage(error, "Could not load accounts.")}
         </AlertDescription>
       </Alert>
     );

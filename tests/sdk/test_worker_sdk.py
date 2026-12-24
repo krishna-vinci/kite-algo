@@ -1416,6 +1416,58 @@ def test_sdk_log_decision_event_posts_normalized_payload(captured_requests):
     }
 
 
+@pytest.mark.parametrize("nonce", ["nonce-1", None])
+def test_managed_run_log_decision_event_uses_bound_session(captured_requests, nonce):
+    run = ManagedRun(
+        client=client(),
+        config=RunConfig(template_id="demo", account_scope="kite:paper-a"),
+        run={"strategy_run_id": "run-1"},
+        session_nonce=nonce,
+    )
+    decision = {"decision_type": "note", "action": "skip", "summary": "No signal"}
+
+    run.log_decision_event(**decision)
+
+    request = captured_requests[0]
+    assert request["url"].endswith("/worker/runs/run-1/decision-events")
+    assert request["kwargs"]["json"] == decision
+    assert (request["kwargs"].get("headers") or {}).get("X-Worker-Session-Nonce") == nonce
+
+
+def test_hosted_report_is_bounded_and_best_effort(captured_requests, tmp_path, monkeypatch):
+    from kite_algo_worker.hosted import ChildContext
+
+    run = ManagedRun(
+        client=client(), config=RunConfig(template_id="demo", account_scope="kite:paper-a"),
+        run={"strategy_run_id": "run-1"}, session_nonce="nonce-1",
+    )
+    ctx = ChildContext({}, run.client, run, tmp_path, "demo", "paper", "run-1")
+    for invalid in (
+        {}, {"series": {"price": [1, float("nan")]}}, {"series": {"a": [1] * 61}},
+        {"metrics": {"key": {"nested": 1}}}, {"rows": [{"a": 1}, {"b": 2}]},
+        {"rows": [{"a": 1}] * 26}, {"rows": [{str(i): "v"*160 for i in range(8)}] * 25},
+    ):
+        assert ctx.report("Weights", **invalid) is False
+    assert not captured_requests
+    data = dict(summary="Holding", metrics={"Cash": 1.5}, rows=[{"Symbol": "ONE", "Buy": False}],
+                series={"Weights": [2, 3]}, decision_id="a")
+    assert ctx.report("Weights", **data)
+    request, = captured_requests
+    assert request["url"].endswith("/worker/runs/run-1/decision-events")
+    assert request["kwargs"]["timeout"] == 0.5
+    assert request["kwargs"]["headers"]["X-Worker-Session-Nonce"] == "nonce-1"
+    assert request["kwargs"]["json"] == dict(
+        decision_type="note", action="observe", summary="Holding",
+        metadata={"strategy_report": dict(title="Weights", **data)},
+    )
+
+    def offline(**_):
+        raise TimeoutError
+
+    monkeypatch.setattr(run, "log_decision_event", offline)
+    assert ctx.report("Weights", **data) is False
+
+
 def test_sdk_timeline_helpers_use_expected_routes(captured_requests):
     client().list_timeline("run-1", after_cursor=10, event_kind="decision")
     client().stream_timeline("run-1", after_cursor=11)

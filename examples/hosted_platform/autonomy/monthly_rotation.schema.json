@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paper monthly quality and momentum rotation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["workflow_revision_id"],
+  "properties": {
+    "workflow_revision_id": {
+      "type": "string", "minLength": 1,
+      "description": "Revision ID of the saved quality-momentum screener. A different revision pauses rotation."
+    }
+  }
+}

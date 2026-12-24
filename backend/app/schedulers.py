@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -10,29 +10,18 @@ from backend.app.database import SessionLocal
 from backend.broker_api.broker_api import run_headless_login_and_persist_system_token
 from backend.broker_api.instruments.index_ingestion import (
     get_index_refresh_state,
-    index_refresh_is_due,
     list_supported_index_source_lists,
-    refresh_live_metrics_for_indices,
     refresh_supported_indices,
+    refresh_monthly_baselines,
+    refresh_live_metrics_for_indices,
 )
+from backend.broker_api.instruments.index_monthly import report_month
 from backend.app.monitor import heartbeat, set_component_status, set_meta
+from backend.platform.owner_alerts import alert_owner_nowait
 
 daily_token_ready: asyncio.Event = asyncio.Event()
 
 
-async def ensure_daily_token_ready(timeout: float = 900.0) -> None:
-    """
-    Wait until the daily system token has been refreshed and the gate is opened.
-    Logs if waiting exceeds timeout but continues to wait afterwards.
-    """
-    try:
-        if daily_token_ready.is_set():
-            return
-        logging.info("[GATE] Waiting for daily system token refresh to complete...")
-        await asyncio.wait_for(daily_token_ready.wait(), timeout=timeout)
-    except asyncio.TimeoutError:
-        logging.warning("[GATE] Still waiting for system token refresh; continuing to wait without timeout.")
-        await daily_token_ready.wait()
 
 async def _schedule_daily_token_refresh() -> None:
     """
@@ -44,6 +33,8 @@ async def _schedule_daily_token_refresh() -> None:
     """
     tz = ZoneInfo("Asia/Kolkata")
     set_component_status("daily_token_scheduler", "healthy", detail="Daily token scheduler started")
+    login_attempt_date = None
+    login_attempt = 0
     while True:
         try:
             now = datetime.now(tz)
@@ -67,10 +58,14 @@ async def _schedule_daily_token_refresh() -> None:
             set_component_status("daily_token_scheduler", "running", detail="Refreshing daily system token")
 
             # Retry loop until success
-            retry_count = 0
             while True:
                 try:
-                    retry_count += 1
+                    ist_date = datetime.now(tz).date().isoformat()
+                    if ist_date != login_attempt_date:
+                        login_attempt_date = ist_date
+                        login_attempt = 0
+                    login_attempt += 1
+                    retry_count = login_attempt
                     heartbeat("daily_token_scheduler", detail="Attempting headless broker login", meta={"attempt": retry_count})
                     db = SessionLocal()
                     try:
@@ -88,6 +83,16 @@ async def _schedule_daily_token_refresh() -> None:
                     })
                     break
                 except Exception as e:
+                    if retry_count == 1 or retry_count % 10 == 0:
+                        alert_owner_nowait(
+                            key=f"broker-login:{ist_date}:{retry_count // 10}",
+                            title="Broker login failing",
+                            message=(
+                                f"Daily broker login failed {retry_count} time(s) today: "
+                                f"{type(e).__name__}. Live trading will fail until it succeeds."
+                            ),
+                            tags=["warning"],
+                        )
                     logging.warning("[SCHED] Headless login failed: %s; retrying in 30s", e)
                     set_component_status("daily_token_scheduler", "degraded", detail=f"Headless login failed: {e}", meta={"attempt": retry_count})
                     set_meta("daily_broker_login", {
@@ -120,6 +125,28 @@ async def _schedule_daily_token_refresh() -> None:
             set_component_status("daily_token_scheduler", "degraded", detail=str(e))
             await asyncio.sleep(30)
 
+async def _alert_calendar_ending(today) -> None:
+    """One owner alert a day while the imported NSE calendar has 20 days or fewer left."""
+    from backend.platform.trading_readiness import (
+        CALENDAR_WARN_DAYS,
+        calendar_days_left,
+        read_nse_calendar_end,
+    )
+
+    try:
+        end = await asyncio.to_thread(read_nse_calendar_end)
+    except Exception:
+        logging.warning("[SCHED] Could not read the NSE calendar end", exc_info=True)
+        return
+    left = calendar_days_left(end, today)
+    if left is not None and left <= CALENDAR_WARN_DAYS:
+        alert_owner_nowait(
+            key=f"calendar:ends:{today.isoformat()}",
+            title="Trading calendar is running out",
+            message=f"The NSE calendar ends on {end.isoformat()}. The app adds next year when NSE publishes it.",
+        )
+
+
 async def _schedule_exchange_calendar_refresh(
     *,
     now_fn=None,
@@ -127,11 +154,10 @@ async def _schedule_exchange_calendar_refresh(
     refresh_fn=None,
     heartbeat_enabled: bool = True,
 ) -> None:
-    """Run the official NSE calendar synchronization once daily at 05:45 IST.
+    """Run official NSE synchronization at 05:45 IST, catching up before 09:00.
 
-    ``refresh_fn`` receives the list of years (current and next). A failed or
-    awaiting-release refresh never retries rapidly: the loop simply sleeps
-    until the next daily 05:45 window.
+    Retry transient failures at most twice an hour apart. An unpublished
+    future year alone never causes a retry.
     """
     tz = ZoneInfo("Asia/Kolkata")
     now_fn = now_fn or (lambda: datetime.now(tz))
@@ -143,20 +169,21 @@ async def _schedule_exchange_calendar_refresh(
 
             conn = get_db_connection()
             try:
-                return synchronize_official_calendar(conn, years)
+                return synchronize_official_calendar(conn, years, scheduled=True, retry_at=retry_at)
             finally:
                 conn.close()
 
     async def _refresh(years):
         return await asyncio.to_thread(refresh_fn, years)
 
+    retry_at = None
+    attempted = False
+    failures = 0
     set_component_status("calendar_refresh_scheduler", "healthy", detail="Daily exchange calendar refresh scheduler started")
     while True:
         try:
             now = now_fn()
-            next_run = now.replace(hour=5, minute=45, second=0, microsecond=0)
-            if now >= next_run:
-                next_run += timedelta(days=1)
+            next_run = retry_at or _preopen_slot(now, 5, 45, attempted)
             sleep_sec = max(1, int((next_run - now).total_seconds()))
             set_meta(
                 "calendar_refresh_scheduler",
@@ -170,10 +197,22 @@ async def _schedule_exchange_calendar_refresh(
             await sleep_fn(sleep_sec)
 
             current = now_fn()
+            attempted = True
+            retry_at = None
+            if current.hour >= 9:
+                failures = 0
+                continue
             years = [current.year, current.year + 1]
+            candidate = current + timedelta(hours=1)
+            if failures < 2 and candidate.hour < 9:
+                retry_at = candidate
             set_component_status("calendar_refresh_scheduler", "running", detail=f"Refreshing official NSE calendar for {years}")
             result = await _refresh(years)
             status = str((result or {}).get("status") or "success")
+            await _alert_calendar_ending(current.date())
+            if status != "failure":
+                retry_at = None
+            failures = failures + 1 if retry_at else 0
             if status == "failure":
                 set_component_status(
                     "calendar_refresh_scheduler",
@@ -198,6 +237,7 @@ async def _schedule_exchange_calendar_refresh(
             set_component_status("calendar_refresh_scheduler", "stopped", detail="Exchange calendar refresh scheduler cancelled")
             break
         except Exception as e:
+            failures = failures + 1 if retry_at else 0
             logging.error("[SCHED] Exchange calendar refresh failed: %s", e, exc_info=True)
             set_component_status("calendar_refresh_scheduler", "degraded", detail=str(e))
 
@@ -231,6 +271,7 @@ async def _schedule_fundamentals_nightly_refresh(
                 SyncConfig(scope=SyncScope(scope_type="index", scope_value=index_key), mode="incremental")
             )
 
+    window_meta = {}
     set_component_status("fundamentals_scheduler", "healthy", detail="Nightly fundamentals scheduler started")
     while True:
         try:
@@ -245,18 +286,27 @@ async def _schedule_fundamentals_nightly_refresh(
                     "next_run": next_run.isoformat(),
                     "sleep_seconds": sleep_sec,
                     "index_scopes": supported_index_scopes(),
+                    **window_meta,
                 },
             )
             if heartbeat_enabled:
-                heartbeat("fundamentals_scheduler", detail="Sleeping until next fundamentals sync window", meta={"next_run": next_run.isoformat()})
+                heartbeat("fundamentals_scheduler", detail="Sleeping until next fundamentals sync window",
+                          meta={"next_run": next_run.isoformat(), **window_meta})
             await sleep_fn(sleep_sec)
 
             scopes = supported_index_scopes()
             failed_scopes = []
+            failed_counts = {}
             set_component_status("fundamentals_scheduler", "running", detail=f"Nightly fundamentals sync for {scopes}")
             for index_key in scopes:
                 try:
                     result = await sync_fn(index_key)
+                    if result.get("symbols_failed", 0) > 0:
+                        failed_scopes.append(index_key)
+                        failed_counts[index_key] = result["symbols_failed"]
+                        logging.warning("[SCHED] Fundamentals sync for %s failed for %s symbols",
+                                        index_key, result["symbols_failed"])
+                        continue
                     set_meta("fundamentals_scheduler", {
                         "last_index": index_key,
                         "last_result": result,
@@ -269,15 +319,18 @@ async def _schedule_fundamentals_nightly_refresh(
                     failed_scopes.append(index_key)
                     logging.error("[SCHED] Fundamentals nightly sync failed for %s: %s", index_key, e, exc_info=True)
                     set_component_status("fundamentals_scheduler", "degraded", detail=f"{index_key}: {e}")
+            window_meta = {"failed_scopes": failed_scopes}
+            if failed_counts:
+                window_meta["symbols_failed"] = failed_counts
             if failed_scopes:
                 set_component_status(
                     "fundamentals_scheduler",
                     "degraded",
                     detail=f"Nightly fundamentals sync window completed with failures for {failed_scopes}",
-                    meta={"failed_scopes": failed_scopes},
+                    meta=window_meta,
                 )
             else:
-                set_component_status("fundamentals_scheduler", "healthy", detail=f"Nightly fundamentals sync window completed for {scopes}")
+                set_component_status("fundamentals_scheduler", "healthy", detail=f"Nightly fundamentals sync window completed for {scopes}", meta=window_meta)
         except asyncio.CancelledError:
             set_component_status("fundamentals_scheduler", "stopped", detail="Nightly fundamentals scheduler cancelled")
             break
@@ -285,68 +338,112 @@ async def _schedule_fundamentals_nightly_refresh(
             logging.error("[SCHED] Fundamentals scheduler loop error: %s", e, exc_info=True)
             set_component_status("fundamentals_scheduler", "degraded", detail=str(e))
 
-async def _schedule_monthly_index_refresh() -> None:
+def _preopen_slot(now, hour, minute, attempted):
+    """Catch up a missed daily import on startup before the morning reports."""
+    slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if now < slot:
+        return slot
+    if not attempted and now.hour < 9:
+        return now
+    return slot + timedelta(days=1)
+
+
+async def _refresh_index_lists(source_lists, today):
+    due = []
+    for source_list in source_lists:
+        state = await asyncio.to_thread(get_index_refresh_state, source_list)
+        refreshed = state.get("last_success_at")
+        if not state.get("complete") or not refreshed or refreshed.astimezone(ZoneInfo("Asia/Kolkata")).date() != today:
+            due.append(source_list)
+    if due:
+        result = await asyncio.to_thread(refresh_supported_indices, due)
+        set_meta("index_refresh_scheduler", {"last_result": result})
+
+    # A monthly report can repair a changed roster only when every symbol matches.
+    missing, quotes, review, monthly = [], [], [], []
+    month = report_month(today)
+    states = {}
+    for name in source_lists:
+        state = await asyncio.to_thread(get_index_refresh_state, name)
+        refreshed = state.get("last_success_at")
+        if not state.get("complete") or not refreshed or refreshed.astimezone(ZoneInfo("Asia/Kolkata")).date() != today:
+            missing.append(name)
+        elif name in ("Nifty50", "NiftyBank"):
+            states[name] = state
+            baseline = state.get("baseline_as_of_date")
+            if (state.get("needs_review") or state.get("weight_basis") == "legacy_estimate"
+                    or (baseline and baseline < month.replace(day=1))):
+                monthly.append(name)
+    failed = []
+    if monthly:
+        try:
+            failed = await asyncio.to_thread(refresh_monthly_baselines, monthly, month)
+        except Exception as exc:
+            logging.warning("NSE monthly archive unavailable: %s", exc)
+            failed = monthly
+    for name, state in states.items():
+        if name in monthly:
+            state = await asyncio.to_thread(get_index_refresh_state, name)
+        quoted = state.get("last_live_refresh_at")
+        if state.get("needs_review"):
+            review.append(name)
+        elif not quoted or quoted < state["last_success_at"]:
+            quotes.append(name)
+    if quotes:
+        result = await asyncio.to_thread(refresh_live_metrics_for_indices, quotes)
+        set_meta("index_refresh_scheduler", {"last_runtime_result": result})
+        if result.get("status") != "success":
+            raise RuntimeError("Incomplete quotes for " + ", ".join(quotes))
+    if failed:
+        raise RuntimeError("Monthly weight refresh pending for " + ", ".join(failed))
+    if missing:
+        raise RuntimeError("Incomplete index membership for " + ", ".join(missing))
+    set_meta("index_refresh_scheduler", {"last_success_at": datetime.utcnow().isoformat(), "review": review})
+    return review
+
+
+async def _schedule_daily_index_refresh(*, now_fn=None, sleep_fn=None) -> None:
+    """Check membership and recompute weights after the 08:20 instrument import."""
     tz = ZoneInfo("Asia/Kolkata")
+    now_fn = now_fn or (lambda: datetime.now(tz))
+    sleep_fn = sleep_fn or asyncio.sleep
     source_lists = list_supported_index_source_lists()
-    set_component_status("index_refresh_scheduler", "healthy", detail="Monthly index refresh scheduler started")
+    key = "index_refresh_scheduler"
+    set_component_status(key, "healthy", detail="Daily index refresh scheduler started")
+    attempted = False
+    retry_at = None
     while True:
         try:
-            now = datetime.now(tz)
-            next_run = now.replace(hour=6, minute=30, second=0, microsecond=0)
-            if now >= next_run:
-                next_run += timedelta(days=1)
-            sleep_sec = max(1, int((next_run - now).total_seconds()))
-            set_meta(
-                "index_refresh_scheduler",
-                {
-                    "next_run": next_run.isoformat(),
-                    "sleep_seconds": sleep_sec,
-                    "source_lists": source_lists,
-                },
-            )
-            heartbeat(
-                "index_refresh_scheduler",
-                detail="Scheduler sleeping until next refresh window",
-                meta={"next_run": next_run.isoformat(), "source_lists": source_lists},
-            )
-            await asyncio.sleep(sleep_sec)
-
-            month_key = datetime.now(tz).strftime("%Y-%m")
-            due_lists = []
-            for source_list in source_lists:
-                state = await asyncio.to_thread(get_index_refresh_state, source_list)
-                if index_refresh_is_due(state, month_key=month_key):
-                    due_lists.append(source_list)
-            if not due_lists:
+            now = now_fn()
+            # A late start must still check today's lists. The refresh skips
+            # successful imports, so an API restart won't republish the roster.
+            slot = now.replace(hour=8, minute=40, second=0, microsecond=0)
+            if now >= slot:
+                slot = slot + timedelta(days=1) if attempted else now
+            next_run = retry_at or slot
+            wait = max(1, math.ceil((next_run - now).total_seconds()))
+            set_meta(key, {"next_run": next_run.isoformat(), "sleep_seconds": wait, "source_lists": source_lists})
+            heartbeat(key, detail="Waiting for the next index check", meta={"next_run": next_run.isoformat()})
+            await sleep_fn(wait)
+            attempted = True
+            retry_at = None
+            current = now_fn()
+            if current.date() != next_run.date():
+                attempted = False
                 continue
-
-            set_component_status("index_refresh_scheduler", "running", detail=f"Refreshing official index datasets for {due_lists}")
-            result = await asyncio.to_thread(refresh_supported_indices, due_lists)
-            if result.get("status") == "error":
-                raise RuntimeError(json.dumps(result))
-            runtime_result = await asyncio.to_thread(refresh_live_metrics_for_indices, due_lists)
-
-            set_meta(
-                "index_refresh_scheduler",
-                {
-                    "last_success_at": datetime.utcnow().isoformat(),
-                    "last_result": result,
-                    "last_runtime_result": runtime_result,
-                },
-            )
-            set_component_status("index_refresh_scheduler", "healthy", detail=f"Monthly index refresh completed for {month_key}")
+            set_component_status(key, "running", detail="Checking official index constituents")
+            review = await _refresh_index_lists(source_lists, current.date())
+            if review:
+                set_component_status(key, "degraded", detail="Review weights in Settings for " + ", ".join(review))
+            else:
+                set_component_status(key, "healthy", detail=f"Index membership and derived weights checked for {current.date()}")
         except asyncio.CancelledError:
-            set_component_status("index_refresh_scheduler", "stopped", detail="Monthly index refresh scheduler cancelled")
+            set_component_status(key, "stopped", detail="Daily index refresh scheduler cancelled")
             break
-        except Exception as e:
-            logging.error("[SCHED] Monthly index refresh failed: %s", e, exc_info=True)
-            set_component_status("index_refresh_scheduler", "degraded", detail=str(e))
-            set_meta(
-                "index_refresh_scheduler",
-                {
-                    "last_failure_at": datetime.utcnow().isoformat(),
-                    "last_error": str(e),
-                    "last_success_month": None,
-                },
-            )
-            await asyncio.sleep(300)
+        except Exception as exc:
+            now = now_fn()
+            candidate = now + timedelta(minutes=5 if now.hour < 9 else 30)
+            retry_at = candidate if candidate.date() == now.date() else None
+            logging.warning("[SCHED] Index refresh failed: %s", exc)
+            set_component_status(key, "degraded", detail=str(exc))
+            set_meta(key, {"last_failure_at": datetime.utcnow().isoformat(), "last_error": str(exc)})

@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from contextlib import contextmanager
 from copy import deepcopy
@@ -144,15 +145,37 @@ class FakeInstrumentsRepository:
 
 
 class FakeMarketRuntime:
-    def __init__(self, ticks=None):
+    def __init__(self, ticks=None, last_prices=None):
         self.ticks = ticks or {}
+        #: Cached prices the runtime can serve without a live tick.
+        self.last_prices = last_prices or {}
 
     async def get_tick(self, token):
         return self.ticks.get(token)
 
     async def get_last_price(self, token):
         tick = self.ticks.get(token) or {}
-        return tick.get("last_price")
+        if tick.get("last_price") is not None:
+            return tick.get("last_price")
+        return self.last_prices.get(token)
+
+
+class FakeNoLtpInstrumentsRepository:
+    """Production-shaped lookup: the catalog row carries no broker last_price.
+
+    The real ``InstrumentsRepository`` returns only token/exchange/symbol/lot/
+    instrument_type, so an order with no tick and no cached price genuinely has
+    no reference price unless the broker-LTP fallback supplies one.
+    """
+
+    def get_instrument_by_exchange_symbol(self, exchange, tradingsymbol):
+        return {
+            "instrument_token": 256265,
+            "exchange": exchange,
+            "tradingsymbol": tradingsymbol,
+            "lot_size": 1,
+            "instrument_type": "EQ",
+        }
 
 
 class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
@@ -170,9 +193,9 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
             market_data_runtime=self.market_runtime,
             default_starting_balance=Decimal("100000.00"),
         )
-        self.to_thread_patch = patch("paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
+        self.to_thread_patch = patch("backend.paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
         self.to_thread_patch.start()
-        self.publish_patch = patch("paper_runtime.service.publish_event", autospec=True)
+        self.publish_patch = patch("backend.paper_runtime.service.publish_event", autospec=True)
         self.publish_patch.start()
 
     async def asyncTearDown(self):
@@ -202,6 +225,216 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
         position = next(iter(self.repository.positions.values()))
         self.assertEqual(position.net_quantity, 2)
         self.assertEqual(position.metadata["last_price"], "150.1")
+
+    async def test_market_order_falls_back_to_broker_ltp_when_no_tick(self):
+        calls = []
+
+        async def ltp_fallback(exchange, tradingsymbol):
+            calls.append((exchange, tradingsymbol))
+            return 266.45
+
+        repository = FakePaperRepository()
+        service = PaperTradingService(
+            repository=repository,
+            instruments_repository=FakeNoLtpInstrumentsRepository(),
+            market_data_runtime=FakeMarketRuntime({}),
+            ltp_fallback=ltp_fallback,
+            default_starting_balance=Decimal("100000.00"),
+        )
+
+        result = await service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "ITC",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
+        )
+
+        self.assertEqual(calls, [("NSE", "ITC")])
+        self.assertEqual(result["status"], "filled")
+        order = next(iter(repository.orders.values()))
+        self.assertEqual(order.metadata["price_source"], "broker_ltp")
+        trade = next(iter(repository.trades.values()))
+        self.assertEqual(Decimal(trade.price), Decimal("266.45"))
+
+    async def test_market_order_rejects_when_broker_ltp_fallback_fails(self):
+        async def ltp_fallback(exchange, tradingsymbol):
+            raise RuntimeError("broker unavailable")
+
+        repository = FakePaperRepository()
+        service = PaperTradingService(
+            repository=repository,
+            instruments_repository=FakeNoLtpInstrumentsRepository(),
+            market_data_runtime=FakeMarketRuntime({}),
+            ltp_fallback=ltp_fallback,
+            default_starting_balance=Decimal("100000.00"),
+        )
+
+        result = await service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "ITC",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
+        )
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "No reference price available for paper execution")
+        self.assertEqual(len(repository.trades), 0)
+
+    async def test_market_order_falls_back_to_broker_ltp_when_market_runtime_absent(self):
+        calls = []
+
+        async def ltp_fallback(exchange, tradingsymbol):
+            calls.append((exchange, tradingsymbol))
+            return 266.45
+
+        repository = FakePaperRepository()
+        service = PaperTradingService(
+            repository=repository,
+            instruments_repository=FakeNoLtpInstrumentsRepository(),
+            market_data_runtime=None,
+            ltp_fallback=ltp_fallback,
+            default_starting_balance=Decimal("100000.00"),
+        )
+
+        result = await service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "ITC",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
+        )
+
+        self.assertEqual(calls, [("NSE", "ITC")])
+        self.assertEqual(result["status"], "filled")
+        order = next(iter(repository.orders.values()))
+        self.assertEqual(order.metadata["price_source"], "broker_ltp")
+        trade = next(iter(repository.trades.values()))
+        self.assertEqual(Decimal(trade.price), Decimal("266.45"))
+
+    async def test_tick_present_does_not_call_broker_ltp_fallback(self):
+        calls = []
+
+        async def ltp_fallback(exchange, tradingsymbol):
+            calls.append((exchange, tradingsymbol))
+            return 266.45
+
+        repository = FakePaperRepository()
+        service = PaperTradingService(
+            repository=repository,
+            instruments_repository=FakeInstrumentsRepository(),
+            market_data_runtime=self.market_runtime,
+            ltp_fallback=ltp_fallback,
+            default_starting_balance=Decimal("100000.00"),
+        )
+
+        result = await service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "INFY",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
+        )
+
+        self.assertEqual(calls, [])
+        self.assertEqual(result["status"], "filled")
+        order = next(iter(repository.orders.values()))
+        self.assertEqual(order.metadata["price_source"], "tick")
+
+    async def test_cached_last_price_is_used_without_calling_broker_ltp_fallback(self):
+        calls = []
+
+        async def ltp_fallback(exchange, tradingsymbol):
+            calls.append((exchange, tradingsymbol))
+            return 266.45
+
+        repository = FakePaperRepository()
+        service = PaperTradingService(
+            repository=repository,
+            instruments_repository=FakeNoLtpInstrumentsRepository(),
+            market_data_runtime=FakeMarketRuntime({}, last_prices={256265: 151.25}),
+            ltp_fallback=ltp_fallback,
+            default_starting_balance=Decimal("100000.00"),
+        )
+
+        result = await service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "ITC",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
+        )
+
+        self.assertEqual(calls, [])
+        self.assertEqual(result["status"], "filled")
+        order = next(iter(repository.orders.values()))
+        self.assertEqual(order.metadata["price_source"], "cached_last_price")
+        trade = next(iter(repository.trades.values()))
+        self.assertEqual(Decimal(trade.price), Decimal("151.25"))
+
+    async def test_market_order_rejects_when_broker_ltp_fallback_times_out(self):
+        async def hanging_ltp_fallback(exchange, tradingsymbol):
+            await asyncio.sleep(5)
+            return 266.45
+
+        repository = FakePaperRepository()
+        service = PaperTradingService(
+            repository=repository,
+            instruments_repository=FakeNoLtpInstrumentsRepository(),
+            market_data_runtime=FakeMarketRuntime({}),
+            ltp_fallback=hanging_ltp_fallback,
+            default_starting_balance=Decimal("100000.00"),
+        )
+
+        with patch("backend.paper_runtime.service.LTP_FALLBACK_TIMEOUT_SECONDS", 0.01):
+            result = await service.place_order(
+                account_scope="kite:test-paper",
+                order_payload={
+                    "exchange": "NSE",
+                    "tradingsymbol": "ITC",
+                    "transaction_type": "BUY",
+                    "variety": "regular",
+                    "product": "MIS",
+                    "order_type": "MARKET",
+                    "quantity": 1,
+                },
+                attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
+            )
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "No reference price available for paper execution")
+        self.assertEqual(len(repository.trades), 0)
 
     async def test_rejects_when_quantity_violates_lot_size(self):
         result = await self.service.place_order(
@@ -616,6 +849,42 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.status, PaperOrderStatus.REJECTED)
         self.assertEqual(len(self.repository.trades), 0)
 
+    async def test_reduce_only_close_is_not_rejected_by_the_cash_gate(self):
+        buy = {"exchange": "NSE", "tradingsymbol": "INFY", "transaction_type": "BUY", "variety": "regular",
+               "product": "MIS", "order_type": "MARKET", "quantity": 2}
+        attribution = {"strategy_run_id": "run-close-cash", "strategy_tag": "close_cash"}
+        await self.service.place_order(account_scope="kite:test-paper", order_payload=buy, attribution=attribution)
+        account = self.repository.accounts["kite:test-paper"]
+        self.repository.accounts["kite:test-paper"] = account.model_copy(update={"available_funds": Decimal("0.00")})
+
+        result = await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={**buy, "transaction_type": "SELL"},
+            attribution=attribution,
+        )
+
+        self.assertEqual(result["status"], "filled")
+        position = next(iter(self.repository.positions.values()))
+        self.assertEqual(position.net_quantity, 0)
+
+    async def test_paper_slippage_moves_market_fills_against_the_trader(self):
+        self.service.default_slippage_bps = Decimal("10")
+        buy = await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={"exchange": "NSE", "tradingsymbol": "INFY", "transaction_type": "BUY", "variety": "regular",
+                           "product": "MIS", "order_type": "MARKET", "quantity": 2},
+            attribution={"strategy_run_id": "run-slip", "strategy_tag": "slip"},
+        )
+        sell = await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={"exchange": "NSE", "tradingsymbol": "INFY", "transaction_type": "SELL", "variety": "regular",
+                           "product": "MIS", "order_type": "MARKET", "quantity": 2},
+            attribution={"strategy_run_id": "run-slip", "strategy_tag": "slip"},
+        )
+
+        self.assertAlmostEqual(float(buy["order"]["average_price"]), 150.1 * 1.001, places=4)
+        self.assertAlmostEqual(float(sell["order"]["average_price"]), 149.9 * 0.999, places=4)
+
     async def test_blocked_funds_clears_after_full_position_exit(self):
         await self.service.place_order(
             account_scope="kite:test-paper",
@@ -749,3 +1018,157 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(any("unresolved_lots" in reason for reason in result.get("stale_reasons", [])))
+
+    async def test_practice_cash_is_set_when_the_account_holds_nothing(self):
+        result = await self.service.set_practice_cash("kite:test-paper", amount=Decimal("250000"))
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["available_funds"], 250000.0)
+        account = self.repository.accounts["kite:test-paper"]
+        self.assertEqual(account.starting_balance, Decimal("250000"))
+        self.assertEqual(len(self.repository.fund_ledger), 1)
+
+    async def test_practice_cash_is_left_alone_with_an_open_position(self):
+        await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "INFY",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={},
+        )
+        before = self.repository.accounts["kite:test-paper"].available_funds
+
+        result = await self.service.set_practice_cash("kite:test-paper", amount=Decimal("250000"))
+
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.repository.accounts["kite:test-paper"].available_funds, before)
+
+
+class _OptionCatalog(FakeInstrumentsRepository):
+    def get_instrument_by_exchange_symbol(self, exchange, tradingsymbol):
+        if tradingsymbol == "NIFTY24APR22200CE":
+            return {"instrument_token": 5002, "exchange": exchange, "tradingsymbol": tradingsymbol,
+                    "lot_size": 50, "instrument_type": "CE", "last_price": 40.0}
+        return super().get_instrument_by_exchange_symbol(exchange, tradingsymbol)
+
+
+class _BasketKite:
+    """Quotes a naked short at 150000 and a hedged spread at 40000."""
+
+    def __init__(self):
+        self.calls = []
+
+    def basket_order_margins(self, orders, consider_positions, mode):
+        self.calls.append((sorted((o["tradingsymbol"], o["transaction_type"], o["quantity"]) for o in orders), consider_positions))
+        total = 40000 if any(o["transaction_type"] == "BUY" for o in orders) else 150000
+        return {"initial": {"total": total}, "final": {"total": total}}
+
+
+class PaperOptionMarginTests(unittest.IsolatedAsyncioTestCase):
+    SCOPE = "kite:test-paper"
+
+    async def asyncSetUp(self):
+        self.repository = FakePaperRepository()
+        self.kite = _BasketKite()
+        self.market_runtime = FakeMarketRuntime({
+            5001: {"instrument_token": 5001, "last_price": 102.5, "depth": {"buy": [{"price": 102.5}], "sell": [{"price": 102.5}]}},
+            5002: {"instrument_token": 5002, "last_price": 40.0, "depth": {"buy": [{"price": 40.0}], "sell": [{"price": 40.0}]}},
+        })
+        self.patches = [
+            patch("backend.paper_runtime.service.asyncio.to_thread", new=_inline_to_thread),
+            patch("backend.paper_runtime.service.publish_event", autospec=True),
+        ]
+        for item in self.patches:
+            item.start()
+
+    async def asyncTearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    def _service(self, kite):
+        return PaperTradingService(
+            repository=self.repository, instruments_repository=_OptionCatalog(),
+            market_data_runtime=self.market_runtime, option_margin_kite=lambda: kite,
+            default_starting_balance=Decimal("1000000.00"),
+        )
+
+    async def _order(self, service, symbol, side):
+        return await service.place_order(
+            account_scope=self.SCOPE,
+            order_payload={"exchange": "NFO", "tradingsymbol": symbol, "transaction_type": side, "variety": "regular",
+                           "product": "NRML", "order_type": "MARKET", "quantity": 50},
+            attribution={"algo_instance_id": "algo-opt"},
+        )
+
+    def _option_margin(self):
+        return sum(Decimal(p.metadata["margin_in_use"]) for p in self.repository.positions.values())
+
+    async def test_option_fill_costs_follow_price_and_charge_brokerage_once(self):
+        service = self._service(None)
+        # The actual bid can differ from the last price used for the reservation.
+        self.market_runtime.ticks[5001]["depth"]["buy"][0]["price"] = 100
+        await self._order(service, "NIFTY24APR22000CE", "SELL")
+        trade = next(iter(self.repository.trades.values()))
+        self.assertEqual(trade.price, Decimal("100"))
+        cost = trade.metadata["cost_contract"]
+        self.assertEqual(Decimal(cost["brokerage"]), 20)
+        self.assertEqual(Decimal(cost["stt"]), Decimal("7.50"))
+        self.assertEqual(Decimal(cost["stamp_duty"]), 0)
+        self.assertEqual(Decimal(cost["total_charges"]), Decimal("33.21"))
+        self.assertEqual(Decimal(trade.metadata["estimated_charges"]), Decimal(cost["total_charges"]))
+        account = self.repository.get_account(self.SCOPE)
+        self.assertEqual(account.available_funds + account.blocked_funds,
+                         Decimal("1000000.00") - Decimal(cost["total_charges"]))
+
+    async def test_option_charges_split_brokerage_and_turnover_on_later_fills(self):
+        calculator = self._service(None).charges_calculator
+        args = dict(instrument_type="PE", exchange="BFO", side="BUY", quantity=100, price=Decimal("100"))
+        first = calculator.estimate_contract(**args)
+        later = calculator.estimate_contract(**args, first_fill=False)
+        self.assertEqual(first.brokerage, 20)
+        self.assertEqual(later.brokerage, 0)
+        self.assertEqual(first.total_charges - later.total_charges, Decimal("23.60"))
+        self.assertEqual(later.exchange_txn_charge, Decimal("3.25"))
+        self.assertEqual(later.stamp_duty, Decimal("0.30"))
+        self.assertEqual(later.stt, 0)
+        self.assertEqual(calculator.estimate(**args), first.total_charges)
+
+    async def test_paper_option_margin_reprices_the_whole_book_with_kite(self):
+        service = self._service(self.kite)
+
+        short = await self._order(service, "NIFTY24APR22000CE", "SELL")
+        self.assertEqual(short["status"], "filled")
+        account = self.repository.get_account(self.SCOPE)
+        self.assertEqual(account.blocked_funds, Decimal("150000"))
+        self.assertEqual(self._option_margin(), Decimal("150000"))
+
+        hedge = await self._order(service, "NIFTY24APR22200CE", "BUY")
+        self.assertEqual(hedge["status"], "filled")
+        account = self.repository.get_account(self.SCOPE)
+        # The hedge lowers the book margin; every leg carries its Kite-quoted share.
+        self.assertEqual(account.blocked_funds, Decimal("40000"))
+        self.assertEqual(self._option_margin(), Decimal("40000"))
+        self.assertEqual({p.metadata["margin_source"] for p in self.repository.positions.values()}, {"kite_basket"})
+        self.assertTrue(all(consider is False for _, consider in self.kite.calls))
+        self.assertIn([("NIFTY24APR22000CE", "SELL", 50), ("NIFTY24APR22200CE", "BUY", 50)], [legs for legs, _ in self.kite.calls])
+
+        await self._order(service, "NIFTY24APR22000CE", "BUY")
+        await self._order(service, "NIFTY24APR22200CE", "SELL")
+        self.assertEqual(self.repository.get_account(self.SCOPE).blocked_funds, Decimal("0"))
+        self.assertEqual(self._option_margin(), Decimal("0"))
+
+    async def test_paper_option_margin_falls_back_to_the_estimate_without_kite(self):
+        service = self._service(None)
+
+        result = await self._order(service, "NIFTY24APR22000CE", "SELL")
+
+        self.assertEqual(result["status"], "filled")
+        position = next(iter(self.repository.positions.values()))
+        self.assertEqual(position.metadata["margin_source"], "estimate")
+        self.assertEqual(self.repository.get_account(self.SCOPE).blocked_funds, Decimal("102.5") * 50 * Decimal("1.25"))

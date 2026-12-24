@@ -15,6 +15,7 @@ from ._shared import (
     fundamentals_scope_params,
     normalize_calendar_date_params,
     omit_none_params,
+    require_idempotency_key,
     run_list_params,
     session_headers,
     split_instruments,
@@ -423,6 +424,99 @@ class AsyncKiteAlgoWorkerClient:
             await self.get_market_calendar_status(exchange=exchange, segment=segment, schema_version=schema_version)
         )
 
+    async def get_market_indices(self, *, symbols: Optional[str] = None) -> JsonDict:
+        return await self._request("GET", "/worker/market-data/indices", params={"symbols": symbols})
+
+    async def get_market_candles(
+        self,
+        symbol: str,
+        *,
+        interval: str = "5m",
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/candles",
+            params={"symbol": symbol, "interval": interval, "from": from_date, "to": to_date},
+        )
+
+    async def get_market_movers(self, *, index: str = "NIFTY 50", period: str = "1D") -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/movers",
+            params={"index": index, "period": period},
+        )
+
+    async def get_market_volatility(
+        self,
+        symbol: str,
+        *,
+        lookback_years: int = 5,
+        windows: Optional[str] = None,
+        custom_days: Optional[int] = None,
+        mode: str = "hist",
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/volatility",
+            params={
+                "symbol": symbol,
+                "lookback_years": lookback_years,
+                "windows": windows,
+                "custom_days": custom_days,
+                "mode": mode,
+            },
+        )
+
+    async def get_market_returns(
+        self,
+        *,
+        symbols: Optional[str] = None,
+        periods: Optional[str] = None,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/returns",
+            params={"symbols": symbols, "periods": periods, "from": from_date, "to": to_date},
+        )
+
+    async def get_market_options_snapshot(
+        self,
+        *,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/options-snapshot",
+            params={"underlying": underlying, "expiry": expiry},
+        )
+
+    async def get_global_markets(self) -> JsonDict:
+        return await self._request("GET", "/worker/market-data/global")
+
+    async def get_economic_calendar(
+        self,
+        *,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        countries: str = "IN,US",
+        importance: str = "high,medium",
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/calendar",
+            params={
+                "from": from_date,
+                "to": to_date,
+                "countries": countries,
+                "importance": importance,
+            },
+        )
+
     async def get_account_portfolio(self, *, account_scope: Optional[str] = None, schema_version: int = 1) -> JsonDict:
         params: JsonDict = {"schema_version": schema_version}
         if account_scope is not None:
@@ -544,6 +638,104 @@ class AsyncKiteAlgoWorkerClient:
 
     async def list_timeline_snapshot(self, strategy_run_id: str, **params: Any) -> WorkerTimelineResponse:
         return WorkerTimelineResponse.model_validate(await self.list_timeline(strategy_run_id, **params))
+
+    # -- proposals and frozen plans (G5) -----------------------------------
+
+    async def submit_proposal(
+        self, payload: JsonDict, *, session_nonce: Optional[str] = None
+    ) -> JsonDict:
+        """Submit one evaluation's proposal (creates a frozen plan, places nothing).
+
+        A hosted child must send the session nonce it claimed: the proposal route
+        enforces session freshness and hosted-attempt authority before anything is
+        persisted, exactly like the order-mutation routes.
+        """
+        return await self._request(
+            "POST",
+            "/worker/proposals",
+            json=payload,
+            headers=session_headers(session_nonce),
+        )
+
+    @property
+    def proposals(self) -> "_AsyncProposalNamespace":
+        """Namespaced access: ``await client.proposals.submit(payload)``."""
+        return _AsyncProposalNamespace(self)
+
+    # -- governed execution (Phase 2) --------------------------------------
+
+    async def request_execution(
+        self,
+        strategy_run_id: str,
+        plan_id: str,
+        *,
+        idempotency_key: str,
+        session_nonce: Optional[str] = None,
+    ) -> JsonDict:
+        """Ask the platform to execute one frozen plan of THIS run.
+
+        A proposal stays inert until execution is requested. The request is
+        recorded durably under ``idempotency_key`` and then follows the
+        strategy's authorization mode: ``approval_based`` waits for the owner's
+        decision, ``autonomous`` queues only under a matching current grant.
+        """
+        return await self._request(
+            "POST",
+            "/worker/executions",
+            json={
+                "strategy_run_id": str(strategy_run_id),
+                "plan_id": str(plan_id),
+                "idempotency_key": require_idempotency_key(idempotency_key),
+            },
+            headers=session_headers(session_nonce),
+        )
+
+    async def convert_position(
+        self,
+        strategy_run_id: str,
+        exchange: str,
+        tradingsymbol: str,
+        quantity: int,
+        *,
+        idempotency_key: str,
+        session_nonce: Optional[str] = None,
+    ) -> JsonDict:
+        """Keep owned MIS shares overnight as CNC under the run's standing grant."""
+        return await self._request(
+            "POST",
+            f"/worker/runs/{strategy_run_id}/conversion",
+            json={"exchange": exchange, "tradingsymbol": tradingsymbol, "quantity": quantity,
+                  "idempotency_key": require_idempotency_key(idempotency_key)},
+            headers=session_headers(session_nonce),
+        )
+
+    async def list_execution_requests(self, strategy_run_id: str, *, limit: int = 50) -> JsonDict:
+        """This run's execution requests, newest first."""
+        return await self._request(
+            "GET",
+            "/worker/executions",
+            params={"strategy_run_id": str(strategy_run_id), "limit": int(limit)},
+        )
+
+    async def get_execution_request(self, request_id: str, *, strategy_run_id: str) -> JsonDict:
+        """One execution request, scoped to this run."""
+        return await self._request(
+            "GET",
+            f"/worker/executions/{request_id}",
+            params={"strategy_run_id": str(strategy_run_id)},
+        )
+
+    async def get_owned_work(
+        self, strategy_run_id: str, *, include_recent_fills: bool = False, fills_since: str | None = None,
+    ) -> JsonDict:
+        """The run's canonical-strategy book plus its pending execution work."""
+        params = {"include_recent_fills": "true"} if include_recent_fills else {}
+        if include_recent_fills and fills_since:
+            params["fills_since"] = fills_since
+        return await self._request(
+            "GET", f"/worker/runs/{strategy_run_id}/positions",
+            **({"params": params} if params else {}),
+        )
 
     async def list_orders(self, strategy_run_id: str) -> JsonDict:
         return await self._request("GET", "/worker/orders", params={"strategy_run_id": strategy_run_id})
@@ -842,7 +1034,28 @@ class AsyncKiteAlgoWorkerClient:
             await self.preview_basket(strategy_run_id, orders, metadata=metadata, all_or_none=all_or_none)
         )
 
-    def stream_ticks(self, instruments: Iterable[str | int], mode: str = "quote"):
+    async def begin_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return await self._request(
+            "POST", "/worker/decisions/begin", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    async def commit_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return await self._request(
+            "POST", "/worker/decisions/commit", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    async def decision_checkpoint(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return await self._request(
+            "POST", "/worker/decisions/checkpoint", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    async def preview_cadence(self, trigger: Mapping[str, Any], day: str) -> JsonDict:
+        return await self._request("POST", "/worker/market/cadence/preview", json={"trigger": dict(trigger), "day": day})
+
+    def stream_ticks(
+        self, instruments: Iterable[str | int], mode: str = "quote", *, ordered: bool = False,
+        freshness_ms: int = 5000, backlog: int = 1024, cursors: Optional[Mapping] = None,
+    ):
         symbols, tokens = split_instruments(instruments)
         return self._stream_sse(
             "GET",
@@ -851,6 +1064,8 @@ class AsyncKiteAlgoWorkerClient:
                 "symbols": ",".join(symbols),
                 "tokens": ",".join(str(token) for token in tokens),
                 "mode": mode,
+                **({"ordered": "true", "freshness_ms": freshness_ms, "backlog": backlog,
+                    "cursors": json.dumps(dict(cursors or {}))} if ordered else {}),
             },
         )
 
@@ -993,13 +1208,13 @@ class AsyncKiteAlgoWorkerClient:
                                 document: Optional[JsonDict] = None) -> JsonDict:
         return await self._platform_request(
             "POST", "/worker/workflows/validate",
-            json=_document_payload(yaml_text=yaml_text, document=document),
+            json=document_payload(yaml_text=yaml_text, document=document),
         )
 
     async def preview_workflow(self, *, yaml_text: Optional[str] = None,
                                document: Optional[JsonDict] = None,
                                observations: Optional[list] = None) -> JsonDict:
-        payload = _document_payload(yaml_text=yaml_text, document=document)
+        payload = document_payload(yaml_text=yaml_text, document=document)
         if observations is not None:
             payload["observations"] = observations
         return await self._platform_request("POST", "/worker/workflows/preview", json=payload)
@@ -1009,7 +1224,7 @@ class AsyncKiteAlgoWorkerClient:
     async def create_workflow(self, *, document: Optional[JsonDict] = None,
                               yaml_text: Optional[str] = None,
                               idempotency_key: Optional[str] = None) -> JsonDict:
-        payload = _document_payload(yaml_text=yaml_text, document=document)
+        payload = document_payload(yaml_text=yaml_text, document=document)
         if idempotency_key is not None:
             payload["idempotency_key"] = require_idempotency_key(idempotency_key)
         return await self._platform_request("POST", "/worker/workflows", json=payload)
@@ -1023,7 +1238,7 @@ class AsyncKiteAlgoWorkerClient:
 
     async def list_workflows(self, *, limit: int = 50, offset: int = 0) -> JsonDict:
         return await self._platform_request(
-            "GET", "/worker/workflows", params=_page_params(limit, offset)
+            "GET", "/worker/workflows", params=page_params(limit, offset)
         )
 
     async def get_workflow(self, workflow_id: str) -> JsonDict:
@@ -1033,7 +1248,7 @@ class AsyncKiteAlgoWorkerClient:
                               document: Optional[JsonDict] = None,
                               yaml_text: Optional[str] = None,
                               expected_revision: Optional[int] = None) -> JsonDict:
-        payload = _document_payload(yaml_text=yaml_text, document=document)
+        payload = document_payload(yaml_text=yaml_text, document=document)
         if expected_revision is not None:
             payload["expected_revision"] = int(expected_revision)
         return await self._platform_request(
@@ -1062,7 +1277,7 @@ class AsyncKiteAlgoWorkerClient:
                              offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/workflows/{workflow_id}/events",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def workflow_health(self, workflow_id: str) -> JsonDict:
@@ -1110,14 +1325,14 @@ class AsyncKiteAlgoWorkerClient:
                             offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/screeners/{workflow_id}/runs",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def screener_run(self, run_id: str, *, limit: int = 50,
                            offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/screeners/runs/{run_id}",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def run_screener(self, workflow_id: str, *,
@@ -1133,14 +1348,14 @@ class AsyncKiteAlgoWorkerClient:
                               offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/screeners/{workflow_id}/events",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def preview_screener(self, *, document: Optional[JsonDict] = None,
                                yaml_text: Optional[str] = None) -> JsonDict:
         return await self._platform_request(
             "POST", "/worker/screeners/preview",
-            json=_document_payload(yaml_text=yaml_text, document=document),
+            json=document_payload(yaml_text=yaml_text, document=document),
         )
 
     # -- alerts platform: notification channels -----------------------------
@@ -1218,7 +1433,7 @@ class AsyncKiteAlgoWorkerClient:
                                  offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", "/worker/signals/values",
-            params={"producer": producer, **_page_params(limit, offset)},
+            params={"producer": producer, **page_params(limit, offset)},
         )
 
     async def signals_health(self) -> JsonDict:
@@ -1260,3 +1475,13 @@ class AsyncKiteAlgoWorkerClient:
 
 
 __all__ = ["AsyncKiteAlgoWorkerClient"]
+
+
+class _AsyncProposalNamespace:
+    """Thin ergonomic facade over the proposal transport."""
+
+    def __init__(self, client: "AsyncKiteAlgoWorkerClient") -> None:
+        self._client = client
+
+    async def submit(self, payload: JsonDict, *, session_nonce: Optional[str] = None) -> JsonDict:
+        return await self._client.submit_proposal(payload, session_nonce=session_nonce)

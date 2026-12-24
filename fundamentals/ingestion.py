@@ -14,8 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-import pandas as pd
-
+from backend.assistant.market_history import capture_earnings
 from backend.app.database import get_db_connection
 from fundamentals.features import compute_features_from_rows
 from fundamentals.index_scopes import resolve_index_symbols
@@ -78,6 +77,8 @@ def _load_symbol_state(symbol: str, statement_scope: str) -> dict[str, Any]:
 
 
 def _should_fetch(state: dict[str, Any], config: SyncConfig) -> bool:
+    import pandas as pd
+
     if config.mode == "full" or not state:
         return True
     if state.get("status") == "failed":
@@ -89,6 +90,8 @@ def _should_fetch(state: dict[str, Any], config: SyncConfig) -> bool:
 
 
 def _fingerprint(parsed: dict[str, pd.DataFrame]) -> str:
+    import pandas as pd
+
     payload: dict[str, Any] = {}
     for name, frame in parsed.items():
         stable = frame.copy()
@@ -102,6 +105,8 @@ def _fingerprint(parsed: dict[str, pd.DataFrame]) -> str:
 
 
 def _validate_parsed_datasets(parsed: dict[str, pd.DataFrame]) -> None:
+    import pandas as pd
+
     """Reject block/error pages before they can replace stored features."""
     if any(
         isinstance(parsed.get(name), pd.DataFrame) and not parsed[name].empty
@@ -111,7 +116,35 @@ def _validate_parsed_datasets(parsed: dict[str, pd.DataFrame]) -> None:
     raise ValueError("Screener page contained no recognized fundamentals datasets")
 
 
+def _metric_rows(symbol: str, statement_scope: str, parsed: dict[str, pd.DataFrame], scraped_at: str) -> list[tuple]:
+    """One value per NULL-safe SQL key, across all execute_values batches."""
+    import pandas as pd
+
+    metrics = {}
+    for dataset in DATASETS:
+        frame = parsed.get(dataset)
+        if frame is None:
+            continue
+        for row in frame.to_dict("records"):
+            period = row.get("period_end")
+            period = None if pd.isna(period) else pd.Timestamp(period).date()
+            key = row["metric_key"]
+            label = row.get("period_label")
+            if period is None and pd.notna(label) and label:
+                # TTM and other undated columns must not overwrite each other.
+                key = f"{key} [{label}]"
+            identity = symbol, statement_scope, dataset, period, key
+            text = None if pd.isna(row.get("value_text")) else str(row["value_text"])
+            value = None if pd.isna(row.get("numeric_value")) else float(row["numeric_value"])
+            if identity in metrics and metrics[identity][1:] != (text, value):
+                # Keep a null observation so a conflict cannot expose an older value.
+                text = value = None
+            metrics[identity] = row["metric_name"], text, value
+    return [(*key, *values, scraped_at) for key, values in metrics.items()]
+
+
 def _upsert_symbol(symbol: str, statement_scope: str, parsed: dict[str, pd.DataFrame], scraped_at: str) -> None:
+    import pandas as pd
     import psycopg2.extras
 
     company_name = None
@@ -120,22 +153,7 @@ def _upsert_symbol(symbol: str, statement_scope: str, parsed: dict[str, pd.DataF
         raw_name = company_pages.iloc[0].get("company_name")
         company_name = None if pd.isna(raw_name) else str(raw_name)
 
-    metric_rows: list[tuple] = []
-    for parsed_name in DATASETS:
-        frame = parsed.get(parsed_name)
-        if frame is None or frame.empty:
-            continue
-        for _, row in frame.iterrows():
-            period_end = row.get("period_end")
-            metric_rows.append((
-                symbol, statement_scope, parsed_name,
-                None if period_end is None or pd.isna(period_end) else period_end,
-                row.get("metric_key"), row.get("metric_name"),
-                None if pd.isna(row.get("value_text")) else str(row.get("value_text")),
-                None if pd.isna(row.get("numeric_value")) else float(row["numeric_value"]),
-                scraped_at,
-            ))
-
+    metric_rows = _metric_rows(symbol, statement_scope, parsed, scraped_at)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -167,15 +185,11 @@ def _upsert_symbol(symbol: str, statement_scope: str, parsed: dict[str, pd.DataF
                 """,
                 (symbol, statement_scope, symbol, statement_scope, scraped_at),
             )
-            cur.execute(
-                "SELECT dataset, period_end, metric_key, metric_name, numeric_value "
-                "FROM public.fundamentals_metrics WHERE symbol=%s AND statement_scope=%s",
-                (symbol, statement_scope),
-            )
-            rows = pd.DataFrame(
-                cur.fetchall(),
-                columns=["dataset", "period_end", "metric_key", "metric_name", "numeric_value"],
-            )
+        # History may include fields absent from this page. Never refresh their age.
+        rows = pd.DataFrame(
+            [(r[2], r[3], r[4], r[5], r[7]) for r in metric_rows],
+            columns=["dataset", "period_end", "metric_key", "metric_name", "numeric_value"],
+        )
         features = compute_features_from_rows(rows, scraped_at=scraped_at, company_name=company_name)
         with conn.cursor() as cur:
             cur.execute(
@@ -249,6 +263,9 @@ def _write_symbol_state(symbol: str, statement_scope: str, *, status: str, fetch
                 (symbol, statement_scope, status, etag, last_modified, fingerprint, fetched_at,
                  fetched_at if status in {"success", "unchanged"} else None, error, source_url),
             )
+            if (statement_scope == "consolidated" and status in {"success", "unchanged"}
+                    and (source_url or "").endswith("/consolidated/")):
+                capture_earnings(cur, symbol, fetched_at, source_url)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -316,9 +333,11 @@ async def run_fundamentals_sync(config: SyncConfig) -> dict[str, Any]:
                     result = await screener.fetch_company_page(
                         symbol,
                         statement_scope=config.statement_scope,
-                        if_none_match=state.get("etag"),
-                        if_modified_since=state.get("last_modified"),
+                        if_none_match=state.get("etag") if config.mode != "full" else None,
+                        if_modified_since=state.get("last_modified") if config.mode != "full" else None,
                     )
+                    if result.statement_scope != config.statement_scope:
+                        raise ValueError("Screener returned a different statement scope")
                     if result.not_modified:
                         unchanged += 1
                         _write_symbol_state(symbol, config.statement_scope, status="unchanged",
@@ -330,7 +349,7 @@ async def run_fundamentals_sync(config: SyncConfig) -> dict[str, Any]:
                         parsed = parse_screener_company_page(result)
                         _validate_parsed_datasets(parsed)
                         fingerprint = _fingerprint(parsed)
-                        if fingerprint == state.get("content_fingerprint"):
+                        if config.mode != "full" and fingerprint == state.get("content_fingerprint"):
                             unchanged += 1
                             _write_symbol_state(symbol, config.statement_scope, status="unchanged",
                                                 fetched_at=result.fetched_at, etag=result.etag,

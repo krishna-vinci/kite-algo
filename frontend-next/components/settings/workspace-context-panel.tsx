@@ -11,9 +11,9 @@ import type { JournalEnvironment } from "@/lib/journal/types";
 // ---------------------------------------------------------------------------
 
 function modeLabel(mode: string): string {
-  if (mode === "live") return "Live";
-  if (mode === "dry_run_preview") return "Dry-run preview";
-  return "Paper";
+  if (mode === "live") return "Real money";
+  if (mode === "dry_run_preview") return "Test only";
+  return "Practice";
 }
 
 function modeTone(mode: string): "positive" | "warning" | "neutral" {
@@ -42,7 +42,7 @@ function InfoSlot({
 }) {
   return (
     <div className="rounded-xl border border-border/60 bg-background/60 p-2.5">
-      <p className="text-[9px] uppercase tracking-[0.35em] text-foreground/40">{label}</p>
+      <p className="text-xs text-dim">{label}</p>
       <p className={`mt-1 text-xs text-primary truncate ${mono ? "font-mono" : ""}`}>{value}</p>
     </div>
   );
@@ -55,7 +55,7 @@ function EnvironmentRow({ env, isActive }: { env: JournalEnvironment; isActive: 
         "flex items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-xs",
         isActive
           ? "border-primary/30 bg-primary/8 text-foreground"
-          : "border-border/60 bg-background/40 text-foreground/70",
+          : "border-border/60 bg-background/40 text-muted-foreground",
       ].join(" ")}
     >
       <div className="min-w-0 space-y-1">
@@ -63,17 +63,17 @@ function EnvironmentRow({ env, isActive }: { env: JournalEnvironment; isActive: 
           <span className="truncate font-medium text-foreground/90">{envDisplayName(env)}</span>
           <StatusBadge tone={modeTone(env.mode)}>{modeLabel(env.mode)}</StatusBadge>
           {isActive && (
-            <span className="rounded-lg border border-primary/30 px-1.5 py-0.5 text-[9px] uppercase tracking-[0.22em] text-primary/80">
+            <span className="rounded-lg border border-primary/30 px-1.5 py-0.5 text-xs text-primary/80">
               active
             </span>
           )}
         </div>
-        <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10px] text-foreground/45">
+        <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-dim">
           {env.account_scope && (
             <span className="font-mono">{env.account_scope}</span>
           )}
           {env.broker_user_id && (
-            <span>Broker: <span className="font-mono text-foreground/60">{env.broker_user_id}</span></span>
+            <span>Kite user: <span className="font-mono text-muted-foreground">{env.broker_user_id}</span></span>
           )}
         </div>
       </div>
@@ -111,23 +111,21 @@ export function WorkspaceContextPanel() {
   return (
     <Panel
       id="workspace-context"
-      eyebrow="environment"
-      title="Workspace context"
+      eyebrow="accounts"
+      title="Accounts"
       action={
         <StatusBadge tone={loading ? "neutral" : activeTone}>
-          {loading ? "loading" : selectedMode}
+          {loading ? "loading" : modeLabel(selectedMode)}
         </StatusBadge>
       }
     >
-      <p className="mb-4 max-w-3xl text-xs leading-5 text-foreground/50">
-        Read-only view of the active trading environment context. Workspace state is shared across the
-        operator panel, journal, and strategy surfaces. Switch the mode toggle in the header to change
-        context. Environment configuration is managed by the algo backend — no manual edits are needed here.
+      <p className="mb-4 max-w-3xl text-xs leading-5 text-muted-foreground">
+        Which account the app is showing right now. Nothing here can be changed.
       </p>
 
       {error ? (
         <div className="rounded-xl border border-rose-400/20 bg-rose-400/5 px-3 py-2 text-xs text-rose-300">
-          Could not load environment context: {error}
+          Could not load your accounts: {error}
         </div>
       ) : loading ? (
         <div className="grid gap-2 sm:grid-cols-3">
@@ -136,21 +134,21 @@ export function WorkspaceContextPanel() {
           ))}
         </div>
       ) : environments.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border/60 bg-background/35 p-4 text-sm text-foreground/50">
-          No trading environments detected. Start the algo backend to create environments automatically.
+        <div className="rounded-xl border border-dashed border-border/60 bg-background/35 p-4 text-sm text-muted-foreground">
+          No accounts found yet. They appear after you log in to Kite.
         </div>
       ) : (
         <div className="space-y-4">
           {/* Current context summary */}
           <div className="grid gap-2 sm:grid-cols-3">
-            <InfoSlot label="Active mode" value={modeLabel(selectedMode)} />
+            <InfoSlot label="Showing" value={modeLabel(selectedMode)} />
             <InfoSlot
-              label="Active environment"
+              label="Name"
               value={selectedEnvironment ? envDisplayName(selectedEnvironment) : "None selected"}
               mono={!selectedEnvironment?.display_name}
             />
             <InfoSlot
-              label="Account scope"
+              label="Account id"
               value={selectedEnvironment?.account_scope ?? "—"}
               mono
             />
@@ -158,15 +156,15 @@ export function WorkspaceContextPanel() {
 
           {/* Environment list */}
           <div className="space-y-2">
-            <div className="flex items-center gap-2 text-[9px] uppercase tracking-[0.3em] text-foreground/35">
+            <div className="flex items-center gap-2 text-xs text-dim">
               <Layers aria-hidden size={11} />
-              <span>All environments ({environments.length})</span>
+              <span>All accounts ({environments.length})</span>
             </div>
             {liveEnvs.length > 0 && (
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[9px] uppercase tracking-[0.25em] text-foreground/30">
+                <div className="flex items-center gap-1.5 text-xs text-dim">
                   <Globe aria-hidden size={10} />
-                  <span>Live</span>
+                  <span>Real money</span>
                 </div>
                 {liveEnvs.map((env) => (
                   <EnvironmentRow
@@ -179,9 +177,9 @@ export function WorkspaceContextPanel() {
             )}
             {paperEnvs.length > 0 && (
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[9px] uppercase tracking-[0.25em] text-foreground/30">
+                <div className="flex items-center gap-1.5 text-xs text-dim">
                   <Monitor aria-hidden size={10} />
-                  <span>Paper / simulation</span>
+                  <span>Practice</span>
                 </div>
                 {paperEnvs.map((env) => (
                   <EnvironmentRow
@@ -196,16 +194,15 @@ export function WorkspaceContextPanel() {
 
           {/* Derived facts */}
           {selectedEnvironment?.broker_user_id && (
-            <div className="rounded-xl border border-border/60 bg-background/40 p-3 text-[11px] leading-5 text-foreground/55">
+            <div className="rounded-xl border border-border/60 bg-background/40 p-3 text-xs leading-5 text-muted-foreground">
               <div className="flex items-center gap-2 mb-1">
                 <Database aria-hidden size={12} className="text-primary/60" />
-                <span className="font-semibold text-foreground/70">Broker binding</span>
+                <span className="font-semibold text-muted-foreground">Kite user</span>
               </div>
               <p>
-                Active environment is bound to broker user{" "}
+                This account belongs to Kite user{" "}
                 <span className="font-mono text-primary">{selectedEnvironment.broker_user_id}</span>.
-                Algo-worker tokens with <span className="font-mono text-primary">live</span> mode resolve
-                to this user for live order routing.
+                Access tokens for real money use this user.
               </p>
             </div>
           )}

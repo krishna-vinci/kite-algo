@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paper monthly NIFTYBEES purchase",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["units_per_month"],
+  "properties": {
+    "units_per_month": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Number of NIFTYBEES units to add to this strategy's existing paper holding each month."
+    }
+  }
+}

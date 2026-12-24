@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -190,3 +191,45 @@ def test_canonical_entry_full_fill_enqueues_place_stoploss_and_target():
     assert events[0]["event_kind"] == "execution"
     assert events[0]["event_source"] == "bracket_runtime"
     assert events[0]["related_resource_type"] == "bracket_intent"
+
+
+@pytest.mark.asyncio
+async def test_queued_bracket_rechecks_position_sibling_and_cancellation(monkeypatch):
+    from types import SimpleNamespace
+    from backend.broker_api.orders.models import PlaceOrderRequest
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    monkeypatch.setattr("backend.broker_api.orders.exit_preflight.peer_quantity", lambda *args, **kwargs: 0)
+    store, factory = _sqlite_store()
+    scope = dict(strategy_run_id="worker", account_id="kite:A", bracket_intent_id="brk")
+    with factory.begin() as db:
+        store.create_bracket_intent(db, **scope, config={
+            "entry": {"broker_order_id": "entry"}, "target": {}, "stoploss": {"broker_order_id": "stop"},
+        })
+        store.update_bracket_status(db, bracket_intent_id="brk", status="arming_exits")
+    key = dict(exchange="NSE", tradingsymbol="ITC", product="MIS")
+    req = PlaceOrderRequest(**key, transaction_type="SELL", quantity=4, variety="regular", order_type="LIMIT", price=120)
+    entry = dict(**key, transaction_type="BUY", status="COMPLETE", order_id="entry", instrument_token=42, filled_quantity=4)
+    stop = dict(**key, transaction_type="SELL", status="TRIGGER PENDING", order_id="stop", instrument_token=42, filled_quantity=0)
+    position = dict(**key, instrument_token=42, quantity=4, day_buy_quantity=4, day_sell_quantity=0)
+    kite = SimpleNamespace(orders=lambda: [entry, stop], positions=lambda: {"net": [position]})
+
+    async def check():
+        await store.check_exit_at_handoff(kite, req, **scope, action_type="place_target")
+
+    await check()
+    kite.orders = lambda: [entry]
+    with pytest.raises(OrderNotSent, match="BRACKET_EXIT_CHANGED"):
+        await check()
+    kite.orders = lambda: [entry, stop]
+    stop["filled_quantity"] = 1
+    with pytest.raises(OrderNotSent, match="BRACKET_EXIT_CHANGED"):
+        await check()
+    stop["filled_quantity"] = 0
+    position.update(quantity=0, day_sell_quantity=4)
+    with pytest.raises(OrderNotSent, match="Kite shows less"):
+        await check()
+    with factory.begin() as db:
+        store.update_bracket_status(db, bracket_intent_id="brk", status="cancelling")
+    with pytest.raises(OrderNotSent, match="BRACKET_EXIT_CANCELLED"):
+        await check()

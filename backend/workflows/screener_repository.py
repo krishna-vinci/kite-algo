@@ -333,26 +333,6 @@ class ScreenerRunRepository:
         finally:
             session.close()
 
-    def refresh_lease(self, run_id: str, lease_owner: str, lease_ttl_s: float, *, now=None) -> bool:
-        timestamp = now or _utcnow()
-        session = self._sessions()
-        try:
-            result = session.execute(
-                update(ScreenerRun)
-                .where(
-                    ScreenerRun.id == run_id,
-                    ScreenerRun.lease_owner == lease_owner,
-                    ScreenerRun.status == "running",
-                )
-                .values(
-                    lease_expires_at=timestamp + timedelta(seconds=float(lease_ttl_s)),
-                    updated_at=timestamp,
-                )
-            )
-            session.commit()
-            return result.rowcount == 1
-        finally:
-            session.close()
 
     # -- finalization (atomic publication) ---------------------------------
 
@@ -530,37 +510,7 @@ class ScreenerRunRepository:
 
     # -- reads --------------------------------------------------------------
 
-    def latest_complete_run(self, owner_id: str, workflow_id: str) -> Optional[ScreenerRun]:
-        session = self._sessions()
-        try:
-            return session.execute(
-                select(ScreenerRun)
-                .where(
-                    ScreenerRun.owner_id == owner_id,
-                    ScreenerRun.workflow_id == workflow_id,
-                    ScreenerRun.status.in_(("complete", "partial")),
-                )
-                .order_by(ScreenerRun.scheduled_for.desc())
-                .limit(1)
-            ).scalar_one_or_none()
-        finally:
-            session.close()
 
-    def latest_finalized_run(self, owner_id: str, workflow_id: str) -> Optional[ScreenerRun]:
-        session = self._sessions()
-        try:
-            return session.execute(
-                select(ScreenerRun)
-                .where(
-                    ScreenerRun.owner_id == owner_id,
-                    ScreenerRun.workflow_id == workflow_id,
-                    ScreenerRun.status != "running",
-                )
-                .order_by(ScreenerRun.scheduled_for.desc())
-                .limit(1)
-            ).scalar_one_or_none()
-        finally:
-            session.close()
 
     def run_members(self, run_id: str) -> List[ScreenerRunMember]:
         session = self._sessions()
@@ -1014,4 +964,3 @@ def list_workflow_events(
         )
     finally:
         session.close()
-

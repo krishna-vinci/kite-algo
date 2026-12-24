@@ -303,7 +303,7 @@ export function screenerDraftIssues(draft: ScreenerDraft): string[] {
   }
 
   if (draft.schedule.every === "1d" && !draft.schedule.at) {
-    issues.push("A daily scan needs a time — 'HH:MM' IST or 'session_close'.");
+    issues.push("A daily scan needs a time: 'HH:MM' IST or 'session_close'.");
   }
 
   const seen = new Set<string>();
@@ -379,7 +379,7 @@ export function documentToScreenerDraft(
   if (stages.length !== 1) {
     return {
       ok: false,
-      reason: `This screener has ${stages.length} stages; this editor models exactly one scan stage.`,
+      reason: `This screener has ${stages.length} steps; this editor handles exactly one scan step.`,
     };
   }
   const stage = stages[0] as Record<string, unknown>;
@@ -390,7 +390,7 @@ export function documentToScreenerDraft(
   if (stage.sequence || stage.breadth || stage.consecutive_bars || anyRaw.length || notRaw.length) {
     return {
       ok: false,
-      reason: "This scan stage uses advanced conditions the structured editor does not model.",
+      reason: "This scan step uses advanced conditions this editor cannot show.",
     };
   }
   if (Array.isArray(document.alerts) && document.alerts.length > 0) {

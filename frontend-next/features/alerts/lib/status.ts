@@ -60,14 +60,14 @@ export const LIFECYCLE_TONE: Record<LifecycleState, StatusTone> = {
  *
  * `stale === null` means nothing has ever been evaluated for this workflow: the
  * API explicitly reports null rather than false so this is rendered as
- * "not evaluated yet", never as "fresh".
+ * "not checked yet", never as "fresh".
  */
 export function deriveFreshness(freshness: AlertsFreshness | null | undefined): FreshnessView {
   if (!freshness) {
     return { state: "unknown", label: "unknown", tone: "neutral" };
   }
   if (freshness.stale === null || freshness.stale === undefined) {
-    return { state: "no_data", label: "not evaluated yet", tone: "neutral" };
+    return { state: "no_data", label: "not checked yet", tone: "neutral" };
   }
   if (freshness.stale) {
     return {

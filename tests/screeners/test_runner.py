@@ -260,3 +260,52 @@ def test_bucket_gate_never_active_returns_none():
         86400, "session_close", now, session_gate=lambda at: (False, "x")
     )
     assert bucket is None
+
+
+def test_saved_strength_scan_uses_completed_weeks_and_volume():
+    from sdk.python.examples.ranked_scan import strength_scan
+
+    class History:
+        def recent_bars(self, key, timeframe, limit):
+            bars = [_Bar(T0 - timedelta(days=i), 100 - i, 100) for i in range(30, 0, -1)]
+            bars += [_Bar(T0, 120, 500 if key != "quiet" else 100)]
+            forming = _Bar(T0 + timedelta(hours=1), 1, 1)
+            forming.final = False
+            return bars[-2:] if key == "cold" else bars + [forming]
+
+    scan = strength_scan("my-list")
+    daily = _evaluate(_screener_doc(), History(), ["strong"], as_of=T0)
+    assert "weekly_close_dates" not in daily["data_freshness"]
+    assert "weekly_change_pct" not in daily["members"][0].values
+    outcome = _evaluate(scan, History(), ["strong", "quiet", "cold"], as_of=T0 + timedelta(hours=1))
+    strong, quiet, cold = outcome["members"]
+    assert strong.passed and strong.rank == 1
+    assert strong.values["weekly_change_pct"] == pytest.approx(100 * (97 / 90 - 1))
+    assert strong.values["close"] == 120
+    assert not quiet.passed and quiet.exclusion_reason == "condition_filter"
+    assert cold.matched is None
+    assert outcome["status"] == "partial"
+
+
+def test_rotation_binds_full_pool_including_filtered_members_and_requires_quality():
+    import json
+    from pathlib import Path
+    from examples.hosted_platform.autonomy import monthly_rotation
+
+    scan = json.loads(Path(monthly_rotation.__file__).with_suffix(".scan.json").read_text())
+    members = ["NSE:C", "NSE:A", "NSE:B"]
+
+    class History:
+        def recent_bars(self, key, timeframe, limit):
+            return [_Bar(T0 - timedelta(days=i), 100 - i * (2 if key == "NSE:B" else 1), 100)
+                    for i in reversed(range(18))]
+
+    context = {k: {"fundamentals.latest_roce_pct": 10 if k == "NSE:C" else 18} for k in members}
+    outcome = _evaluate(scan, History(), members, as_of=T0, context=context)
+    assert outcome["status"] == "complete"
+    assert [row.rank for row in outcome["members"]] == [None, 2, 1]
+    assert outcome["data_freshness"]["input_members_sha256"] == monthly_rotation._digest(sorted(members))
+    del context["NSE:C"]
+    partial = _evaluate(scan, History(), members, as_of=T0, context=context)
+    assert partial["status"] == "partial"
+    assert "input_members_sha256" not in partial["data_freshness"]

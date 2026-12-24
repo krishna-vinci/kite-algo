@@ -146,8 +146,16 @@ def test_group_finalize_without_session_is_unresolved_and_signals_nothing(tmp_pa
 
 
 @pytest.mark.skipif(os.getuid() != 0, reason="requires root to drop to a different uid/gid")
-def test_child_identity_reads_source_writes_scratch_cannot_alter_source(tmp_path):
+def test_child_identity_reads_source_writes_scratch_cannot_alter_source():
     """Real cross-UID check (root only): source read-only, state inaccessible."""
+    # Pytest's private parents block traversal by a second UID. Give just
+    # this disposable workspace the same traversal permissions as the runner.
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        os.chmod(root, 0o711)
+        _check_child_identity(Path(root))
+
+
+def _check_child_identity(tmp_path):
     supervisor_dir = tmp_path / "ws"
     source_dir = supervisor_dir / "source" / "j"
     attempts_dir = supervisor_dir / "attempts"
@@ -171,7 +179,7 @@ def test_child_identity_reads_source_writes_scratch_cannot_alter_source(tmp_path
         f"src = {str(source_file)!r}\n"
         f"scratch = {str(scratch)!r}\n"
         f"attempt = {str(attempts_dir / 'j.json')!r}\n"
-        "read_ok = open(src).read().strip() == 'hi'\n"
+        "read_ok = open(src).read().strip() == \"print('hi')\"\n"
         "write_ok = True\n"
         "try:\n"
         "    open(src, 'a').write('x')\n"
@@ -207,3 +215,152 @@ def test_child_identity_reads_source_writes_scratch_cannot_alter_source(tmp_path
     assert write_ok == 0      # source is not writable
     assert state_ok == 0      # supervisor attempt records are inaccessible
     assert scratch_ok == 1    # scratch is usable
+
+
+def test_opt_in_isolation_never_falls_back_to_plain_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "bwrap")
+    monkeypatch.delenv("HOSTED_SUPERVISOR_WORKER_SOCKET", raising=False)
+    with pytest.raises(ValueError, match="worker API socket"):
+        proc.spawn_child(
+            ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", "/source.py"],
+            env={}, cwd=str(tmp_path), log_path=str(tmp_path / "child.log"),
+        )
+    monkeypatch.delenv("HOSTED_SUPERVISOR_CHILD_ISOLATION")
+    with pytest.raises(ValueError, match="requires bwrap"):
+        proc.spawn_child(["unused"], env={}, cwd=str(tmp_path), log_path=str(tmp_path / "child.log"),
+                         require_isolation=True)
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "typo")
+    with pytest.raises(ValueError, match="isolation mode"):
+        _spawn("raise AssertionError", tmp_path)
+
+
+def test_only_packaged_gateway_gets_a_private_directory_bind(tmp_path, monkeypatch):
+    import socket
+    from backend.strategies import supervisor_isolation as isolation
+
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir(mode=0o750)
+    gateway = endpoint / "api.sock"
+    monkeypatch.setenv("HOSTED_SUPERVISOR_WORKER_SOCKET", str(gateway))
+    command = ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", __file__]
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(gateway))
+        args, _ = isolation.isolate(command, {}, tmp_path)
+        assert str(gateway) in args and str(endpoint) not in args
+        monkeypatch.setattr(isolation, "PACKAGED_GATEWAY", gateway)
+        endpoint.chmod(0o770)
+        with pytest.raises(ValueError, match="private socket directory"):
+            isolation.isolate(command, {}, tmp_path)
+        endpoint.chmod(0o750)
+        (endpoint / "private").touch()
+        with pytest.raises(ValueError, match="private socket directory"):
+            isolation.isolate(command, {}, tmp_path)
+
+
+@pytest.mark.skipif(os.getenv("HOSTED_ISOLATION_TEST") != "1", reason="requires Linux user namespaces, bwrap and socat")
+def test_isolated_child_only_sees_own_files_and_worker_gateway(tmp_path, monkeypatch):
+    import resource
+    import socket
+    import socketserver
+    import threading
+    from http.server import BaseHTTPRequestHandler
+    from backend.strategies import supervisor_isolation as isolation
+
+    # Synthetic host resources and private loopback only.
+    sibling = tmp_path / "sibling"
+    secret = tmp_path / "private"
+    for path in (sibling, secret):
+        path.write_text("fixture")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "link").symlink_to(secret)
+    sdk = tmp_path / "kite_algo_worker"
+    sdk.mkdir()
+    (sdk / "hosted.py").write_text("import runpy, sys\nrunpy.run_path(sys.argv[1])\n")
+    source = tmp_path / "job.py"
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir(mode=0o750)
+    gateway = endpoint / "api.sock"
+    replacement = tmp_path / "replacement.sock"
+    monkeypatch.setattr(isolation, "PACKAGED_GATEWAY", gateway)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            authorized = self.headers.get("Authorization") == "Bearer fixture"
+            if authorized and self.path == "/api/algo-workers/worker/health":
+                if self.server.server_address == str(gateway):
+                    replacement.replace(gateway)
+                    self.send_response_only(200)
+                else:
+                    self.send_response_only(204)
+            else:
+                self.send_response_only(403)
+            self.end_headers()
+
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "bwrap")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_WORKER_SOCKET", str(gateway))
+    monkeypatch.setenv("SYNTHETIC_SUPERVISOR_VALUE", "private")
+    with (socket.socket() as host, socketserver.UnixStreamServer(str(gateway), Handler) as server,
+          socketserver.UnixStreamServer(str(replacement), Handler) as successor):
+        host.bind(("127.0.0.1", 0))
+        host.listen()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        other = threading.Thread(target=successor.serve_forever, daemon=True)
+        other.start()
+        source.write_text(f"""
+import os, socket, urllib.request, urllib.error
+from pathlib import Path
+assert Path.cwd() == Path("/work")
+assert "SYNTHETIC_SUPERVISOR_VALUE" not in os.environ
+for path in ({str(sibling)!r}, {str(secret)!r}, "link"):
+    assert not Path(path).exists(), path
+try:
+    Path("/source.py").write_text("overwrite")
+except OSError:
+    pass
+else:
+    raise AssertionError("writable source")
+with socket.socket() as s:
+    s.settimeout(1)
+    assert s.connect_ex({host.getsockname()!r}) != 0
+base = os.environ["KITE_ALGO_BASE_URL"]
+def request(path):
+    req = urllib.request.Request(base + path, headers={{"Authorization": "Bearer fixture"}})
+    return urllib.request.urlopen(req, timeout=2)
+assert request("/api/algo-workers/worker/health").status == 200
+assert request("/api/algo-workers/worker/health").status == 204
+assert list(Path("/gateway").iterdir()) == [Path("/gateway/api.sock")]
+try:
+    Path("/gateway/extra").touch()
+except OSError:
+    pass
+else:
+    raise AssertionError("writable gateway")
+try:
+    request("/api/private")
+except urllib.error.HTTPError as exc:
+    assert exc.code == 403
+else:
+    raise AssertionError("unexpected route")
+Path("result").write_text("done")
+""")
+        try:
+            handle = proc.spawn_child(
+                ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", str(source)],
+                env={"PYTHONPATH": str(tmp_path)}, cwd=str(scratch), log_path=str(tmp_path / "child.log"),
+                # Tests share a busy login UID. Production uses a dedicated
+                # worker UID with the full per-UID process cap.
+                rlimits=[pair for pair in proc._default_rlimits() if pair[0] != resource.RLIMIT_NPROC],
+            )
+            try:
+                status = handle.wait(timeout=10)
+            finally:
+                handle.stop(1)
+            assert status == 0, Path(handle.log_path).read_text()
+            assert (scratch / "result").read_text() == "done"
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+            successor.shutdown()
+            other.join(timeout=2)

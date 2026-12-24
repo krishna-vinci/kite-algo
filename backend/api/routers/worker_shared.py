@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 import uuid
-from datetime import datetime
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, Request, WebSocket
@@ -12,15 +12,15 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository, WorkerToken, WORKER_RUN_STALE_ACTION_SECONDS, WORKER_SESSION_CLAIM_WITHOUT_HEARTBEAT_SECONDS
-from backend.api.schemas.worker import WorkerIntentRequest, WorkerRunCreateRequest, _parse_csv_int_values, _parse_csv_values
-from backend.api.services.market_data import WorkerMarketDataService
-from backend.api.services.safety import build_safety_fingerprint, build_signed_safety_token, option_run_status_blocks_trading, verify_signed_safety_token
+from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository, WorkerToken, WORKER_SESSION_CLAIM_WITHOUT_HEARTBEAT_SECONDS
+from backend.api.schemas.worker import WorkerRunCreateRequest, _parse_csv_int_values, _parse_csv_values
+from backend.api.services.hosted_attempt import is_hosted_template_id
+from backend.api.services.market_data import RedisCandleDataReader, WorkerMarketDataService
 from backend.algo_runtime.account_scope import parse_account_scope
-from backend.app.auth import require_app_user
 from backend.app.database import SessionLocal
 from backend.journaling.service import JournalService
-from backend.shared.serialization import _json_default, _json_dumps, _json_loads, _row_mapping, _to_float, _to_int, _utcnow, _hash_token, _query_int_param
+from backend.shared.serialization import _json_default, _to_float, _to_int, _utcnow, _hash_token, _query_int_param
+from backend.strategies.attribution import RunBindingFailed, RunBindingInput
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ __all__ = [
     "WORKER_SESSION_FRESHNESS_SECONDS",
     "create_worker_run_for_token",
     "require_active_worker_run_session",
+    "require_worker_read_action",
     "require_worker_token",
     "require_worker_ws_token",
     # Underscored symbols re-used by other worker routers
@@ -46,6 +47,8 @@ __all__ = [
     "_extract_ws_token",
     "_journal_service",
     "_live_broker_positions_for_attribution",
+    "_live_run_legs",
+    "_assert_not_frozen",
     "_load_live_kite_for_account",
     "_load_live_kite_for_worker_account_scope",
     "_market_data_service",
@@ -90,10 +93,23 @@ DEFAULT_WORKER_ACTIONS = {
     "market:read",
     "market:stream",
     "funds:read",
+    # NOTE: ``universes:read`` / ``universes:resolve`` are deliberately absent
+    # from this owner-issued allow-list. They are the **hosted child** universe
+    # lens (backend/strategies/service.py CHILD_UNIVERSE_ACTIONS, granted by the
+    # ``data`` capability). External tokens keep their established
+    # ``workflows:read``/``workflows:write`` universe contract unchanged, so no
+    # new authority appears on the external surface.
     "workflows:read",
     "workflows:write",
     "workflows:activate",
     "notifications:test",
+    # G5 proposal submission. Present in the allow-list so an owner MAY issue an
+    # external token that can submit proposals, but deliberately absent from the
+    # schema's default set (backend/api/schemas/worker.py), so no existing token
+    # silently gains proposal authority. Hosted children receive it only when
+    # their pinned capabilities grant ``trade`` (backend/strategies/service.py
+    # CHILD_ORDER_ACTIONS).
+    "proposals:submit",
     # Phase 4 F10 external producers. Present in the allow-list so a token CAN
     # be granted them, but deliberately absent from the schema's default set
     # (backend/api/schemas/worker.py), so no existing token silently gains
@@ -129,7 +145,6 @@ def _market_data_service(request: Any) -> WorkerMarketDataService:
         candle_reader = getattr(request.app.state, "algo_worker_candle_reader", None)
     if candle_reader is None:
         try:
-            from backend.algo_runtime.snapshot_builder import RedisCandleDataReader
             from backend.broker_api.market.candle_aggregator import INTERVAL_SECONDS
             from backend.broker_api.market.candle_storage import CandleStorage
             from backend.broker_api.core.redis_events import get_redis
@@ -144,6 +159,7 @@ def _market_data_service(request: Any) -> WorkerMarketDataService:
             candle_reader = None
     return WorkerMarketDataService(
         market_data_runtime=getattr(request.app.state, "market_data_runtime", None),
+        tick_source=getattr(request.app.state, "market_data_runtime", None),
         redis=getattr(getattr(request.app.state, "market_data_runtime", None), "redis", None),
         candle_reader=candle_reader,
     )
@@ -310,6 +326,25 @@ def _payload_matches_worker_run(payload: Dict[str, Any], strategy_run_id: str, r
 def _require_action(token: WorkerToken, action: str) -> None:
     if action not in set(token.allowed_actions):
         raise HTTPException(status_code=403, detail=f"Worker token is not allowed to perform '{action}'")
+
+
+async def require_worker_read_action(request: Request, token: WorkerToken, action: str) -> Optional[Any]:
+    """Guard a **read** route: action membership plus hosted attempt authority.
+
+    External worker tokens keep their established behaviour: the action is
+    checked and nothing else. A hosted child token (a token bound to a
+    ``strategy_jobs`` row) must additionally still be a *live* attempt — not
+    stopped, fenced, expired or revoked at the persisted ledger — which is
+    enforced in ``backend.api.services.hosted_attempt`` from persisted records,
+    never from a caller-supplied owner or run id.
+
+    Returns the persisted hosted job for a hosted child, ``None`` otherwise.
+    """
+    from backend.api.services.hosted_attempt import enforce_hosted_read_authority
+
+    _require_action(token, action)
+    return await enforce_hosted_read_authority(request, token)
+
 
 def _require_worker_gtt_action(token: WorkerToken, action: str) -> None:
     allowed = set(token.allowed_actions)
@@ -549,6 +584,62 @@ async def _live_broker_positions_for_attribution(
         )
     return exposure
 
+async def _assert_not_frozen(request: Any, *, account_id: str, orders: List[Dict[str, Any]]) -> None:
+    """Refuse exposure-increasing live orders on a frozen coordinate.
+
+    Freezing is per ``(account, exchange, tradingsymbol, product)`` and
+    asymmetric: a coordinate whose truth is reconciling admits risk-reducing
+    orders and refuses everything that would add exposure, with the named reason
+    ``RECONCILIATION_FREEZE``. A database without persisted reconciliation state
+    has nothing frozen, which is the pre-G4 behavior.
+    """
+    store = getattr(request.app.state, "account_truth_store", None)
+    if store is None or not orders:
+        return
+    from backend.strategies.account_truth import ALIGNED, coordinate_of, reconciliation_refusal
+
+    state = await asyncio.to_thread(store.reconciliation_state, account_id=account_id)
+    if not state:
+        return
+    nets = await asyncio.to_thread(store.broker_quantities, account_id=account_id)
+    for order in orders:
+        coordinate = coordinate_of(order)
+        entry = state.get(coordinate)
+        if not entry or str(entry.get("divergence_class")) == ALIGNED:
+            continue
+        refusal = reconciliation_refusal(
+            account_id=account_id,
+            coordinate=coordinate,
+            divergence_class=str(entry.get("divergence_class")),
+            side=str(order.get("transaction_type") or ""),
+            net_quantity=int(nets.get(coordinate, 0)),
+        )
+        if refusal is not None:
+            raise HTTPException(status_code=403, detail=refusal)
+
+
+async def _live_run_legs(request: Any, run: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Open legs for a run: the strategy book when bound, else run-scoped links.
+
+    Strategy flatness is measured on the strategy's own book, never on the
+    account net and never on a single run's links — a strategy's earlier run may
+    have opened the position this run must now size an exit for (R3 §10, D-5).
+    An unbound (legacy) run keeps today's run-scoped behavior exactly.
+    """
+    repo = _repo(request)
+    getter = getattr(repo, "get_strategy_book_for_run", None)
+    if getter is not None:
+        book = await getter(strategy_run_id=str(run.get("strategy_run_id") or ""))
+        if book is not None:
+            if not isinstance(book.get("legs"), list):
+                raise HTTPException(409, "LIVE_POSITION_EVIDENCE_UNAVAILABLE")
+            return list(book["legs"])
+    return await repo.list_live_strategy_open_legs(
+        strategy_run_id=str(run["strategy_run_id"]),
+        account_id=str(run.get("account_scope") or ""),
+    )
+
+
 async def _refresh_live_account_state(*, kite: Any, account_id: str, corr_id: str) -> Dict[str, Any]:
     from backend.broker_api.orders import order_event_runtime, realtime_positions_service
 
@@ -559,7 +650,7 @@ async def _refresh_live_account_state(*, kite: Any, account_id: str, corr_id: st
         raise HTTPException(status_code=503, detail=f"Unable to reconcile live broker positions before exit: {exc}") from exc
 
     try:
-        refresh_result["synced_dirty_orders"] = await order_event_runtime.sync_dirty_orders(kite, realtime_positions_service, batch_size=25)
+        refresh_result["synced_dirty_orders"] = await order_event_runtime.sync_dirty_orders(kite, realtime_positions_service, batch_size=25, account_id=account_id)
     except Exception as exc:
         refresh_result["sync_warning"] = str(exc)
     return refresh_result
@@ -637,12 +728,59 @@ def _validate_decision_related_ref(
     )
 
 
+async def _resolve_grant_binding(
+    request: Any,
+    token: WorkerToken,
+    payload: WorkerRunCreateRequest,
+    *,
+    strategy_run_id: str,
+) -> Optional[RunBindingInput]:
+    """Resolve an external run's binding from the token's persisted grants.
+
+    A worker token is a credential, not a strategy owner: it can only act for a
+    strategy an owner has granted it, on the strategy's own account. No grant and
+    no explicit selection is the explicit legacy-compatibility path (``None``) —
+    never a heuristic guess.
+    """
+    selected = str(getattr(payload, "strategy_id", None) or "").strip()
+    grants = await _repo(request).active_grants(
+        token_id=token.token_id, account_id=payload.account_scope
+    )
+    if selected:
+        grant = next((item for item in grants if item["strategy_id"] == selected), None)
+        if grant is None:
+            # Refused *before* any run is created, so a selection can never leave
+            # an orphan run behind.
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "rejection_reason": "STRATEGY_NOT_GRANTED",
+                    "strategy_id": selected,
+                    "strategy_run_id": strategy_run_id,
+                },
+            )
+    elif len(grants) == 1:
+        grant = grants[0]
+    else:
+        return None
+
+    return RunBindingInput(
+        strategy_id=str(grant["strategy_id"]),
+        owner_id=str(grant["owner_id"]),
+        account_id=str(grant["account_scope"]),
+        execution_environment=payload.execution_mode,
+        bound_by=f"worker:{token.token_id}",
+        binding_source="external_run_create",
+    )
+
+
 async def create_worker_run_for_token(
     request: Request,
     token: WorkerToken,
     payload: WorkerRunCreateRequest,
     *,
     strategy_run_id: Optional[str] = None,
+    binding: Optional[RunBindingInput] = None,
 ) -> Dict[str, Any]:
     """Create a worker run bound to ``token``.
 
@@ -652,6 +790,11 @@ async def create_worker_run_for_token(
     run. It is deliberately NOT a bare INSERT: callers must already hold a token
     that scopes the account/template/mode, and this function re-validates all of
     them.
+
+    Strategy identity is resolved **server-side only**: a hosted run binds from
+    its persisted job (the descriptor the supervisor derived), an external run
+    binds only from an owner-issued token grant, and a run with neither is
+    explicitly legacy/unattributed. Payload metadata is never identity.
     """
     _require_v1_mode(payload.execution_mode)
     try:
@@ -688,6 +831,28 @@ async def create_worker_run_for_token(
         payload = payload.model_copy(update={"runtime_state": runtime_state})
 
     strategy_run_id = strategy_run_id or payload.strategy_run_id or f"run_{uuid.uuid4().hex}"
+
+    hosted_run = is_hosted_template_id(payload.template_id)
+    if hosted_run:
+        if binding is None:
+            # A hosted run must always bind. Reaching here means the supervisor
+            # did not derive a descriptor from the persisted job — a server-side
+            # invariant violation, never a silent legacy run.
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "rejection_reason": "HOSTED_RUN_BINDING_FAILED",
+                    "strategy_run_id": strategy_run_id,
+                    "message": "hosted runs must bind from their persisted job",
+                },
+            )
+    elif binding is None:
+        binding = await _resolve_grant_binding(request, token, payload, strategy_run_id=strategy_run_id)
+
+    if binding is not None:
+        # The environment is the run's own server-validated execution mode: a
+        # caller cannot move a run into another book by claiming one.
+        binding = replace(binding, execution_environment=payload.execution_mode)
 
     metadata = dict(payload.metadata or {})
     runtime_state = dict(payload.runtime_state or {})
@@ -739,7 +904,29 @@ async def create_worker_run_for_token(
         )
 
     try:
-        return await _repo(request).create_run(token, payload, strategy_run_id=strategy_run_id)
+        created = await _repo(request).create_run_with_binding(
+            token, payload, strategy_run_id=strategy_run_id, binding=binding
+        )
+    except RunBindingFailed as exc:
+        logger.warning(
+            "algo_worker_run_binding_failed",
+            extra={
+                "strategy_run_id": strategy_run_id,
+                "account_scope": payload.account_scope,
+                "execution_mode": payload.execution_mode,
+                "template_id": payload.template_id,
+                "hosted": hosted_run,
+            },
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "rejection_reason": (
+                    "HOSTED_RUN_BINDING_FAILED" if hosted_run else "RUN_BINDING_FAILED"
+                ),
+                "strategy_run_id": strategy_run_id,
+            },
+        ) from exc
     except IntegrityError as exc:
         logger.warning(
             "algo_worker_run_create_conflict",
@@ -762,3 +949,16 @@ async def create_worker_run_for_token(
             },
         )
         raise HTTPException(status_code=503, detail="Worker run persistence unavailable") from exc
+
+    # Attribution is reported explicitly, so a caller can tell a bound run from
+    # the legacy/unattributed compatibility path without inferring it.
+    attribution: Any = (
+        {
+            "strategy_id": binding.strategy_id,
+            "execution_environment": binding.execution_environment,
+            "binding_source": binding.binding_source,
+        }
+        if binding is not None
+        else "legacy_unattributed"
+    )
+    return {**dict(created), "strategy_attribution": attribution}

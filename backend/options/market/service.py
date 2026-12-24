@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime
 from typing import Any, Mapping, Sequence
 
@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from .analytics import compute_bounded_max_pain, compute_put_call_ratio
 from .expiry_selectors import ExpirySelectorError, resolve_expiry_selector
+from .freshness import OPTION_CHAIN_MAX_AGE_SECONDS, OPTION_CHAIN_STALE, _finite
 from .greeks import build_greeks_view
 from .models import ResolvedOptionContract
 from .selection import resolve_delta_contract, resolve_offset_contract
@@ -41,8 +42,18 @@ class OptionsMarketService:
             "updated_at": self._iso_str(snapshot.get("updated_at")),
         }
 
-    def get_chain(self, underlying: str, expiry: str | None) -> dict[str, Any]:
+    def get_chain(
+        self, underlying: str, expiry: str | None, *, require_live_spot: bool = False
+    ) -> dict[str, Any]:
         normalized, snapshot = self._session_snapshot(underlying)
+        if require_live_spot:
+            health = snapshot.get("health") or {}
+            age = _finite(health.get("spot_age_sec"))
+            if health.get("spot_live") is not True or age is None or not 0 <= age <= OPTION_CHAIN_MAX_AGE_SECONDS:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": OPTION_CHAIN_STALE, "message": f"No fresh spot quote for {normalized}."},
+                )
         selected_expiry, expiry_data = self._resolve_expiry_data(snapshot, expiry)
         chain_rows = self._normalized_chain_rows(expiry_data)
         payload = {
@@ -150,6 +161,19 @@ class OptionsMarketService:
                     },
                 )
 
+            leg_lot_size: int | None = None
+            if leg.get("lot_size") is not None:
+                leg_lot_size = self._int_or_default(leg.get("lot_size"), 0)
+                if leg_lot_size <= 0:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "code": "OPTION_SELECTION_INVALID_LEG",
+                            "message": f"Leg at index {index} has an invalid lot_size: {leg.get('lot_size')}",
+                        },
+                    )
+            resolver_lot_size = leg_lot_size if leg_lot_size is not None else 1
+
             contracts = by_type[option_type]
             delta_target = leg.get("delta_target") if leg.get("delta_target") is not None else leg.get("target_delta")
             if delta_target is not None:
@@ -160,7 +184,7 @@ class OptionsMarketService:
                         option_type=option_type,
                         delta_target=float(delta_target),
                         contracts_by_strike=contracts,
-                        lot_size=self._int_or_default(leg.get("lot_size"), 1),
+                        lot_size=resolver_lot_size,
                         tick_size=self._float_or_default(leg.get("tick_size"), 0.05),
                     )
                 except ValueError as exc:
@@ -207,7 +231,7 @@ class OptionsMarketService:
                         available_strikes=available_strikes,
                         tradingsymbol_by_strike={k: str(v.get("tsym") or "") for k, v in contracts.items()},
                         instrument_token_by_strike={k: v.get("token") for k, v in contracts.items()},
-                        lot_size=self._int_or_default(leg.get("lot_size"), 1),
+                        lot_size=resolver_lot_size,
                         tick_size=self._float_or_default(leg.get("tick_size"), 0.05),
                         ltp_by_strike={k: self._float_or_default(v.get("ltp"), 0.0) for k, v in contracts.items()},
                     )
@@ -228,6 +252,24 @@ class OptionsMarketService:
                         "message": f"Leg at index {index} must include strike, offset, delta_target, or target_delta",
                     },
                 )
+
+            resolved_lot_size = leg_lot_size
+            if resolved_lot_size is None:
+                resolved_lot_size = self._contract_lot_size(contracts, resolved_contract.strike)
+                if resolved_lot_size is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "code": "OPTION_SELECTION_LOT_SIZE_UNAVAILABLE",
+                            "message": (
+                                f"Lot size is unavailable for {resolved_contract.tradingsymbol} "
+                                f"({option_type} strike {resolved_contract.strike})"
+                            ),
+                            "leg_index": index,
+                        },
+                    )
+            if resolved_contract.lot_size != resolved_lot_size:
+                resolved_contract = replace(resolved_contract, lot_size=resolved_lot_size)
 
             resolved.append(self._resolved_contract_to_dict(resolved_contract))
 
@@ -263,6 +305,7 @@ class OptionsMarketService:
 
     def _session_snapshot(self, underlying: str) -> tuple[str, Mapping[str, Any]]:
         normalized = self._normalize_underlying(underlying)
+        self._read_underlying = normalized
         snapshot = self.manager.get_snapshot(normalized)
         if not snapshot:
             raise HTTPException(
@@ -320,6 +363,9 @@ class OptionsMarketService:
             per_expiry = {}
 
         key = selected_expiry.isoformat()
+        touch = getattr(self.manager, "note_expiry_read", None)
+        if callable(touch) and getattr(self, "_read_underlying", None):
+            touch(self._read_underlying, key)  # REST-tier expiries refresh only while read
         expiry_data = per_expiry.get(key)
         if expiry_data is None:
             for existing_key, value in per_expiry.items():
@@ -364,15 +410,21 @@ class OptionsMarketService:
         return {
             "token": payload.get("token") or payload.get("instrument_token"),
             "tsym": payload.get("tsym") or payload.get("tradingsymbol"),
+            "lot_size": payload.get("lot_size"),
             "ltp": payload.get("ltp"),
             "iv": payload.get("iv"),
+            "iv_source": payload.get("iv_source"),
+            "stale_age_sec": payload.get("stale_age_sec"),
             "oi": payload.get("oi"),
+            "book": payload.get("book"),
             "delta": payload.get("delta"),
             "gamma": payload.get("gamma"),
             "theta": payload.get("theta"),
             "vega": payload.get("vega"),
             "rho": payload.get("rho"),
             "updated_at": self._iso_str(payload.get("updated_at")),
+            "source": payload.get("source"),
+            "age_sec": payload.get("age_sec"),
         }
 
     def _contract_maps(self, rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[float, Mapping[str, Any]]]:
@@ -389,6 +441,19 @@ class OptionsMarketService:
             if isinstance(pe, Mapping) and pe.get("tsym") and pe.get("token") is not None:
                 by_type["PE"][strike_key] = pe
         return by_type
+
+    def _contract_lot_size(
+        self, contracts: Mapping[float, Mapping[str, Any]], strike: float
+    ) -> int | None:
+        """Return the resolved contract's lot size, or None when unavailable."""
+        payload = contracts.get(float(strike))
+        if not isinstance(payload, Mapping):
+            return None
+        try:
+            lot_size = int(payload.get("lot_size"))
+        except (TypeError, ValueError):
+            return None
+        return lot_size if lot_size > 0 else None
 
     def _resolve_exact_strike_contract(
         self,

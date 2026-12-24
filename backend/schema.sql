@@ -181,9 +181,6 @@ CREATE INDEX IF NOT EXISTS idx_instrument_catalog_derivative
   ON public.instrument_catalog_records (underlying, option_type, expiry, strike);
 CREATE INDEX IF NOT EXISTS idx_instrument_catalog_current_generation
   ON public.instrument_catalog_records (current_generation_id);
-CREATE INDEX IF NOT EXISTS idx_instrument_mapping_current_token
-  ON public.instrument_broker_mappings (broker, broker_token)
-  WHERE is_current;
 CREATE INDEX IF NOT EXISTS idx_instrument_staging_generation_exchange
   ON public.instrument_catalog_staging (generation_id, source_exchange);
 CREATE INDEX IF NOT EXISTS idx_instrument_staging_identity
@@ -670,6 +667,7 @@ CREATE TABLE IF NOT EXISTS public.account_positions (
   realized_pnl NUMERIC(18,6) NOT NULL DEFAULT 0,
   last_price NUMERIC(18,6),
   close_price NUMERIC(18,6),
+  m2m NUMERIC(18,6),
   last_trade_price NUMERIC(18,6),
   last_trade_at TIMESTAMPTZ,
   last_reconciled_at TIMESTAMPTZ,
@@ -2295,22 +2293,43 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategies (
     max_duration_s INTEGER NOT NULL,
     progress_deadline_s INTEGER NOT NULL,
     stale_exit_policy TEXT NOT NULL,
+    authorization_mode TEXT NOT NULL DEFAULT 'approval_based',
     status TEXT NOT NULL DEFAULT 'active',
+    archived_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_hosted_strategies_owner_name UNIQUE (owner_id, name),
     CONSTRAINT uq_hosted_strategies_template UNIQUE (template_id),
     CONSTRAINT uq_hosted_strategies_id_owner UNIQUE (id, owner_id),
     CONSTRAINT ck_hosted_strategies_template_id CHECK (template_id = 'hosted:' || id),
-    CONSTRAINT ck_hosted_strategies_execution_mode CHECK (default_execution_mode IN ('paper', 'dry_run')),
+    CONSTRAINT ck_hosted_strategies_execution_mode CHECK (default_execution_mode IN ('paper', 'dry_run', 'live')),
     CONSTRAINT ck_hosted_strategies_job_kind CHECK (default_job_kind IN ('continuous', 'finite')),
     CONSTRAINT ck_hosted_strategies_max_duration CHECK (max_duration_s > 0),
     CONSTRAINT ck_hosted_strategies_progress_deadline CHECK (progress_deadline_s > 0),
     CONSTRAINT ck_hosted_strategies_stale_policy CHECK (stale_exit_policy IN ('none', 'exit_on_worker_stale')),
-    CONSTRAINT ck_hosted_strategies_status CHECK (status IN ('active', 'disabled'))
+    CONSTRAINT ck_hosted_strategies_authorization_mode
+        CHECK (authorization_mode IN ('approval_based', 'autonomous')),
+    CONSTRAINT ck_hosted_strategies_status CHECK (status IN ('active', 'disabled')),
+    CONSTRAINT ck_hosted_strategies_archived_disabled
+        CHECK (archived_at IS NULL OR status = 'disabled')
 );
 CREATE INDEX IF NOT EXISTS idx_hosted_strategies_owner
     ON public.hosted_strategies (owner_id);
+
+ALTER TABLE public.hosted_strategies ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'public.hosted_strategies'::regclass
+          AND conname = 'ck_hosted_strategies_archived_disabled'
+    ) THEN
+        ALTER TABLE public.hosted_strategies
+            ADD CONSTRAINT ck_hosted_strategies_archived_disabled
+            CHECK (archived_at IS NULL OR status = 'disabled');
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS public.hosted_strategy_versions (
     id TEXT PRIMARY KEY,
@@ -2320,6 +2339,7 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategy_versions (
     source_sha256 TEXT NOT NULL,
     parameters_schema JSONB NOT NULL DEFAULT '{}'::jsonb,
     capabilities_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    risk_policy JSONB,
     created_by TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_hosted_strategy_versions_number UNIQUE (strategy_id, version),
@@ -2344,7 +2364,13 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategy_schedules (
     progress_deadline_s INTEGER NOT NULL,
     schedule_kind TEXT NOT NULL,
     at_time TEXT NOT NULL,
+    interval_minutes INTEGER,
+    start_offset_min INTEGER,
+    stop_offset_min INTEGER,
+    exchange TEXT,
     weekday INTEGER,
+    day_of_month INTEGER,
+    calendar_dates JSONB,
     timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
     window_end TEXT,
     squareoff_at TEXT,
@@ -2359,9 +2385,17 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategy_schedules (
     CONSTRAINT fk_hosted_strategy_schedules_version_strategy
         FOREIGN KEY (version_id, strategy_id)
         REFERENCES public.hosted_strategy_versions (id, strategy_id) ON DELETE RESTRICT,
-    CONSTRAINT ck_hosted_strategy_schedules_execution_mode CHECK (execution_mode IN ('paper', 'dry_run')),
+    CONSTRAINT ck_hosted_strategy_schedules_execution_mode CHECK (execution_mode IN ('paper', 'dry_run', 'live')),
     CONSTRAINT ck_hosted_strategy_schedules_job_kind CHECK (job_kind IN ('continuous', 'finite')),
-    CONSTRAINT ck_hosted_strategy_schedules_kind CHECK (schedule_kind IN ('daily', 'weekly')),
+    CONSTRAINT ck_hosted_strategy_schedules_kind
+        CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session', 'interval')),
+    CONSTRAINT ck_hosted_strategy_schedules_exchange CHECK (exchange IS NULL OR exchange IN ('NSE', 'BSE', 'NFO', 'BFO', 'MCX')),
+    CONSTRAINT ck_hosted_strategy_schedules_non_session_exchange
+        CHECK (schedule_kind IN ('market_session', 'interval') OR exchange IS NULL),
+    CONSTRAINT ck_hosted_strategy_schedules_interval
+        CHECK ((schedule_kind <> 'interval' AND interval_minutes IS NULL) OR
+            (schedule_kind = 'interval' AND interval_minutes IS NOT NULL AND interval_minutes >= 1
+            AND job_kind = 'finite' AND window_end IS NOT NULL AND window_end >= at_time)),
     CONSTRAINT ck_hosted_strategy_schedules_weekday CHECK (weekday IS NULL OR (weekday >= 0 AND weekday <= 6)),
     CONSTRAINT ck_hosted_strategy_schedules_weekly_weekday CHECK (schedule_kind <> 'weekly' OR weekday IS NOT NULL),
     CONSTRAINT ck_hosted_strategy_schedules_max_duration CHECK (max_duration_s > 0),
@@ -2399,6 +2433,8 @@ CREATE TABLE IF NOT EXISTS public.strategy_jobs (
     process_cleanup_state TEXT,
     process_cleanup_at TIMESTAMPTZ,
     process_cleanup_actor TEXT,
+    completion_state TEXT,
+    completion_at TIMESTAMPTZ,
     stop_requested_at TIMESTAMPTZ,
     stop_requested_by TEXT,
     logs_discarded BOOLEAN NOT NULL DEFAULT false,
@@ -2415,7 +2451,7 @@ CREATE TABLE IF NOT EXISTS public.strategy_jobs (
         FOREIGN KEY (version_id, strategy_id)
         REFERENCES public.hosted_strategy_versions (id, strategy_id) ON DELETE RESTRICT,
     CONSTRAINT ck_strategy_jobs_job_kind CHECK (job_kind IN ('continuous', 'finite')),
-    CONSTRAINT ck_strategy_jobs_execution_mode CHECK (execution_mode IN ('paper', 'dry_run')),
+    CONSTRAINT ck_strategy_jobs_execution_mode CHECK (execution_mode IN ('paper', 'dry_run', 'live')),
     CONSTRAINT ck_strategy_jobs_desired_state CHECK (desired_state IN ('started', 'paused', 'stopped')),
     CONSTRAINT ck_strategy_jobs_attempt CHECK (attempt > 0),
     CONSTRAINT ck_strategy_jobs_lease_epoch CHECK (lease_epoch >= 0),
@@ -2426,6 +2462,9 @@ CREATE TABLE IF NOT EXISTS public.strategy_jobs (
     ),
     CONSTRAINT ck_strategy_jobs_process_cleanup_state CHECK (
         process_cleanup_state IS NULL OR process_cleanup_state IN ('confirmed', 'unresolved')
+    ),
+    CONSTRAINT ck_strategy_jobs_completion_state CHECK (
+        completion_state IS NULL OR completion_state IN ('exited', 'stop_requested', 'timeout')
     )
 );
 CREATE INDEX IF NOT EXISTS idx_strategy_jobs_lease
@@ -2445,7 +2484,7 @@ CREATE TABLE IF NOT EXISTS public.strategy_job_reconciliations (
     evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     actor_id TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT ck_strategy_job_reconciliations_outcome CHECK (outcome IN ('reconciled', 'blocked')),
+    CONSTRAINT ck_strategy_job_reconciliations_outcome CHECK (outcome IN ('reconciled', 'blocked', 'continuation', 'option_run_repair', 'owner_action')),
     CONSTRAINT ck_strategy_job_reconciliations_attempt CHECK (attempt > 0)
 );
 CREATE INDEX IF NOT EXISTS idx_strategy_job_reconciliations_job
@@ -2463,3 +2502,2096 @@ CREATE TABLE IF NOT EXISTS public.strategy_job_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_strategy_job_logs_job
     ON public.strategy_job_logs (job_id, attempt, seq);
+
+-- =========================================
+-- Durable strategy attribution (G1)
+-- =========================================
+-- Canonical strategy identity plus two compute adapters (hosted, external).
+-- Mirrors alembic revision 20260917_000025. Bindings are trigger-immutable and
+-- ON DELETE RESTRICT in both directions, so attribution history outlives
+-- operational run rows and deleting a strategy with history is refused.
+
+CREATE TABLE IF NOT EXISTS public.strategies (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    account_scope TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    journal_template_id UUID REFERENCES public.journal_strategy_templates(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_strategies_owner_name UNIQUE (owner_id, name),
+    -- Composite targets for database-enforced integrity: bindings reference
+    -- (id, owner_id, account_scope); projection and state reference
+    -- (id, account_scope) for account agreement.
+    CONSTRAINT uq_strategies_id_owner_account UNIQUE (id, owner_id, account_scope),
+    CONSTRAINT uq_strategies_id_account UNIQUE (id, account_scope),
+    CONSTRAINT ck_strategies_status CHECK (status IN ('active', 'disabled', 'archived'))
+);
+
+-- Backfill: canonical row per hosted strategy, SAME id (IDs preserved).
+INSERT INTO public.strategies (id, owner_id, name, account_scope, status)
+SELECT hs.id, hs.owner_id, hs.name, hs.default_account_scope,
+       CASE hs.status WHEN 'disabled' THEN 'disabled' ELSE 'active' END
+FROM public.hosted_strategies hs
+ON CONFLICT (id) DO NOTHING;
+
+-- Hosted adapter now references the canonical strategy INCLUDING owner and
+-- account, so hosted identity cannot drift from canonical identity.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_hosted_strategies_canonical'
+    ) THEN
+        ALTER TABLE public.hosted_strategies
+            ADD CONSTRAINT fk_hosted_strategies_canonical
+            FOREIGN KEY (id, owner_id, default_account_scope)
+            REFERENCES public.strategies (id, owner_id, account_scope)
+            ON DELETE RESTRICT;
+    END IF;
+END $$;
+
+-- Composite FK target for binding environment integrity: a binding's
+-- execution_environment must equal the run's persisted execution_mode.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'uq_algo_worker_runs_id_mode'
+    ) THEN
+        ALTER TABLE public.algo_worker_runs
+            ADD CONSTRAINT uq_algo_worker_runs_id_mode
+            UNIQUE (strategy_run_id, execution_mode);
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS public.external_strategy_adapters (
+    id TEXT PRIMARY KEY,
+    strategy_id TEXT NOT NULL REFERENCES public.strategies(id) ON DELETE RESTRICT,
+    status TEXT NOT NULL DEFAULT 'active',
+    config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_external_adapters_status CHECK (status IN ('active', 'disabled'))
+);
+CREATE INDEX IF NOT EXISTS idx_external_adapters_strategy
+    ON public.external_strategy_adapters (strategy_id);
+
+CREATE TABLE IF NOT EXISTS public.worker_token_strategy_grants (
+    token_id TEXT NOT NULL REFERENCES public.algo_worker_tokens(token_id) ON DELETE CASCADE,
+    strategy_id TEXT NOT NULL REFERENCES public.strategies(id) ON DELETE RESTRICT,
+    granted_by TEXT NOT NULL,
+    granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at TIMESTAMPTZ,
+    PRIMARY KEY (token_id, strategy_id)
+);
+CREATE INDEX IF NOT EXISTS idx_grants_strategy
+    ON public.worker_token_strategy_grants (strategy_id);
+
+CREATE TABLE IF NOT EXISTS public.strategy_run_bindings (
+    strategy_run_id TEXT PRIMARY KEY,
+    strategy_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    bound_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    bound_by TEXT NOT NULL,
+    binding_source TEXT NOT NULL,
+    CONSTRAINT ck_binding_source CHECK (
+        binding_source IN ('hosted_job', 'external_run_create', 'audited_mapping', 'legacy_compat')
+    ),
+    CONSTRAINT ck_binding_environment CHECK (execution_environment IN ('live', 'paper', 'dry_run')),
+    -- Owner/account integrity: the binding's owner and account must equal the
+    -- canonical strategy's (composite FK — mismatch is impossible).
+    CONSTRAINT fk_strategy_run_bindings_canonical
+        FOREIGN KEY (strategy_id, owner_id, account_id)
+        REFERENCES public.strategies (id, owner_id, account_scope) ON DELETE RESTRICT,
+    -- Environment integrity: the binding's environment must equal the run's
+    -- persisted execution_mode (composite FK).
+    CONSTRAINT fk_strategy_run_bindings_run_mode
+        FOREIGN KEY (strategy_run_id, execution_environment)
+        REFERENCES public.algo_worker_runs (strategy_run_id, execution_mode) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_strategy_run_bindings_strategy
+    ON public.strategy_run_bindings (strategy_id);
+CREATE INDEX IF NOT EXISTS idx_strategy_run_bindings_account_env
+    ON public.strategy_run_bindings (account_id, strategy_id, execution_environment);
+
+-- Database-enforced immutability: INSERT-only. Audited legacy mapping adds NEW
+-- rows; a mistaken binding requires the dedicated ownership-transfer protocol
+-- (outside G1) which will itself append, never mutate.
+CREATE OR REPLACE FUNCTION forbid_strategy_run_binding_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_run_bindings are immutable (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_run_bindings_immutable ON public.strategy_run_bindings;
+CREATE TRIGGER trg_strategy_run_bindings_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_run_bindings
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_run_binding_mutation();
+
+CREATE TABLE IF NOT EXISTS public.strategy_position_projection (
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    identity_kind TEXT NOT NULL,
+    identity_key TEXT NOT NULL,
+    product TEXT NOT NULL,
+    canonical_instrument_id UUID,
+    instrument_token BIGINT NOT NULL,
+    exchange TEXT NOT NULL,
+    tradingsymbol TEXT NOT NULL,
+    net_quantity INTEGER NOT NULL,
+    unresolved_reason TEXT,
+    projection_version BIGINT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, strategy_id, execution_environment, identity_kind, identity_key, product),
+    CONSTRAINT ck_spp_environment CHECK (execution_environment IN ('live', 'paper', 'dry_run')),
+    CONSTRAINT ck_spp_identity_kind CHECK (identity_kind IN ('canonical', 'raw')),
+    CONSTRAINT ck_spp_identity_consistency CHECK (
+        (identity_kind = 'canonical' AND canonical_instrument_id IS NOT NULL)
+        OR (identity_kind = 'raw' AND canonical_instrument_id IS NULL)
+    ),
+    -- Account agreement is database-enforced: a projection row's account must
+    -- equal the canonical strategy's account.
+    CONSTRAINT fk_spp_strategy_account
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_spp_strategy
+    ON public.strategy_position_projection (account_id, strategy_id, execution_environment);
+
+CREATE TABLE IF NOT EXISTS public.strategy_projection_state (
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    projection_version BIGINT NOT NULL DEFAULT 0,
+    content_sha256 TEXT,
+    last_rebuild_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, strategy_id, execution_environment),
+    CONSTRAINT ck_sps_environment CHECK (execution_environment IN ('live', 'paper', 'dry_run')),
+    -- Account agreement is database-enforced, not merely a strategy_id FK.
+    CONSTRAINT fk_sps_strategy_account
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
+);
+
+-- =========================================
+-- Strategy account truth (G2+G3+G4)
+-- =========================================
+-- Mirrors alembic revision 20260917_000026. Purely additive: nothing above is
+-- altered. Ingested facts and adjustments are insert-only; reconciliation state
+-- persists the per-coordinate classification so the freeze and the UI read
+-- truth rather than recomputing it inline.
+
+CREATE TABLE IF NOT EXISTS public.broker_trade_facts (
+    fact_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    trade_id TEXT NOT NULL,
+    broker_order_id TEXT NOT NULL,
+    instrument_token BIGINT NOT NULL,
+    exchange TEXT NOT NULL,
+    tradingsymbol TEXT NOT NULL,
+    product TEXT NOT NULL,
+    transaction_type TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    fill_price DOUBLE PRECISION,
+    trade_timestamp TIMESTAMPTZ,
+    ingest_generation BIGINT NOT NULL,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_broker_trade_facts_account_trade UNIQUE (account_id, trade_id),
+    CONSTRAINT ck_btf_transaction_type CHECK (transaction_type IN ('BUY', 'SELL')),
+    CONSTRAINT ck_btf_quantity CHECK (quantity > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_btf_account_coord ON public.broker_trade_facts
+    (account_id, instrument_token, exchange, tradingsymbol, product);
+
+CREATE TABLE IF NOT EXISTS public.account_ingest_state (
+    account_id TEXT PRIMARY KEY,
+    last_orders_fetch_at TIMESTAMPTZ,
+    last_complete_ingest_at TIMESTAMPTZ,
+    ingest_generation BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'idle',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_ais_status CHECK (status IN ('idle', 'refreshing', 'stale'))
+);
+
+CREATE TABLE IF NOT EXISTS public.strategy_reconciliation_state (
+    account_id TEXT NOT NULL,
+    instrument_token BIGINT NOT NULL,
+    exchange TEXT NOT NULL,
+    tradingsymbol TEXT NOT NULL,
+    product TEXT NOT NULL,
+    divergence_class TEXT NOT NULL,
+    broker_quantity BIGINT NOT NULL,
+    attributed_quantity BIGINT NOT NULL,
+    manual_quantity BIGINT NOT NULL,
+    residual_quantity BIGINT NOT NULL,
+    refresh_attempts INTEGER NOT NULL DEFAULT 0,
+    last_checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    owner_notified_at TIMESTAMPTZ,
+    resolved_at TIMESTAMPTZ,
+    PRIMARY KEY (account_id, instrument_token, exchange, tradingsymbol, product),
+    CONSTRAINT ck_srs_divergence_class CHECK (
+        divergence_class IN ('aligned', 'pending_ingest', 'unexplained')
+    )
+);
+
+CREATE TABLE IF NOT EXISTS public.strategy_attribution_adjustments (
+    adjustment_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    adjustment_kind TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_saa_adjustment_kind CHECK (adjustment_kind IN ('owner_reclassification'))
+);
+CREATE INDEX IF NOT EXISTS idx_saa_account
+    ON public.strategy_attribution_adjustments (account_id, created_at);
+
+CREATE TABLE IF NOT EXISTS public.strategy_attribution_adjustment_lines (
+    adjustment_id UUID NOT NULL
+        REFERENCES public.strategy_attribution_adjustments(adjustment_id) ON DELETE RESTRICT,
+    line_no INTEGER NOT NULL,
+    strategy_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    instrument_token BIGINT NOT NULL,
+    exchange TEXT NOT NULL,
+    tradingsymbol TEXT NOT NULL,
+    product TEXT NOT NULL,
+    quantity_delta INTEGER NOT NULL,
+    effective_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (adjustment_id, line_no),
+    CONSTRAINT ck_saal_quantity_delta CHECK (quantity_delta <> 0),
+    -- Owner/account integrity mirrors strategy_run_bindings exactly.
+    CONSTRAINT fk_saal_strategy_canonical
+        FOREIGN KEY (strategy_id, owner_id, account_id)
+        REFERENCES public.strategies (id, owner_id, account_scope) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_saal_strategy_coord
+    ON public.strategy_attribution_adjustment_lines
+    (strategy_id, instrument_token, exchange, tradingsymbol, product);
+
+-- Insert-only enforcement, same pattern as strategy_run_bindings.
+CREATE OR REPLACE FUNCTION forbid_broker_trade_fact_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'broker_trade_facts are immutable (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_broker_trade_facts_immutable ON public.broker_trade_facts;
+CREATE TRIGGER trg_broker_trade_facts_immutable
+    BEFORE UPDATE OR DELETE ON public.broker_trade_facts
+    FOR EACH ROW EXECUTE FUNCTION forbid_broker_trade_fact_mutation();
+
+CREATE OR REPLACE FUNCTION forbid_strategy_attribution_adjustment_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_attribution_adjustments are immutable (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_attribution_adjustments_immutable
+    ON public.strategy_attribution_adjustments;
+CREATE TRIGGER trg_strategy_attribution_adjustments_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_attribution_adjustments
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_attribution_adjustment_mutation();
+
+DROP TRIGGER IF EXISTS trg_strategy_attribution_adjustment_lines_immutable
+    ON public.strategy_attribution_adjustment_lines;
+CREATE TRIGGER trg_strategy_attribution_adjustment_lines_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_attribution_adjustment_lines
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_attribution_adjustment_mutation();
+
+-- ---------------------------------------------------------------------------
+-- Proposal envelopes, frozen plans and the proposal journal (G5 / R3 §6, §7)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS public.hosted_session_decisions (
+    owner_id text NOT NULL,
+    strategy_id text NOT NULL,
+    account_id text NOT NULL,
+    execution_environment text NOT NULL,
+    occurrence_key text NOT NULL,
+    trigger_key text NOT NULL,
+    evaluation_id text NOT NULL,
+    job_id text NOT NULL REFERENCES public.strategy_jobs(id),
+    run_id text NOT NULL REFERENCES public.strategy_run_bindings(strategy_run_id),
+    version_id text NOT NULL,
+    lease_epoch bigint NOT NULL,
+    attempt integer NOT NULL,
+    revision bigint NOT NULL CHECK (revision >= 0),
+    sequence bigint NOT NULL CHECK (sequence >= 0),
+    schema_version integer NOT NULL,
+    decision_time timestamptz NOT NULL DEFAULT clock_timestamp(),
+    snapshot jsonb NOT NULL,
+    watermark jsonb NOT NULL,
+    state_before jsonb NOT NULL,
+    next_state jsonb,
+    decision_hash text,
+    proposal jsonb,
+    proposal_result jsonb,
+    status text NOT NULL,
+    committed_at timestamptz,
+    delivered_at timestamptz,
+    PRIMARY KEY (strategy_id, evaluation_id),
+    UNIQUE (owner_id, strategy_id, account_id, execution_environment, revision),
+    UNIQUE (owner_id, strategy_id, account_id, execution_environment, occurrence_key, trigger_key),
+    FOREIGN KEY (version_id, strategy_id) REFERENCES public.hosted_strategy_versions(id, strategy_id),
+    CHECK ((status = 'claimed') = (committed_at IS NULL)),
+    CHECK ((status = 'claimed') = (next_state IS NULL)),
+    CHECK ((status = 'claimed') = (decision_hash IS NULL)),
+    CHECK ((status = 'delivered') = (delivered_at IS NOT NULL)),
+    CHECK ((status = 'delivered') = (proposal_result IS NOT NULL)),
+    CHECK ((status IN ('pending', 'delivered')) = (proposal IS NOT NULL)),
+    CHECK (status IN ('claimed', 'pending', 'delivered', 'noop'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_session_decisions_pending
+    ON public.hosted_session_decisions (owner_id, strategy_id, account_id, execution_environment)
+    WHERE status IN ('claimed', 'pending');
+
+
+-- One record per evaluation: the proposal envelope and, once it validates, its frozen
+-- plan. ``proposal_id`` is the record's identity (audit); ``plan_id`` is the execution
+-- and foreign-key handle and is NULL for a refused proposal, so every query that lists
+-- plans to execute filters ``plan_id IS NOT NULL``.
+CREATE TABLE IF NOT EXISTS public.strategy_plans (
+    proposal_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    plan_id UUID,
+    strategy_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    evaluation_id TEXT NOT NULL,
+    evaluation_kind TEXT NOT NULL,
+    job_id TEXT,
+    strategy_run_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    proposal_status TEXT NOT NULL,
+    plan_kind TEXT,
+    plan_hash TEXT,
+    logical_plan JSONB,
+    resolved_plan JSONB,
+    pinned_universe_revision_id TEXT,
+    pinned_member_hash TEXT,
+    pinned_catalog_generation UUID,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_plans_plan_id UNIQUE (plan_id),
+    -- One evaluation identity creates at most one record; a continuous job may
+    -- hold many evaluations, so nothing limits evaluations per job.
+    CONSTRAINT uq_plans_strategy_evaluation UNIQUE (strategy_id, evaluation_id),
+    CONSTRAINT ck_plans_evaluation_kind
+        CHECK (evaluation_kind IN ('scheduled_occurrence', 'session_occurrence', 'run_now')),
+    CONSTRAINT ck_plans_target_kind
+        CHECK (target_kind IN ('single_instrument', 'target_weights', 'intent_bundle',
+                               'target_futures', 'option_structure')),
+    CONSTRAINT ck_plans_proposal_status
+        CHECK (proposal_status IN ('received', 'validated', 'refused')),
+    -- A scheduled occurrence always names the job that produced it.
+    CONSTRAINT ck_plans_scheduled_requires_job
+        CHECK (evaluation_kind NOT IN ('scheduled_occurrence', 'session_occurrence') OR job_id IS NOT NULL),
+    CONSTRAINT ck_plans_plan_kind
+        CHECK (plan_kind IS NULL OR plan_kind IN ('single_instrument', 'target_weights', 'intent_bundle',
+                                                  'target_futures', 'option_structure')),
+    -- A full-snapshot plan cannot honour "omission means target zero" without
+    -- both its revision and its member hash.
+    CONSTRAINT ck_plans_target_weights_scope
+        CHECK (plan_kind IS NULL OR plan_kind <> 'target_weights'
+               OR (pinned_universe_revision_id IS NOT NULL AND pinned_member_hash IS NOT NULL)),
+    -- A validated record carries a complete frozen plan of the kind that was asked
+    -- for; a refused or received one carries none of it.
+    CONSTRAINT ck_plans_validated_shape CHECK (
+        (proposal_status = 'validated' AND plan_id IS NOT NULL AND plan_kind IS NOT NULL
+            AND plan_kind = target_kind AND plan_hash IS NOT NULL AND logical_plan IS NOT NULL
+            AND resolved_plan IS NOT NULL AND pinned_catalog_generation IS NOT NULL)
+        OR (proposal_status <> 'validated' AND plan_id IS NULL AND plan_kind IS NULL
+            AND plan_hash IS NULL AND logical_plan IS NULL AND resolved_plan IS NULL
+            AND pinned_universe_revision_id IS NULL AND pinned_member_hash IS NULL
+            AND pinned_catalog_generation IS NULL)),
+    -- A plan can never point at a generation that does not exist.
+    CONSTRAINT fk_plans_pinned_generation FOREIGN KEY (pinned_catalog_generation)
+        REFERENCES public.instrument_catalog_generations (id) ON DELETE RESTRICT,
+    CONSTRAINT fk_plans_strategy_canonical
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_plans_strategy
+    ON public.strategy_plans (strategy_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_plans_run
+    ON public.strategy_plans (strategy_id, account_id, strategy_run_id);
+
+-- The durable edge from a frozen option-structure plan to its option run. The
+-- option-run id (``option_run_states.strategy_run_id``) is a DIFFERENT identity
+-- from the hosted worker run; this relation is the only place they meet, so
+-- neither is overloaded. ``plan_id`` is unique (a plan resolves to one binding,
+-- so a retry returns the same run); an entry plan creates at most one run, while
+-- several exit plans may reference one run.
+CREATE TABLE IF NOT EXISTS public.strategy_plan_option_runs (
+    plan_id UUID PRIMARY KEY,
+    option_run_id TEXT NOT NULL,
+    worker_run_id TEXT,
+    strategy_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_plan_option_run_phase CHECK (phase IN ('entry', 'exit', 'adjust')),
+    CONSTRAINT fk_plan_option_run_plan FOREIGN KEY (plan_id)
+        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_plan_option_run_run FOREIGN KEY (option_run_id)
+        REFERENCES public.option_run_states (strategy_run_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_plan_option_run_strategy
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_plan_option_run_run
+    ON public.strategy_plan_option_runs (option_run_id);
+CREATE INDEX IF NOT EXISTS idx_plan_option_run_worker
+    ON public.strategy_plan_option_runs (worker_run_id);
+-- At most one ENTRY plan per run; exit plans are deliberately many.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_plan_option_run_entry
+    ON public.strategy_plan_option_runs (option_run_id)
+    WHERE phase = 'entry';
+
+-- Durable protection ownership (B2.4 S1). Protection used to be enumerated per
+-- OPEN worker run, so a run left protection by status change alone and nothing
+-- outlived the closure. One owner row per option run makes "two owners"
+-- unrepresentable, and ``owner_epoch`` is the CAS ticket a transfer increments.
+-- The event log is append-only evidence of who held the run and when.
+CREATE TABLE IF NOT EXISTS public.option_protection_owners (
+    option_run_id        TEXT PRIMARY KEY
+        REFERENCES public.option_run_states(strategy_run_id) ON DELETE RESTRICT,
+    strategy_id          TEXT NOT NULL,
+    account_id           TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    owner_run_id         TEXT,
+    owner_epoch          BIGINT NOT NULL DEFAULT 1,
+    policy_version       TEXT NOT NULL,
+    policy               JSONB NOT NULL,
+    action_state         TEXT NOT NULL DEFAULT 'none'
+        CHECK (action_state IN ('none','claimed','staging','unresolved')),
+    stage_digest         TEXT,
+    state                TEXT NOT NULL DEFAULT 'active'
+        CHECK (state IN ('active','released')),
+    released_at          TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_opo_owner_present
+        CHECK ((state = 'active') = (owner_run_id IS NOT NULL)),
+    CONSTRAINT ck_opo_environment
+        CHECK (execution_environment IN ('live','paper','dry_run')),
+    CONSTRAINT fk_opo_strategy FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies(id, account_scope) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS public.option_protection_owner_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    option_run_id TEXT NOT NULL,
+    owner_epoch BIGINT NOT NULL,
+    event TEXT NOT NULL CHECK (event IN
+        ('claimed','transferred','policy_changed','action_claimed',
+         'action_resolved','released')),
+    owner_run_id TEXT,
+    actor_id TEXT,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- One durable, RESUMABLE owner flatten of one hosted strategy (B2.6b S3). The
+-- operation outlives the request because its items wait on fills: ``manifest``
+-- carries the work list with each item's outcome, ``stop`` carries the
+-- evaluator-stop evidence, and ``uq_sfo_open_scope`` allows at most ONE open
+-- operation per scope so a repeated POST resumes rather than restarts.
+CREATE TABLE IF NOT EXISTS public.strategy_flatten_operations (
+    operation_id          TEXT PRIMARY KEY,
+    strategy_id           TEXT NOT NULL,
+    account_id            TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    status                TEXT NOT NULL
+        CONSTRAINT ck_sfo_status CHECK (status IN ('complete','in_progress','blocked','cancelled')),
+    reason                TEXT NOT NULL DEFAULT '',
+    actor_id              TEXT NOT NULL DEFAULT '',
+    evidence_digest       TEXT NOT NULL DEFAULT '',
+    stop                  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    manifest              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    refusal               TEXT,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_sfo_environment
+        CHECK (execution_environment IN ('live','paper','dry_run')),
+    CONSTRAINT fk_sfo_strategy FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies(id, account_scope) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_sfo_scope ON public.strategy_flatten_operations
+    (account_id, strategy_id, execution_environment);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sfo_open_scope
+    ON public.strategy_flatten_operations (account_id, strategy_id, execution_environment)
+    WHERE status NOT IN ('complete', 'cancelled');
+
+CREATE TABLE IF NOT EXISTS public.strategy_proposal_journal (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    strategy_id TEXT NOT NULL,
+    evaluation_id TEXT,
+    proposal_id UUID,
+    event TEXT NOT NULL,
+    reason_code TEXT,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_proposal_journal_event CHECK (
+        event IN ('received', 'idempotent_retry', 'conflict', 'validation_refused', 'plan_created',
+                  'owner_action')
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_proposal_journal_strategy
+    ON public.strategy_proposal_journal (strategy_id, created_at);
+
+-- Insert-only enforcement: plan records and the journal are immutable facts.
+-- A correction is a NEW journal event; a refused evaluation is terminal.
+CREATE OR REPLACE FUNCTION forbid_strategy_plan_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_plans are immutable (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_plans_immutable ON public.strategy_plans;
+CREATE TRIGGER trg_strategy_plans_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_plans
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_plan_mutation();
+
+CREATE OR REPLACE FUNCTION forbid_strategy_proposal_journal_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_proposal_journal is append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_proposal_journal_immutable
+    ON public.strategy_proposal_journal;
+CREATE TRIGGER trg_strategy_proposal_journal_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_proposal_journal
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_proposal_journal_mutation();
+
+-- ---------------------------------------------------------------------------
+-- Admission policies, durable reservations, approvals (G9+G10+G6 / R3 §8, §6)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS public.strategy_admission_policies (
+    strategy_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    allocation_inr DOUBLE PRECISION,
+    per_instrument_notional_inr DOUBLE PRECISION,
+    gross_notional_inr DOUBLE PRECISION,
+    max_open_instruments INTEGER,
+    admissions_per_window INTEGER,
+    admission_window_seconds INTEGER,
+    daily_loss_budget_inr DOUBLE PRECISION,
+    updated_by TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- A NULL axis means "not enforced", which is different from zero and stays
+    -- distinguishable. allocation_inr is REQUIRED for a live strategy, enforced
+    -- by the service because a paper-only strategy may legitimately have none.
+    CONSTRAINT ck_sap_allocation_non_negative
+        CHECK (allocation_inr IS NULL OR allocation_inr >= 0),
+    CONSTRAINT ck_sap_admissions_per_window
+        CHECK (admissions_per_window IS NULL OR admissions_per_window > 0),
+    CONSTRAINT fk_sap_strategy_canonical
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
+);
+
+-- The counter an approval pins, so divergence discovered AFTER approval
+-- invalidates it. Bumped inside reconcile_account in the same transaction as the
+-- state write, so the version can never disagree with the classification.
+CREATE TABLE IF NOT EXISTS public.account_reconciliation_versions (
+    account_id TEXT PRIMARY KEY,
+    version BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- =========================================
+-- Settlement barrier and four-axis settlement evidence (G7, Phase 5)
+-- Mirrors alembic revision 20260917_000029. Purely additive: nothing above is
+-- altered. Quiescence is NEVER inferred from a quiet window or two identical
+-- reads: work transitions bump ``barrier_version`` in the same transaction as
+-- their event row, and a recorded proof pins ``quiet_since_version`` to the
+-- version it proved — so any later work event invalidates every prior proof
+-- by the plain inequality ``quiet_since_version <> barrier_version`` (D-1).
+-- =========================================
+
+CREATE TABLE IF NOT EXISTS public.strategy_execution_barriers (
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    barrier_version BIGINT NOT NULL DEFAULT 0,
+    quiet_since_version BIGINT,
+    last_proof_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (account_id, strategy_id, execution_environment),
+    CONSTRAINT ck_seb_environment
+        CHECK (execution_environment IN ('live', 'paper', 'dry_run'))
+);
+
+-- Append-only event log of the barrier (D-1). Work events carry the NEW bumped
+-- version; a ``proof_recorded`` row carries the CURRENT version — proofs do not
+-- change the version, work does.
+CREATE TABLE IF NOT EXISTS public.strategy_execution_barrier_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    version BIGINT NOT NULL,
+    event TEXT NOT NULL,
+    ref TEXT,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_sebe_event
+        CHECK (event IN ('work_created', 'work_resolved', 'proof_recorded')),
+    CONSTRAINT ck_sebe_environment
+        CHECK (execution_environment IN ('live', 'paper', 'dry_run'))
+);
+CREATE INDEX IF NOT EXISTS idx_barrier_events_key
+    ON public.strategy_execution_barrier_events
+    (account_id, strategy_id, execution_environment, created_at);
+CREATE INDEX IF NOT EXISTS idx_barrier_events_version
+   ON public.strategy_execution_barrier_events
+   (account_id, strategy_id, execution_environment, version);
+
+-- Database-level backstop for the live outcome consumer's ``work_resolved``
+-- de-duplication: one resolution per live plan step, enforced by the database
+-- and not only by the consumer's in-transaction check. Scoped to ``live`` so
+-- the constraint applies to the new live vocabulary without touching existing
+-- paper/dry-run history.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_barrier_work_resolved_live_step
+    ON public.strategy_execution_barrier_events
+    (account_id, strategy_id, execution_environment, event, ref, (detail ->> 'plan_id'))
+    WHERE event = 'work_resolved' AND ref IS NOT NULL
+      AND execution_environment = 'live';
+
+-- Append-only snapshot of one four-axis settlement assessment (R3 §16, D-5).
+-- An assessment records the ``barrier_version`` it was taken at plus per-axis
+-- digests, so a later barrier bump makes its staleness detectable.
+CREATE TABLE IF NOT EXISTS public.strategy_settlement_assessments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    overall TEXT NOT NULL,
+    barrier_version BIGINT NOT NULL,
+    axes JSONB NOT NULL,
+    evidence_digest TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_ssa_overall CHECK (overall IN ('settled', 'unsettled', 'unknown')),
+    CONSTRAINT ck_ssa_environment
+        CHECK (execution_environment IN ('live', 'paper', 'dry_run'))
+);
+CREATE INDEX IF NOT EXISTS idx_settlement_assessments_key
+    ON public.strategy_settlement_assessments
+    (account_id, strategy_id, execution_environment, created_at);
+
+-- Both evidence surfaces are insert-only: a proof, a work event or an
+-- assessment is history, and rewriting history would make "settled" a state
+-- instead of the snapshot D-5 demands.
+CREATE OR REPLACE FUNCTION forbid_strategy_barrier_event_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_execution_barrier_events are append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_barrier_events_immutable
+    ON public.strategy_execution_barrier_events;
+CREATE TRIGGER trg_strategy_barrier_events_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_execution_barrier_events
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_barrier_event_mutation();
+
+CREATE OR REPLACE FUNCTION forbid_settlement_assessment_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_settlement_assessments are append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_settlement_assessments_immutable
+    ON public.strategy_settlement_assessments;
+CREATE TRIGGER trg_settlement_assessments_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_settlement_assessments
+    FOR EACH ROW EXECUTE FUNCTION forbid_settlement_assessment_mutation();
+
+-- =========================================
+-- Plan execution event trail (Project 6, Phase 6 / D-3)
+-- Mirrors alembic revision 20260917_000030. Purely additive: nothing above is
+-- altered except the two plan-kind vocabularies above, which gain
+-- 'intent_bundle' (D-6) — the allowed set only grows.
+-- =========================================
+
+-- The append-only trail of one plan's execution. It is the ONLY execution
+-- state the schema carries: a step's current state is DERIVED from its rows
+-- (submitted -> filled | rejected | failed; no_op is terminal in itself), so
+-- execution history can never be rewritten into something that did not happen.
+CREATE TABLE IF NOT EXISTS public.strategy_plan_execution_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    plan_id UUID NOT NULL REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
+    step_no INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK (event IN ('submitted','filled','partially_filled','rejected','failed','no_op','residual_abandoned')),
+    paper_order_id TEXT,
+    broker_order_id TEXT,
+    filled_quantity INTEGER,
+    refusal_reason TEXT,
+    actor_id TEXT NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_plan_exec_events
+    ON public.strategy_plan_execution_events (plan_id, step_no, created_at);
+
+CREATE OR REPLACE FUNCTION forbid_strategy_plan_execution_event_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_plan_execution_events are append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_plan_execution_events_immutable
+    ON public.strategy_plan_execution_events;
+CREATE TRIGGER trg_strategy_plan_execution_events_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_plan_execution_events
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_plan_execution_event_mutation();
+
+-- ---------------------------------------------------------------------------
+-- CNC scheduling, paper partial fills, corporate-action detection
+-- (G11+G12+G13 / R3 §11, §18)
+-- ---------------------------------------------------------------------------
+
+-- The stored schedule table gains the scheduled-portfolio kinds and the two
+-- configuration columns they need. Replacing the CHECK is the only way to widen
+-- it (same repair precedent as universes_kind_check in 20260911_000016), and a
+-- superset constraint cannot invalidate an existing row.
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_kind;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_kind
+    CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session', 'interval'));
+ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS day_of_month INTEGER;
+ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS calendar_dates JSONB;
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_day_of_month;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_day_of_month
+    CHECK (day_of_month IS NULL OR (day_of_month >= 1 AND day_of_month <= 31));
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_monthly_day;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_monthly_day
+    CHECK (schedule_kind <> 'monthly' OR day_of_month IS NOT NULL);
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_calendar_dates;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_calendar_dates
+    CHECK (schedule_kind <> 'calendar' OR calendar_dates IS NOT NULL);
+
+-- Market-session run style: one job per NSE trading day, started/stopped by
+-- offsets from the session open/close instead of a fixed clock time.
+ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS start_offset_min INTEGER;
+ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS stop_offset_min INTEGER;
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_kind;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_kind
+    CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session', 'interval'));
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_start_offset;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_start_offset
+    CHECK (start_offset_min IS NULL OR (start_offset_min >= 0 AND start_offset_min < 1440));
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_stop_offset;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_stop_offset
+    CHECK (stop_offset_min IS NULL OR (stop_offset_min >= 0 AND stop_offset_min < 1440));
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_session_offsets;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_session_offsets
+    CHECK (schedule_kind <> 'market_session' OR (start_offset_min IS NOT NULL AND stop_offset_min IS NOT NULL));
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_non_session_offsets;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_non_session_offsets
+    CHECK (schedule_kind = 'market_session' OR (start_offset_min IS NULL AND stop_offset_min IS NULL));
+
+-- A market-session schedule names the exchange whose clock it runs on (NSE by
+-- default, MCX for the commodity session). The kind was NSE-only before MCX
+-- existed, so old rows are backfilled to the clock they could only have meant.
+ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS exchange TEXT;
+UPDATE public.hosted_strategy_schedules SET exchange = 'NSE'
+    WHERE schedule_kind = 'market_session' AND exchange IS NULL;
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_exchange;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_exchange
+    CHECK (exchange IS NULL OR exchange IN ('NSE', 'BSE', 'NFO', 'BFO', 'MCX'));
+ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_non_session_exchange;
+ALTER TABLE public.hosted_strategy_schedules
+    ADD CONSTRAINT ck_hosted_strategy_schedules_non_session_exchange
+    CHECK (schedule_kind IN ('market_session', 'interval') OR exchange IS NULL);
+
+CREATE TABLE IF NOT EXISTS public.strategy_schedule_occurrences (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    schedule_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    occurrence_key TEXT NOT NULL,
+    due_at TIMESTAMPTZ NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    fired_at TIMESTAMPTZ,
+    evaluation_id TEXT,
+    skip_reason TEXT,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- The fencing contract: two schedulers racing one tick collide here instead
+    -- of double-firing, and a missed occurrence is a row that says 'skipped'.
+    CONSTRAINT uq_schedule_occurrences_key UNIQUE (schedule_id, occurrence_key),
+    CONSTRAINT ck_sched_occurrence_status
+        CHECK (status IN ('pending', 'fired', 'skipped', 'expired')),
+    CONSTRAINT fk_occurrence_schedule FOREIGN KEY (schedule_id)
+        REFERENCES public.hosted_strategy_schedules (id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_status
+    ON public.strategy_schedule_occurrences (status, due_at);
+CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_schedule_due
+    ON public.strategy_schedule_occurrences (schedule_id, due_at);
+
+-- Additive to the runtime: an order with no progress row behaves exactly as it
+-- did when every paper fill was instant and full.
+CREATE TABLE IF NOT EXISTS public.paper_order_fill_progress (
+    account_scope TEXT NOT NULL,
+    paper_order_id TEXT NOT NULL,
+    filled_quantity INTEGER NOT NULL DEFAULT 0,
+    remaining_quantity INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (account_scope, paper_order_id),
+    CONSTRAINT ck_pofp_status
+        CHECK (status IN ('open', 'partially_filled', 'filled', 'cancelled')),
+    CONSTRAINT ck_pofp_filled_non_negative CHECK (filled_quantity >= 0),
+    CONSTRAINT ck_pofp_remaining_non_negative CHECK (remaining_quantity >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS public.strategy_corporate_action_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    instrument_token BIGINT NOT NULL,
+    exchange TEXT NOT NULL,
+    tradingsymbol TEXT NOT NULL,
+    product TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'detected',
+    resolved_adjustment_id UUID,
+    detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    escalated_at TIMESTAMPTZ,
+    resolved_at TIMESTAMPTZ,
+    CONSTRAINT ck_scae_action_kind CHECK (action_kind IN (
+        'suspected_split', 'suspected_bonus', 'suspected_merger', 'unclassified'
+    )),
+    CONSTRAINT ck_scae_status CHECK (status IN ('detected', 'escalated', 'resolved'))
+);
+CREATE INDEX IF NOT EXISTS idx_corporate_action_account
+    ON public.strategy_corporate_action_events (account_id, detected_at);
+
+CREATE TABLE IF NOT EXISTS public.strategy_holding_observations (
+    account_id TEXT NOT NULL,
+    tradingsymbol TEXT NOT NULL,
+    observed_at TIMESTAMPTZ NOT NULL,
+    baseline JSONB NOT NULL,
+    PRIMARY KEY (account_id, tradingsymbol)
+);
+
+CREATE TABLE IF NOT EXISTS public.strategy_corporate_action_event_log (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    event_id UUID NOT NULL,
+    event TEXT NOT NULL,
+    actor_id TEXT,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_scael_event
+        CHECK (event IN ('detected', 'escalated', 'freeze_confirmed', 'resolved')),
+    CONSTRAINT fk_corporate_action_log_event FOREIGN KEY (event_id)
+        REFERENCES public.strategy_corporate_action_events (id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_corporate_action_log_event
+    ON public.strategy_corporate_action_event_log (event_id, created_at);
+
+-- A partially filled step is verified progress that is not completion, and the
+-- hosted live path adds two dispositions of its own: the operator's bounded
+-- residual abandonment, and the recovery of a broker order the crash left
+-- unbound on a ``releasing`` claim.
+ALTER TABLE public.strategy_plan_execution_events DROP CONSTRAINT IF EXISTS ck_spee_event;
+ALTER TABLE public.strategy_plan_execution_events
+    ADD CONSTRAINT ck_spee_event
+    CHECK (event IN ('submitted', 'filled', 'partially_filled', 'rejected', 'failed',
+                     'no_op', 'residual_abandoned', 'release_recovered', 'cancelled'));
+
+-- The parent row is mutable (a detection has a lifecycle); the log is not.
+CREATE OR REPLACE FUNCTION forbid_strategy_corporate_action_log_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_corporate_action_event_log is append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_corporate_action_log_immutable
+    ON public.strategy_corporate_action_event_log;
+CREATE TRIGGER trg_strategy_corporate_action_log_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_corporate_action_event_log
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_corporate_action_log_mutation();
+
+-- ---------------------------------------------------------------------------
+-- MIS square-off evidence (Project 8 / R3 §12, §16)
+-- ---------------------------------------------------------------------------
+
+-- The platform owns MIS square-off timing; what was missing is the record. When a
+-- square-off fired, what it sized the exit to, and what happened — without it,
+-- "the square-off ran" is an assertion rather than evidence.
+CREATE TABLE IF NOT EXISTS public.strategy_squareoff_evidence (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    strategy_run_id TEXT NOT NULL,
+    product TEXT NOT NULL,
+    session_date DATE NOT NULL,
+    exchange TEXT NOT NULL,
+    scheduled_at TIMESTAMPTZ NOT NULL,
+    exit_claim_id TEXT,
+    outcome TEXT NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_sse_outcome CHECK (outcome IN (
+        'squared_off', 'action_required', 'missed_by_broker', 'stale_worker_exit'
+    ))
+);
+CREATE INDEX IF NOT EXISTS idx_sse_run
+    ON public.strategy_squareoff_evidence (strategy_run_id, session_date);
+
+-- A ledger of what the platform did, not state that gets edited.
+CREATE OR REPLACE FUNCTION forbid_strategy_squareoff_evidence_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_squareoff_evidence is append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_squareoff_evidence_immutable
+    ON public.strategy_squareoff_evidence;
+CREATE TRIGGER trg_strategy_squareoff_evidence_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_squareoff_evidence
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_squareoff_evidence_mutation();
+
+-- ---------------------------------------------------------------------------
+-- Futures rolls (Project 9 / R3 §13, locked decision 6)
+-- ---------------------------------------------------------------------------
+
+-- A roll is not two orders and not a basket: it is an ORDERED transition with a
+-- rule no order-level mechanism can express — the old contract's close step is
+-- released only once the FULL required replacement quantity is PROVEN filled,
+-- where proof is the strategy's attributed book on the new contract, not an
+-- order-status label.
+CREATE TABLE IF NOT EXISTS public.strategy_rolls (
+    roll_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    strategy_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    -- BOTH identities retained through the transition.
+    old_instrument_id TEXT NOT NULL,
+    new_instrument_id TEXT NOT NULL,
+    old_coordinate JSONB NOT NULL,
+    new_coordinate JSONB NOT NULL,
+    required_replacement_quantity INTEGER NOT NULL,
+    proven_filled_quantity INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'acquiring',
+    action_reason TEXT,
+    peak_margin_evidence JSONB,
+    plan_id UUID,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_roll_state CHECK (state IN (
+        'acquiring', 'proving_filled', 'releasing_old', 'completed', 'action_required'
+    )),
+    CONSTRAINT ck_roll_required_positive CHECK (required_replacement_quantity > 0),
+    CONSTRAINT ck_roll_proven_non_negative CHECK (proven_filled_quantity >= 0),
+    CONSTRAINT fk_rolls_plan FOREIGN KEY (plan_id)
+        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_rolls_strategy_canonical
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_rolls_strategy_state
+    ON public.strategy_rolls (strategy_id, state);
+
+-- The mutable parent has a lifecycle; the trail does not.
+CREATE TABLE IF NOT EXISTS public.strategy_roll_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    roll_id UUID NOT NULL,
+    event TEXT NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_roll_event CHECK (event IN (
+        'created', 'acquired', 'replacement_filled', 'fill_proven', 'close_released',
+        'old_flat', 'completed', 'stalled', 'escalated'
+    )),
+    CONSTRAINT fk_roll_events_roll FOREIGN KEY (roll_id)
+        REFERENCES public.strategy_rolls (roll_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_roll_events
+    ON public.strategy_roll_events (roll_id, created_at);
+
+CREATE OR REPLACE FUNCTION forbid_strategy_roll_event_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'strategy_roll_events are append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_strategy_roll_events_immutable ON public.strategy_roll_events;
+CREATE TRIGGER trg_strategy_roll_events_immutable
+    BEFORE UPDATE OR DELETE ON public.strategy_roll_events
+    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_roll_event_mutation();
+
+-- ---------------------------------------------------------------------------
+-- Option structures: structure config and settlement evidence (Project 10 / G8)
+-- ---------------------------------------------------------------------------
+
+-- No CHECK is widened here. The plan expected the option-run state CHECK to gain
+-- 'settled', but option_run_states.status carries NO CHECK constraint in this
+-- source (the only option status CHECK is on option_strategy_runs, a different
+-- table with a four-value vocabulary). 'settled' is a Python-vocabulary addition
+-- on OptionRunStatus plus a settlement-adapter registration, not a DDL change.
+ALTER TABLE public.option_run_states ADD COLUMN IF NOT EXISTS structure_digest TEXT;
+ALTER TABLE public.option_run_states ADD COLUMN IF NOT EXISTS expiry_policy TEXT;
+ALTER TABLE public.option_run_states DROP CONSTRAINT IF EXISTS ck_option_run_states_expiry_policy;
+ALTER TABLE public.option_run_states
+    ADD CONSTRAINT ck_option_run_states_expiry_policy
+    CHECK (expiry_policy IS NULL OR expiry_policy IN (
+        'exit_before_cutoff', 'allow_cash_settlement', 'allow_physical_settlement'
+    ));
+
+-- Settlement is a claim about what happened at the exchange; a claim that can be
+-- edited is not evidence.
+CREATE TABLE IF NOT EXISTS public.option_settlement_evidence (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    option_run_id TEXT NOT NULL,
+    structure_digest TEXT NOT NULL,
+    settlement_kind TEXT NOT NULL,
+    evidence_source TEXT NOT NULL,
+    evidence_ref JSONB NOT NULL,
+    recorded_by TEXT NOT NULL,
+    adjustment_id UUID,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_ose_settlement_kind CHECK (settlement_kind IN ('cash', 'physical')),
+    -- Only authoritative sources: "the position disappeared" is not one of them.
+    CONSTRAINT ck_ose_evidence_source
+        CHECK (evidence_source IN ('broker_ledger', 'contract_note', 'exchange_file'))
+);
+CREATE INDEX IF NOT EXISTS idx_ose_run
+    ON public.option_settlement_evidence (option_run_id);
+
+CREATE OR REPLACE FUNCTION forbid_option_settlement_evidence_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'option_settlement_evidence is append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_option_settlement_evidence_immutable
+    ON public.option_settlement_evidence;
+CREATE TRIGGER trg_option_settlement_evidence_immutable
+    BEFORE UPDATE OR DELETE ON public.option_settlement_evidence
+    FOR EACH ROW EXECUTE FUNCTION forbid_option_settlement_evidence_mutation();
+
+-- ---------------------------------------------------------------------------
+-- Governed hosted execution (migration 20260923_000042)
+--
+-- An owner-issued, version/account/environment/policy-bound standing
+-- authorisation; the durable idempotent execution request with its dispatch
+-- claim; and the append-only audit of both. Additive: nothing above changes.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.hosted_execution_grants (
+    grant_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    canonical_strategy_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    version_number INTEGER NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    policy_hash TEXT NOT NULL,
+    policy_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    issued_by TEXT NOT NULL,
+    issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ,
+    status TEXT NOT NULL DEFAULT 'active',
+    revoked_by TEXT,
+    revoked_at TIMESTAMPTZ,
+    revocation_reason TEXT,
+    superseded_by TEXT,
+    superseded_at TIMESTAMPTZ,
+    supersession_reason TEXT,
+    request_key TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_hosted_execution_grant_request
+        UNIQUE (owner_id, strategy_id, request_key),
+    CONSTRAINT ck_hosted_execution_grant_status
+        CHECK (status IN ('active', 'revoked', 'superseded')),
+    CONSTRAINT ck_hosted_execution_grant_environment
+        CHECK (execution_environment IN ('paper', 'dry_run', 'live')),
+    CONSTRAINT ck_hosted_execution_grant_version CHECK (version_number > 0),
+    CONSTRAINT ck_hosted_execution_grant_revocation CHECK (
+        (status = 'revoked' AND revoked_at IS NOT NULL AND revoked_by IS NOT NULL)
+        OR (status <> 'revoked' AND revoked_at IS NULL AND revoked_by IS NULL)),
+    CONSTRAINT ck_hosted_execution_grant_supersession CHECK (
+        (status = 'superseded' AND superseded_by IS NOT NULL
+            AND superseded_at IS NOT NULL)
+        OR (status <> 'superseded' AND superseded_by IS NULL
+            AND superseded_at IS NULL)),
+    CONSTRAINT fk_hosted_execution_grant_strategy_owner
+        FOREIGN KEY (strategy_id, owner_id)
+        REFERENCES public.hosted_strategies (id, owner_id) ON DELETE CASCADE,
+    CONSTRAINT fk_hosted_execution_grant_version_strategy
+        FOREIGN KEY (version_id, strategy_id)
+        REFERENCES public.hosted_strategy_versions (id, strategy_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_hosted_execution_grant_canonical
+        FOREIGN KEY (canonical_strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
+);
+-- At most ONE active grant per (strategy, account, environment): the second
+-- guard behind the hosted-strategy row lock.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_grant_active
+    ON public.hosted_execution_grants (strategy_id, account_id, execution_environment)
+    WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_grant_strategy
+    ON public.hosted_execution_grants (strategy_id, created_at DESC);
+
+CREATE OR REPLACE FUNCTION forbid_hosted_execution_grant_identity_mutation()
+RETURNS trigger AS $$
+BEGIN
+    IF NEW.grant_id <> OLD.grant_id
+       OR NEW.owner_id <> OLD.owner_id
+       OR NEW.strategy_id <> OLD.strategy_id
+       OR NEW.canonical_strategy_id <> OLD.canonical_strategy_id
+       OR NEW.version_id <> OLD.version_id
+       OR NEW.version_number <> OLD.version_number
+       OR NEW.source_sha256 <> OLD.source_sha256
+       OR NEW.account_id <> OLD.account_id
+       OR NEW.execution_environment <> OLD.execution_environment
+       OR NEW.policy_hash <> OLD.policy_hash
+       OR NEW.issued_by <> OLD.issued_by
+       OR NEW.request_key <> OLD.request_key
+       OR NEW.content_sha256 <> OLD.content_sha256 THEN
+        RAISE EXCEPTION
+            'hosted_execution_grants identity is immutable (issue a new grant)';
+    END IF;
+    IF OLD.status <> 'active' AND NEW.status = 'active' THEN
+        RAISE EXCEPTION
+            'a revoked or superseded hosted execution grant cannot be reactivated';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_hosted_execution_grant_identity
+    ON public.hosted_execution_grants;
+CREATE TRIGGER trg_hosted_execution_grant_identity
+    BEFORE UPDATE ON public.hosted_execution_grants
+    FOR EACH ROW EXECUTE FUNCTION forbid_hosted_execution_grant_identity_mutation();
+
+CREATE OR REPLACE FUNCTION forbid_hosted_execution_grant_delete()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION
+        'hosted_execution_grants are never deleted (revoke or supersede instead)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_hosted_execution_grant_no_delete
+    ON public.hosted_execution_grants;
+CREATE TRIGGER trg_hosted_execution_grant_no_delete
+    BEFORE DELETE ON public.hosted_execution_grants
+    FOR EACH ROW EXECUTE FUNCTION forbid_hosted_execution_grant_delete();
+
+CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
+    request_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    canonical_strategy_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    strategy_run_id TEXT NOT NULL,
+    job_id TEXT,
+    token_id TEXT,
+    attempt INTEGER,
+    lease_epoch BIGINT,
+    version_id TEXT NOT NULL,
+    version_number INTEGER,
+    source_sha256 TEXT NOT NULL,
+    policy_hash TEXT NOT NULL,
+    evaluation_id TEXT,
+    plan_id UUID NOT NULL,
+    plan_hash TEXT NOT NULL,
+    authorization_mode TEXT NOT NULL,
+    grant_id TEXT,
+    status TEXT NOT NULL DEFAULT 'requested',
+    refusal_code TEXT,
+    refusal_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    decision_kind TEXT,
+    decision_actor TEXT,
+    decision_at TIMESTAMPTZ,
+    decision_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+    approval_id UUID,
+    -- The id of the request that holds this plan's money (see hold_* below): this
+    -- request's own id when it is the holder.
+    reservation_id TEXT,
+    -- The owner approval for this request's plan lives on the request row that
+    -- wrote it (the "holder"); a request that reused it only records approval_id.
+    approval_pins JSONB NOT NULL DEFAULT '{}'::jsonb,
+    approval_status TEXT NOT NULL DEFAULT 'none',
+    approval_actor_kind TEXT,
+    approval_evidence JSONB,
+    approval_valid_from TIMESTAMPTZ,
+    approval_valid_until TIMESTAMPTZ,
+    -- The plan's money hold, on the ONE request row that claimed it (the holder);
+    -- hold_status stays 'none' elsewhere. Its lifecycle is separate from ``status``.
+    hold_status TEXT NOT NULL DEFAULT 'none',
+    hold_notional_inr DOUBLE PRECISION NOT NULL DEFAULT 0,
+    hold_margin_evidence JSONB,
+    hold_margin_as_of TIMESTAMPTZ,
+    hold_valid_until TIMESTAMPTZ,
+    hold_created_at TIMESTAMPTZ,
+    hold_renewed_at TIMESTAMPTZ,
+    hold_advanced_at TIMESTAMPTZ,
+    hold_consumed_at TIMESTAMPTZ,
+    hold_released_at TIMESTAMPTZ,
+    hold_release_reason TEXT,
+    hold_staged_increases JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- The live multi-step parent of the plan (frozen step specification, leg
+    -- outcomes, settlement), on the ONE request row that materialized it (the
+    -- holder); live_state stays NULL elsewhere. Its lifecycle is separate from
+    -- ``status``: a request is 'executed' at dispatch while legs are still pending.
+    live_state TEXT,
+    live_lane TEXT,
+    live_step_spec JSONB NOT NULL DEFAULT '[]'::jsonb,
+    live_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    live_updated_at TIMESTAMPTZ,
+    execution_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    dispatch_claim_id TEXT,
+    dispatch_claimed_at TIMESTAMPTZ,
+    dispatch_started_at TIMESTAMPTZ,
+    dispatch_finished_at TIMESTAMPTZ,
+    idempotency_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_hosted_execution_requests_key
+        UNIQUE (owner_id, plan_id, idempotency_key),
+    CONSTRAINT ck_hosted_execution_request_status CHECK (status IN (
+        'requested', 'awaiting_approval', 'queued', 'dispatching',
+        'executed', 'refused', 'rejected', 'dispatch_unresolved')),
+    CONSTRAINT ck_hosted_execution_request_mode
+        CHECK (authorization_mode IN ('approval_based', 'autonomous')),
+    CONSTRAINT ck_hosted_execution_request_environment
+        CHECK (execution_environment IN ('paper', 'dry_run', 'live')),
+    CONSTRAINT fk_hosted_execution_request_strategy_owner
+        FOREIGN KEY (strategy_id, owner_id)
+        REFERENCES public.hosted_strategies (id, owner_id) ON DELETE CASCADE,
+    CONSTRAINT fk_hosted_execution_request_canonical
+        FOREIGN KEY (canonical_strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT,
+    CONSTRAINT fk_hosted_execution_request_plan
+        FOREIGN KEY (plan_id) REFERENCES public.strategy_plans (plan_id)
+        ON DELETE RESTRICT,
+    CONSTRAINT fk_hosted_execution_request_grant
+        FOREIGN KEY (grant_id) REFERENCES public.hosted_execution_grants (grant_id)
+        ON DELETE RESTRICT,
+    CONSTRAINT ck_hosted_execution_request_approval_status CHECK (approval_status IN (
+        'none', 'active', 'superseded', 'revoked', 'expired')),
+    CONSTRAINT ck_hosted_execution_request_hold_status CHECK (hold_status IN (
+        'none', 'active', 'renewed', 'action_required', 'consumed', 'released', 'expired')),
+    CONSTRAINT ck_hosted_execution_request_hold_notional CHECK (hold_notional_inr >= 0),
+    CONSTRAINT ck_hosted_execution_request_hold_timestamps CHECK (
+        hold_status = 'none'
+        OR (hold_valid_until IS NOT NULL AND hold_created_at IS NOT NULL)),
+    CONSTRAINT ck_hosted_execution_request_live_state CHECK (
+        live_state IS NULL OR live_state IN ('planned', 'executing', 'settled', 'blocked')),
+    CONSTRAINT ck_hosted_execution_request_live_lane CHECK (
+        live_lane IS NULL OR live_lane IN ('single_instrument', 'target_weights', 'mis',
+                                           'futures_roll', 'option_structure')),
+    CONSTRAINT ck_hosted_execution_request_live_pair
+        CHECK ((live_state IS NULL) = (live_lane IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_strategy
+    ON public.hosted_execution_requests (strategy_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_state
+    ON public.hosted_execution_requests (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_run
+    ON public.hosted_execution_requests (strategy_run_id, created_at DESC);
+-- At most ONE active approval per plan, enforced by the database: a concurrent
+-- double-approval resolves to a unique violation, never to two live approvals.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_approval_plan_active
+    ON public.hosted_execution_requests (plan_id) WHERE approval_status = 'active';
+-- Two approvals can never both own one option run generation: only plans that
+-- MOVE a generation (an adjust/roll) reserve one, so several exit plans may
+-- still reference the same run.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_approval_option_generation
+    ON public.hosted_execution_requests
+    ((approval_pins->>'option_run_id'), (approval_pins->>'reserved_option_generation'))
+    WHERE approval_status = 'active'
+      AND (approval_pins->>'option_run_id') IS NOT NULL
+      AND (approval_pins->>'reserved_option_generation') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_approval_scope
+    ON public.hosted_execution_requests (canonical_strategy_id, account_id, approval_status);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_approval_id
+    ON public.hosted_execution_requests (approval_id);
+-- One money hold per plan, ever: only one request row may carry it.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_hold_plan
+    ON public.hosted_execution_requests (plan_id) WHERE hold_status <> 'none';
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_account
+    ON public.hosted_execution_requests (account_id, execution_environment, hold_status);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_strategy
+    ON public.hosted_execution_requests
+    (canonical_strategy_id, account_id, execution_environment, hold_status);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_validity
+    ON public.hosted_execution_requests (hold_status, hold_valid_until);
+-- One live parent per plan, ever: only one request row may carry it.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_live_plan
+    ON public.hosted_execution_requests (plan_id) WHERE live_state IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_live_scan
+    ON public.hosted_execution_requests (execution_environment, live_updated_at)
+    WHERE live_state IN ('planned', 'executing', 'blocked');
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_live_book
+    ON public.hosted_execution_requests
+    (account_id, canonical_strategy_id, execution_environment, live_state);
+
+-- The durable claim/outcome row for one order step of an execution request (internal
+-- live adapter). The UNIQUE (plan_id, step_no) claim is what stops two adapter instances
+-- or a restart from dispatching the same step twice. ``request_id`` is the plan's
+-- live-parent holder request (NULL only for settled history that has no holder).
+CREATE TABLE IF NOT EXISTS public.order_request_steps (
+    submission_id TEXT PRIMARY KEY,
+    plan_id UUID NOT NULL,
+    step_no INTEGER NOT NULL,
+    step_ref TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    state TEXT NOT NULL,
+    broker_order_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    delta_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- Single-writer consumer lease: the outcome consumer takes it with a
+    -- conditional UPDATE so exactly one instance processes a step, and
+    -- ``consumer_until`` is the crash repair (an abandoned lease expires).
+    consumer_token TEXT,
+    consumer_until TIMESTAMPTZ,
+    request_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_order_request_step UNIQUE (plan_id, step_no),
+    CONSTRAINT ck_order_request_step_state
+        CHECK (state IN ('pending', 'withheld', 'releasing', 'partial', 'finalizing', 'rejecting', 'repair_required', 'residual_abandoned', 'filled', 'uncertain', 'rejected', 'no_op')),
+    CONSTRAINT fk_order_request_step_plan FOREIGN KEY (plan_id)
+        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_order_request_step_strategy
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT,
+    CONSTRAINT fk_order_request_step_request FOREIGN KEY (request_id)
+        REFERENCES public.hosted_execution_requests (request_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_order_request_step_state
+    ON public.order_request_steps (state);
+CREATE INDEX IF NOT EXISTS idx_order_request_step_request
+    ON public.order_request_steps (request_id);
+
+-- Append-only audit of every hold transition; the facts the code acts on are the
+-- hold_* columns of the holder request above.
+CREATE TABLE IF NOT EXISTS public.hosted_execution_request_hold_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    actor_id TEXT,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_hosted_hold_event CHECK (event IN (
+        'created', 'renewed', 'advanced', 'consumed', 'released', 'expired',
+        'action_required', 'disposition_confirmed', 'staged_increase_authorized'
+    )),
+    CONSTRAINT fk_hosted_hold_event_request FOREIGN KEY (request_id)
+        REFERENCES public.hosted_execution_requests (request_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_hosted_hold_events
+    ON public.hosted_execution_request_hold_events (request_id, created_at);
+
+CREATE OR REPLACE FUNCTION forbid_hosted_hold_event_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'hosted_execution_request_hold_events are append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_hosted_hold_events_immutable
+    ON public.hosted_execution_request_hold_events;
+CREATE TRIGGER trg_hosted_hold_events_immutable
+    BEFORE UPDATE OR DELETE ON public.hosted_execution_request_hold_events
+    FOR EACH ROW EXECUTE FUNCTION forbid_hosted_hold_event_mutation();
+
+CREATE TABLE IF NOT EXISTS public.hosted_execution_audit (
+    audit_id BIGSERIAL PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_hosted_execution_audit_subject
+        CHECK (subject_kind IN ('grant', 'mode', 'request', 'dispatch')),
+    CONSTRAINT ck_hosted_execution_audit_actor_kind
+        CHECK (actor_kind IN ('owner', 'system', 'automatic_grant'))
+);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_audit_strategy
+    ON public.hosted_execution_audit (strategy_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_audit_subject
+    ON public.hosted_execution_audit (subject_kind, subject_id);
+
+CREATE OR REPLACE FUNCTION forbid_hosted_execution_audit_mutation()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'hosted_execution_audit is append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_hosted_execution_audit_immutable
+    ON public.hosted_execution_audit;
+CREATE TRIGGER trg_hosted_execution_audit_immutable
+    BEFORE UPDATE OR DELETE ON public.hosted_execution_audit
+    FOR EACH ROW EXECUTE FUNCTION forbid_hosted_execution_audit_mutation();
+
+CREATE TABLE IF NOT EXISTS public.setup_loss_breaches (
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    risk_day DATE NOT NULL,
+    grant_id TEXT NOT NULL REFERENCES public.hosted_execution_grants(grant_id),
+    operation_id TEXT NOT NULL UNIQUE,
+    threshold_inr DOUBLE PRECISION NOT NULL CHECK (threshold_inr >= 0),
+    net_inr DOUBLE PRECISION NOT NULL CHECK (net_inr <= -threshold_inr),
+    breached_at TIMESTAMPTZ NOT NULL,
+    resolved_at TIMESTAMPTZ,
+    notified_at TIMESTAMPTZ,
+    PRIMARY KEY (account_id, strategy_id, risk_day)
+);
+
+-- =========================================
+-- Platform live-lane settings (Phase 2 UX)
+-- =========================================
+-- The owner's per-lane answer for NEW live exposure, previously expressible only
+-- as the deployment setting ``HOSTED_LIVE_LANES``. A SINGLE row (settings_id = 1)
+-- is what makes "one platform lane policy" a database fact; an ABSENT row means
+-- the deployment env allowlist still decides, which is default-deny. This row
+-- never arms live trading: ``HOSTED_LIVE_ENABLED`` still gates all live
+-- execution, and reductions, exits, the MIS square-off, repair and flatten are
+-- never gated by it.
+CREATE TABLE IF NOT EXISTS public.platform_live_settings (
+    settings_id INTEGER PRIMARY KEY,
+    lanes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    account_daily_loss_cap_inr NUMERIC(18,2),
+    account_daily_loss_mode TEXT NOT NULL DEFAULT 'disabled',
+    loss_alert_state TEXT,
+    loss_alert_claimed_at TIMESTAMPTZ,
+    CONSTRAINT ck_platform_account_loss_mode CHECK (
+        (account_daily_loss_mode = 'disabled' AND account_daily_loss_cap_inr IS NULL)
+        OR (account_daily_loss_mode IN ('alert_only', 'automatic')
+            AND account_daily_loss_cap_inr IS NOT NULL AND account_daily_loss_cap_inr >= 0
+            AND account_daily_loss_cap_inr < 1e16)
+    ),
+    updated_by TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_platform_live_settings_singleton CHECK (settings_id = 1)
+);
+
+CREATE TABLE IF NOT EXISTS public.platform_live_settings_audit (
+    audit_id BIGSERIAL PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    reason TEXT,
+    previous_lanes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    lanes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    previous_account_daily_loss_mode TEXT,
+    account_daily_loss_mode TEXT,
+    previous_account_daily_loss_cap_inr NUMERIC(18,2),
+    account_daily_loss_cap_inr NUMERIC(18,2),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_platform_live_settings_audit_created
+    ON public.platform_live_settings_audit (created_at DESC);
+
+CREATE OR REPLACE FUNCTION forbid_platform_live_settings_audit_mutation()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'platform_live_settings_audit is append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_platform_live_settings_audit_immutable
+    ON public.platform_live_settings_audit;
+CREATE TRIGGER trg_platform_live_settings_audit_immutable
+    BEFORE UPDATE OR DELETE ON public.platform_live_settings_audit
+    FOR EACH ROW EXECUTE FUNCTION forbid_platform_live_settings_audit_mutation();
+
+-- =========================================
+-- Platform option-chain settings
+-- =========================================
+CREATE TABLE IF NOT EXISTS public.platform_options_settings (
+    settings_id INTEGER PRIMARY KEY,
+    always_on JSONB NOT NULL DEFAULT '[]'::jsonb,
+    cadence_sec INTEGER NOT NULL,
+    tick_driven BOOLEAN NOT NULL,
+    min_interval_sec NUMERIC(6,2) NOT NULL,
+    idle_stop_minutes INTEGER NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_platform_options_settings_singleton CHECK (settings_id = 1)
+);
+
+CREATE TABLE IF NOT EXISTS public.platform_options_settings_audit (
+    audit_id BIGSERIAL PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    reason TEXT,
+    previous_always_on JSONB NOT NULL DEFAULT '[]'::jsonb,
+    always_on JSONB NOT NULL DEFAULT '[]'::jsonb,
+    previous_cadence_sec INTEGER NOT NULL,
+    cadence_sec INTEGER NOT NULL,
+    previous_tick_driven BOOLEAN NOT NULL,
+    tick_driven BOOLEAN NOT NULL,
+    previous_min_interval_sec NUMERIC(6,2) NOT NULL,
+    min_interval_sec NUMERIC(6,2) NOT NULL,
+    previous_idle_stop_minutes INTEGER NOT NULL,
+    idle_stop_minutes INTEGER NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_platform_options_settings_audit_created
+    ON public.platform_options_settings_audit (created_at DESC);
+
+CREATE OR REPLACE FUNCTION forbid_platform_options_settings_audit_mutation()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'platform_options_settings_audit is append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_platform_options_settings_audit_immutable
+    ON public.platform_options_settings_audit;
+CREATE TRIGGER trg_platform_options_settings_audit_immutable
+    BEFORE UPDATE OR DELETE ON public.platform_options_settings_audit
+    FOR EACH ROW EXECUTE FUNCTION forbid_platform_options_settings_audit_mutation();
+
+-- Release A1 reduction executor
+CREATE TABLE IF NOT EXISTS public.kite_write_claims (
+    claim_id text CONSTRAINT pk_kite_write_claims PRIMARY KEY,
+    account_id text NOT NULL,
+    exchange text NOT NULL,
+    tradingsymbol text NOT NULL,
+    product text NOT NULL,
+    side text NOT NULL CONSTRAINT ck_kite_write_claims_side CHECK (side IN ('BUY', 'SELL')),
+    quantity integer NOT NULL CONSTRAINT ck_kite_write_claims_quantity CHECK (quantity > 0),
+    purpose text NOT NULL CONSTRAINT ck_kite_write_claims_purpose CHECK (purpose IN ('entry', 'reduction', 'other')),
+    client_order_ref text NOT NULL,
+    broker_order_id text,
+    state text NOT NULL CONSTRAINT ck_kite_write_claims_state CHECK (
+        state IN ('pending', 'placed', 'working', 'terminal', 'unknown', 'not_sent', 'rejected')
+    ),
+    broker_status text,
+    filled_quantity integer NOT NULL DEFAULT 0,
+    fills_accounted_quantity integer NOT NULL DEFAULT 0,
+    source text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS kite_write_claims_open ON public.kite_write_claims (account_id, exchange, tradingsymbol, product)
+    WHERE state IN ('pending', 'placed', 'working', 'unknown')
+       OR (state = 'terminal' AND fills_accounted_quantity < filled_quantity);
+CREATE UNIQUE INDEX IF NOT EXISTS kite_write_claims_ref ON public.kite_write_claims (account_id, client_order_ref);
+
+CREATE TABLE IF NOT EXISTS public.reduction_operations (
+    op_id text CONSTRAINT pk_reduction_operations PRIMARY KEY,
+    parent_id text,
+    chain_key text NOT NULL CONSTRAINT uq_reduction_operations_chain_key UNIQUE,
+    account_id text NOT NULL,
+    exchange text NOT NULL,
+    tradingsymbol text NOT NULL,
+    instrument_token bigint NOT NULL,
+    product text NOT NULL,
+    strategy_id text,
+    run_id text,
+    authority_kind text NOT NULL,
+    operation_id text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    close_side text CONSTRAINT ck_reduction_operations_close_side CHECK (close_side IN ('BUY', 'SELL')),
+    target_qty integer,
+    fingerprint text NOT NULL,
+    rounds_used smallint NOT NULL DEFAULT 0
+        CONSTRAINT ck_reduction_operations_rounds_used CHECK (rounds_used BETWEEN 0 AND 3),
+    filled_qty integer NOT NULL DEFAULT 0,
+    state text NOT NULL CONSTRAINT ck_reduction_operations_state CHECK (
+        state IN ('open', 'working', 'closed', 'partial', 'blocked', 'uncertain', 'exhausted',
+                  'noop', 'mismatch', 'sign_changed', 'administratively_closed')
+    ),
+    accounting_complete boolean NOT NULL DEFAULT false,
+    ledger_version bigint,
+    last_error jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.reduction_operation_orders (
+    op_id text NOT NULL CONSTRAINT fk_reduction_operation_orders_op
+        REFERENCES public.reduction_operations (op_id),
+    round_no smallint NOT NULL,
+    slice_no integer NOT NULL,
+    intent_id text CONSTRAINT fk_reduction_operation_orders_intent
+        REFERENCES public.live_order_intents (intent_id),
+    claim_id text CONSTRAINT fk_reduction_operation_orders_claim
+        REFERENCES public.kite_write_claims (claim_id),
+    tag text NOT NULL,
+    qty integer NOT NULL,
+    broker_order_id text,
+    status text,
+    filled_qty integer NOT NULL DEFAULT 0,
+    fills_ingested_qty integer NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT pk_reduction_operation_orders PRIMARY KEY (op_id, round_no, slice_no)
+);
+
+CREATE TABLE IF NOT EXISTS public.kite_write_budget (
+    day date CONSTRAINT pk_kite_write_budget PRIMARY KEY,
+    count integer NOT NULL CONSTRAINT ck_kite_write_budget_count CHECK (count BETWEEN 0 AND 3000),
+    minute_window jsonb NOT NULL DEFAULT '[]'::jsonb
+);
+
+-- Durable physical order membership for Kite write claims
+ALTER TABLE public.kite_write_claims
+    ADD COLUMN IF NOT EXISTS autoslice boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS receipt_kind text,
+    ADD COLUMN IF NOT EXISTS reconcile_reason text;
+
+CREATE TABLE IF NOT EXISTS public.kite_write_claim_orders (
+    claim_id text NOT NULL CONSTRAINT fk_kite_write_claim_orders_claim
+        REFERENCES public.kite_write_claims (claim_id),
+    account_id text NOT NULL,
+    broker_order_id text NOT NULL,
+    quantity integer,
+    observed_filled_quantity integer,
+    observed_at timestamptz,
+    CONSTRAINT pk_kite_write_claim_orders PRIMARY KEY (account_id, broker_order_id)
+);
+CREATE INDEX IF NOT EXISTS kite_write_claim_orders_claim ON public.kite_write_claim_orders (claim_id);
+
+-- Durable owner-confirmed account close.
+ALTER TABLE public.reduction_operations
+    ADD COLUMN IF NOT EXISTS retained_own_qty integer NOT NULL DEFAULT 0
+        CONSTRAINT ck_reduction_operations_retained_own_qty CHECK (retained_own_qty >= 0);
+CREATE TABLE IF NOT EXISTS public.account_close_operations (
+    operation_id text NOT NULL,
+    account_id text NOT NULL,
+    actor text NOT NULL,
+    reason text NOT NULL,
+    trading_day date NOT NULL,
+    previous_id text,
+    state text NOT NULL,
+    manifest jsonb NOT NULL,
+    progress jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL,
+    CONSTRAINT pk_account_close_operations PRIMARY KEY (operation_id),
+    CONSTRAINT fk_account_close_previous FOREIGN KEY (previous_id)
+        REFERENCES public.account_close_operations (operation_id),
+    CONSTRAINT ck_account_close_state CHECK (state IN ('open', 'working', 'blocked', 'complete'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS account_close_open_account ON public.account_close_operations (account_id)
+    WHERE state IN ('open', 'working');
+CREATE TABLE IF NOT EXISTS public.strategy_position_conversions (
+    id text PRIMARY KEY,
+    strategy_id text NOT NULL,
+    owner_id text NOT NULL,
+    account_id text NOT NULL,
+    execution_environment text NOT NULL CHECK (execution_environment IN ('live', 'paper')),
+    idempotency_key text NOT NULL,
+    exchange text NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    tradingsymbol text NOT NULL,
+    quantity integer NOT NULL CHECK (quantity > 0),
+    state text NOT NULL CHECK (state IN ('sending', 'unknown', 'converted', 'refused')),
+    evidence jsonb NOT NULL,
+    reason text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (strategy_id, account_id, execution_environment, idempotency_key),
+    FOREIGN KEY (strategy_id, owner_id, account_id)
+        REFERENCES public.strategies (id, owner_id, account_scope) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_position_conversion_pending
+    ON public.strategy_position_conversions (account_id, tradingsymbol)
+    WHERE execution_environment = 'live' AND state IN ('sending', 'unknown');
+
+-- Journal v3 trade ownership, review and observation evidence.
+CREATE TABLE IF NOT EXISTS public.journal_fill_reassignments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id TEXT NOT NULL,
+    trade_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    original_worker_run_id TEXT NOT NULL,
+    from_option_run_id TEXT NOT NULL REFERENCES public.option_run_states(strategy_run_id),
+    to_option_run_id TEXT NOT NULL REFERENCES public.option_run_states(strategy_run_id),
+    to_worker_run_id TEXT NOT NULL REFERENCES public.strategy_run_bindings(strategy_run_id),
+    to_leg_id TEXT NOT NULL,
+    actor TEXT NOT NULL CHECK (btrim(actor) <> ''),
+    reason TEXT NOT NULL CHECK (btrim(reason) <> ''),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    evidence JSONB NOT NULL,
+    UNIQUE (account_id, trade_id),
+    FOREIGN KEY (account_id, trade_id) REFERENCES public.order_trade_fills(account_id, trade_id),
+    CHECK (from_option_run_id <> to_option_run_id)
+);
+
+CREATE OR REPLACE FUNCTION public.journal_reassignment_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'journal fill reassignments are append-only';
+END
+$$;
+
+CREATE OR REPLACE TRIGGER journal_reassignment_immutable
+BEFORE UPDATE OR DELETE ON public.journal_fill_reassignments
+FOR EACH ROW EXECUTE FUNCTION public.journal_reassignment_immutable();
+
+CREATE INDEX IF NOT EXISTS journal_reassignments_target_run
+ON public.journal_fill_reassignments (to_option_run_id);
+
+CREATE INDEX IF NOT EXISTS journal_reassignments_source_run
+ON public.journal_fill_reassignments (from_option_run_id);
+
+CREATE OR REPLACE FUNCTION public.journal_apply_option_fill_ownership() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    correction public.journal_fill_reassignments%ROWTYPE;
+    source_step jsonb;
+    remaining jsonb;
+BEGIN
+    FOR correction IN SELECT *
+        FROM public.journal_fill_reassignments
+        WHERE from_option_run_id = NEW.strategy_run_id OR to_option_run_id = NEW.strategy_run_id
+        ORDER BY created_at, id
+    LOOP
+        SELECT coalesce(jsonb_agg(item ORDER BY ordinal), '[]'::jsonb) INTO NEW.trades
+        FROM jsonb_array_elements(NEW.trades) WITH ORDINALITY AS entries(item, ordinal)
+        WHERE (item ->> 'order_id', item ->> 'trade_id') IS DISTINCT FROM
+              (correction.order_id, correction.trade_id);
+        IF correction.to_option_run_id = NEW.strategy_run_id THEN
+            NEW.trades := NEW.trades || jsonb_build_array(correction.evidence -> 'target_trade');
+            CONTINUE;
+        END IF;
+        source_step := correction.evidence -> 'source_step';
+        IF source_step IS NULL OR source_step = 'null'::jsonb THEN
+            CONTINUE;
+        END IF;
+        SELECT coalesce(jsonb_agg(item ORDER BY ordinal), '[]'::jsonb) INTO NEW.trades
+        FROM jsonb_array_elements(NEW.trades) WITH ORDINALITY AS entries(item, ordinal)
+        WHERE (item ->> 'plan_id', item ->> 'step_no') IS DISTINCT FROM
+              (source_step ->> 'plan_id', source_step ->> 'step_no');
+        SELECT coalesce(jsonb_agg(jsonb_build_object(
+            'plan_id', source_step ->> 'plan_id', 'step_no', source_step -> 'step_no',
+            'leg_id', source_step ->> 'leg_id', 'order_id', fill.order_id, 'trade_id', fill.trade_id,
+            'tradingsymbol', fill.tradingsymbol, 'transaction_type', fill.transaction_type,
+            'quantity', fill.quantity, 'price', fill.price, 'recorded_at', fill.fill_timestamp,
+            'source', 'journal_fill_reassignment'
+        ) ORDER BY fill.fill_timestamp, fill.trade_id), '[]'::jsonb) INTO remaining
+        FROM public.order_trade_fills fill
+        WHERE fill.account_id = correction.account_id
+          AND (source_step -> 'order_ids') ? fill.order_id
+          AND NOT EXISTS (
+              SELECT 1 FROM public.journal_fill_reassignments moved
+              WHERE moved.account_id = fill.account_id AND moved.trade_id = fill.trade_id
+                AND moved.from_option_run_id = NEW.strategy_run_id
+          );
+        NEW.trades := NEW.trades || remaining;
+    END LOOP;
+    RETURN NEW;
+END
+$$;
+
+CREATE OR REPLACE TRIGGER journal_apply_option_fill_ownership
+BEFORE UPDATE OF trades ON public.option_run_states
+FOR EACH ROW EXECUTE FUNCTION public.journal_apply_option_fill_ownership();
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_trade_ids (
+    environment TEXT NOT NULL CHECK (environment IN ('live', 'paper')),
+    account_id TEXT NOT NULL,
+    trade_key TEXT NOT NULL,
+    trade_id UUID NOT NULL UNIQUE,
+    PRIMARY KEY (environment, account_id, trade_key)
+);
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_episode_links (
+    trade_id UUID NOT NULL REFERENCES public.journal_v3_trade_ids(trade_id),
+    episode_id UUID NOT NULL REFERENCES public.journal_episodes(id),
+    PRIMARY KEY (trade_id, episode_id)
+);
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_reviews (
+    owner_id TEXT NOT NULL,
+    environment TEXT NOT NULL CHECK (environment IN ('live', 'paper')),
+    trading_date DATE NOT NULL,
+    as_of TIMESTAMPTZ NOT NULL,
+    narrative TEXT NOT NULL,
+    PRIMARY KEY (owner_id, environment, trading_date)
+);
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_fill_activity (
+    environment TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    trading_date DATE NOT NULL,
+    changed_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (environment, account_id, trading_date)
+);
+CREATE INDEX IF NOT EXISTS journal_v3_fill_activity_changed ON public.journal_v3_fill_activity (changed_at);
+
+CREATE OR REPLACE FUNCTION public.journal_capture_fill_activity() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    mode text;
+    account text;
+    filled_at timestamptz;
+    previous_at timestamptz;
+BEGIN
+    IF TG_TABLE_NAME = 'order_trade_fills' THEN
+        mode := 'live';
+        account := NEW.account_id;
+        filled_at := NEW.fill_timestamp;
+        IF TG_OP = 'UPDATE' THEN previous_at := OLD.fill_timestamp; END IF;
+    ELSE
+        mode := 'paper';
+        account := NEW.account_scope;
+        filled_at := NEW.trade_timestamp;
+        IF TG_OP = 'UPDATE' THEN previous_at := OLD.trade_timestamp; END IF;
+    END IF;
+    INSERT INTO public.journal_v3_fill_activity
+    SELECT mode, account, trade_day, clock_timestamp()
+    FROM (
+        SELECT DISTINCT (at AT TIME ZONE 'Asia/Kolkata')::date AS trade_day
+        FROM unnest(ARRAY[filled_at, previous_at]) AS times(at) WHERE at IS NOT NULL
+    ) days ORDER BY trade_day
+    ON CONFLICT (environment, account_id, trading_date) DO UPDATE
+        SET changed_at = greatest(journal_v3_fill_activity.changed_at, EXCLUDED.changed_at);
+    RETURN NEW;
+END
+$$;
+CREATE OR REPLACE TRIGGER journal_capture_live_fill
+AFTER INSERT OR UPDATE OF fill_timestamp, quantity, price ON public.order_trade_fills
+FOR EACH ROW EXECUTE FUNCTION public.journal_capture_fill_activity();
+CREATE OR REPLACE TRIGGER journal_capture_paper_fill
+AFTER INSERT OR UPDATE OF trade_timestamp, quantity, price ON public.paper_trades
+FOR EACH ROW EXECUTE FUNCTION public.journal_capture_fill_activity();
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_archives (
+    trade_id UUID PRIMARY KEY REFERENCES public.journal_v3_trade_ids(trade_id),
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    archived_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_position_observations (
+    environment TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    instrument_token BIGINT NOT NULL,
+    product TEXT NOT NULL,
+    observed_at TIMESTAMPTZ NOT NULL,
+    quantity INTEGER NOT NULL,
+    mark NUMERIC,
+    PRIMARY KEY (environment, account_id, instrument_token, product, observed_at)
+);
+
+CREATE OR REPLACE FUNCTION public.journal_capture_position() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.last_updated_source = 'reconcile' THEN
+            INSERT INTO public.journal_v3_position_observations VALUES (
+                'live', OLD.account_id, OLD.instrument_token, OLD.product,
+                transaction_timestamp(), 0, NULL
+            ) ON CONFLICT DO NOTHING;
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF TG_TABLE_NAME = 'account_positions' AND NEW.last_reconciled_at IS NOT NULL THEN
+        INSERT INTO public.journal_v3_position_observations VALUES (
+            'live', NEW.account_id, NEW.instrument_token, NEW.product,
+            NEW.last_reconciled_at, NEW.net_quantity, NEW.last_price
+        ) ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE OR REPLACE TRIGGER journal_capture_position
+AFTER INSERT OR DELETE OR UPDATE OF last_reconciled_at ON public.account_positions
+FOR EACH ROW EXECUTE FUNCTION public.journal_capture_position();
+
+CREATE OR REPLACE FUNCTION public.journal_capture_paper_position() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    position_changed boolean := TG_OP <> 'UPDATE';
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        position_changed := (NEW.net_quantity, NEW.average_price, NEW.buy_quantity, NEW.sell_quantity,
+                             NEW.buy_value, NEW.sell_value, NEW.realized_pnl)
+            IS DISTINCT FROM (OLD.net_quantity, OLD.average_price, OLD.buy_quantity, OLD.sell_quantity,
+                              OLD.buy_value, OLD.sell_value, OLD.realized_pnl);
+        IF NOT position_changed AND date_trunc('minute', NEW.updated_at) = date_trunc('minute', OLD.updated_at) THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+
+    -- paper_positions holds the current tick. Save the last actual mark before
+    -- crossing a minute, changing exposure or removing the position.
+    IF TG_OP <> 'INSERT' THEN
+        INSERT INTO public.journal_v3_position_observations VALUES (
+            'paper', OLD.account_scope, OLD.instrument_token, OLD.product,
+            OLD.updated_at, OLD.net_quantity, CASE WHEN OLD.net_quantity <> 0
+                THEN OLD.average_price + OLD.unrealized_pnl / OLD.net_quantity END
+        ) ON CONFLICT DO NOTHING;
+        IF TG_OP = 'DELETE' OR NOT position_changed THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+
+    INSERT INTO public.journal_v3_position_observations VALUES (
+        'paper', NEW.account_scope, NEW.instrument_token, NEW.product,
+        NEW.updated_at, NEW.net_quantity, CASE WHEN NEW.net_quantity <> 0
+            THEN NEW.average_price + NEW.unrealized_pnl / NEW.net_quantity END
+    ) ON CONFLICT (environment, account_id, instrument_token, product, observed_at)
+        DO UPDATE SET quantity = EXCLUDED.quantity, mark = EXCLUDED.mark;
+    RETURN NEW;
+END
+$$;
+CREATE OR REPLACE TRIGGER journal_capture_paper_position
+AFTER INSERT OR UPDATE OR DELETE ON public.paper_positions
+FOR EACH ROW EXECUTE FUNCTION public.journal_capture_paper_position();
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_protection_observations (
+    option_run_id TEXT NOT NULL REFERENCES public.option_run_states(strategy_run_id) ON DELETE CASCADE,
+    observed_at TIMESTAMPTZ NOT NULL,
+    mtm NUMERIC,
+    index_ltp NUMERIC,
+    PRIMARY KEY (option_run_id, observed_at)
+);
+
+CREATE OR REPLACE FUNCTION public.journal_capture_option_observation() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    metrics jsonb := NEW.metadata -> 'protection_metrics';
+    observations jsonb := NEW.metadata -> 'protection_metric_observations';
+    mtm_at timestamptz := (observations #>> '{strategy_mtm,observed_at}')::timestamptz;
+    index_at timestamptz := (observations #>> '{index_ltp,observed_at}')::timestamptz;
+BEGIN
+    IF mtm_at IS NOT NULL AND jsonb_typeof(metrics -> 'strategy_mtm') = 'number' THEN
+        INSERT INTO public.journal_v3_protection_observations (option_run_id, observed_at, mtm)
+        VALUES (NEW.strategy_run_id, mtm_at, (metrics ->> 'strategy_mtm')::numeric)
+        ON CONFLICT (option_run_id, observed_at) DO NOTHING;
+    END IF;
+    IF index_at IS NOT NULL AND jsonb_typeof(metrics -> 'index_ltp') = 'number' THEN
+        INSERT INTO public.journal_v3_protection_observations (option_run_id, observed_at, index_ltp)
+        VALUES (NEW.strategy_run_id, index_at, (metrics ->> 'index_ltp')::numeric)
+        ON CONFLICT (option_run_id, observed_at) DO UPDATE
+            SET index_ltp = EXCLUDED.index_ltp
+            WHERE journal_v3_protection_observations.index_ltp IS NULL;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE OR REPLACE TRIGGER journal_capture_option_observation
+AFTER UPDATE OF metadata ON public.option_run_states
+FOR EACH ROW WHEN (
+    OLD.metadata -> 'protection_metric_observations' IS DISTINCT FROM
+    NEW.metadata -> 'protection_metric_observations'
+) EXECUTE FUNCTION public.journal_capture_option_observation();
+
+CREATE TABLE IF NOT EXISTS public.journal_v3_protection_triggers (
+    worker_run_id TEXT NOT NULL,
+    option_run_id TEXT,
+    claim_key TEXT NOT NULL,
+    triggered_at TIMESTAMPTZ NOT NULL,
+    state JSONB NOT NULL,
+    configuration JSONB,
+    trailing_stops JSONB,
+    PRIMARY KEY (worker_run_id, claim_key)
+);
+CREATE INDEX IF NOT EXISTS journal_v3_protection_triggers_option
+ON public.journal_v3_protection_triggers (option_run_id, triggered_at);
+
+CREATE OR REPLACE FUNCTION public.journal_capture_protection_trigger() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    state jsonb := NEW.runtime_state_json -> 'backend_protection_state';
+    run_id text := nullif(state #>> '{details,option_run_id}', '');
+BEGIN
+    IF state ->> 'status' = 'triggered' AND state ->> 'triggered_rule' <> '' THEN
+        INSERT INTO public.journal_v3_protection_triggers
+            (worker_run_id, option_run_id, claim_key, triggered_at, state, configuration, trailing_stops)
+        VALUES (
+            NEW.strategy_run_id, run_id,
+            coalesce(state ->> 'exit_claim_id', state ->> 'generation', 'legacy'),
+            coalesce((state ->> 'exit_claimed_at')::timestamptz, statement_timestamp()),
+            state,
+            NEW.runtime_state_json -> 'backend_protection',
+            (SELECT metadata -> 'trailing_stops' FROM public.option_run_states
+             WHERE strategy_run_id = run_id)
+        ) ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE OR REPLACE TRIGGER journal_capture_protection_trigger
+AFTER UPDATE OF runtime_state_json ON public.algo_worker_runs
+FOR EACH ROW WHEN (
+    OLD.runtime_state_json -> 'backend_protection_state' IS DISTINCT FROM
+    NEW.runtime_state_json -> 'backend_protection_state'
+) EXECUTE FUNCTION public.journal_capture_protection_trigger();
+
+-- Strategy ideas parent the existing canonical setup identities.
+CREATE TABLE IF NOT EXISTS public.strategy_ideas (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    structure TEXT,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_strategy_ideas_kind CHECK (kind IN ('code', 'options')),
+    CONSTRAINT ck_strategy_ideas_status CHECK (status IN ('active', 'archived')),
+    CONSTRAINT uq_strategy_ideas_owner_name UNIQUE (owner_id, name),
+    CONSTRAINT uq_strategy_ideas_id_owner UNIQUE (id, owner_id)
+);
+
+ALTER TABLE public.strategies ADD COLUMN IF NOT EXISTS idea_id TEXT;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_strategies_idea_owner'
+                   AND conrelid = 'public.strategies'::regclass) THEN
+        ALTER TABLE public.strategies ADD CONSTRAINT fk_strategies_idea_owner
+            FOREIGN KEY (idea_id, owner_id)
+            REFERENCES public.strategy_ideas (id, owner_id) ON DELETE RESTRICT;
+    END IF;
+END
+$$;
+CREATE INDEX IF NOT EXISTS idx_strategies_idea_id ON public.strategies (idea_id);
+
+CREATE TABLE IF NOT EXISTS public.strategy_idea_launches (
+    owner_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    setup_id TEXT NOT NULL,
+    job_id TEXT,
+    result JSONB NOT NULL,
+    PRIMARY KEY (owner_id, idempotency_key),
+    FOREIGN KEY (setup_id, owner_id)
+        REFERENCES public.hosted_strategies (id, owner_id) ON DELETE CASCADE,
+    CONSTRAINT uq_strategy_idea_launches_job UNIQUE (job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_strategy_idea_launches_setup ON public.strategy_idea_launches (setup_id);

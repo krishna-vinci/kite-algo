@@ -22,6 +22,7 @@ mode does not exist in SQLite.
 from __future__ import annotations
 
 import os
+import uuid
 
 import pytest
 from sqlalchemy import create_engine, select, text
@@ -41,7 +42,6 @@ from backend.workflows.repository import (
 from backend.workflows.service import EvaluationService
 
 PG_URL = os.environ.get("ALERTS_TEST_DATABASE_URL", "")
-PROBE_DATABASE = "kite_catalog_probe"
 
 pytestmark = pytest.mark.skipif(
     not PG_URL,
@@ -80,25 +80,23 @@ def probe_database():
     the metadata.
     """
     url = make_url(PG_URL)
+    name = f"kite_catalog_probe_{uuid.uuid4().hex[:10]}"
     admin = create_engine(
         url.set(database="postgres"), isolation_level="AUTOCOMMIT", poolclass=NullPool
     )
-    with admin.connect() as connection:
-        connection.execute(text(f"DROP DATABASE IF EXISTS {PROBE_DATABASE}"))
-        connection.execute(text(f"CREATE DATABASE {PROBE_DATABASE}"))
-    admin.dispose()
-
-    engine = create_engine(url.set(database=PROBE_DATABASE), poolclass=NullPool)
-    Base.metadata.create_all(engine)
-    yield engine
-    engine.dispose()
-
-    admin = create_engine(
-        url.set(database="postgres"), isolation_level="AUTOCOMMIT", poolclass=NullPool
-    )
-    with admin.connect() as connection:
-        connection.execute(text(f"DROP DATABASE IF EXISTS {PROBE_DATABASE}"))
-    admin.dispose()
+    try:
+        with admin.connect() as connection:
+            connection.execute(text(f"CREATE DATABASE {name}"))
+        engine = create_engine(url.set(database=name), poolclass=NullPool)
+        try:
+            Base.metadata.create_all(engine)
+            yield engine
+        finally:
+            engine.dispose()
+            with admin.connect() as connection:
+                connection.execute(text(f"DROP DATABASE {name}"))
+    finally:
+        admin.dispose()
 
 
 def test_the_probe_database_really_has_no_catalog(probe_database) -> None:

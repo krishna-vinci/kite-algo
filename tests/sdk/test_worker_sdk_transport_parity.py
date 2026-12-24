@@ -117,6 +117,9 @@ def _run_sync_requests() -> list[dict[str, Any]]:
             event_type=None,
         )
     )
+    client.log_decision_event(
+        "run-1", decision_type="note", action="skip", summary="No signal", session_nonce="nonce-1",
+    )
     return [_canonical_request(request) for request in captured]
 
 
@@ -184,6 +187,9 @@ async def _run_async_requests(captured: list[Any]) -> None:
         ):
             events.append(event)
         assert events == [{"cursor": 1, "event_type": "order.updated"}]
+        await client.log_decision_event(
+            "run-1", decision_type="note", action="skip", summary="No signal", session_nonce="nonce-1",
+        )
     finally:
         await client.close()
 
@@ -218,3 +224,6 @@ def test_real_transports_serialize_equivalent_reads_mutations_and_streams():
         ("symbol", "NSE:INFY"),
     )
     assert sync_requests[5]["query"] == (("after_cursor", "0"), ("limit", "0"))
+    assert sync_requests[6]["path"].endswith("/worker/runs/run-1/decision-events")
+    assert sync_requests[6]["headers"]["x-worker-session-nonce"] == "nonce-1"
+    assert sync_requests[6]["body"] == {"decision_type": "note", "action": "skip", "summary": "No signal"}

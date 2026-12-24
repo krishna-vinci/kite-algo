@@ -305,28 +305,6 @@ export async function fetchAlertsWorkflowRevisions(
   );
 }
 
-export async function fetchAlertsWorkflowYaml(
-  workflowId: string,
-  params: { revision?: number | null; scope?: string | null } = {},
-): Promise<{
-  ok: boolean;
-  workflow_id: string;
-  revision: number;
-  revision_id: string;
-  revision_status: string;
-  canonical_hash: string;
-  yaml: string;
-  round_trip: string;
-}> {
-  const search = new URLSearchParams();
-  if (params.revision != null) search.set("revision", String(params.revision));
-  if (params.scope) search.set("scope", params.scope);
-  const qs = search.toString();
-  return apiFetch(
-    `${BASE}/workflows/${encodeURIComponent(workflowId)}/yaml${qs ? `?${qs}` : ""}`,
-  );
-}
-
 export async function fetchAlertsWorkflowHealth(
   workflowId: string,
   scope?: string | null,
@@ -558,13 +536,6 @@ export async function fetchAlertsScreenerAttachments(
 
 export async function fetchAlertsProducers(scope?: string | null): Promise<AlertsProducersResponse> {
   return apiFetch<AlertsProducersResponse>(`${BASE}/signals/producers${scopeQuery(scope)}`);
-}
-
-export async function fetchAlertsProducer(
-  name: string,
-  scope?: string | null,
-): Promise<{ ok: boolean; producer: AlertsProducersResponse["producers"][number] }> {
-  return apiFetch(`${BASE}/signals/producers/${encodeURIComponent(name)}${scopeQuery(scope)}`);
 }
 
 export async function createAlertsProducer(

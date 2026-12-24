@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Iterable
@@ -114,35 +113,4 @@ def build_environment_episode_metrics(outcomes: Iterable[EpisodeOutcome]) -> dic
         "mae": None,
         "mfe": None,
         "r_multiple": None,
-    }
-
-
-@dataclass(slots=True)
-class StrategyTemplateScorecard:
-    template_id: str
-    strategy_family: str
-    display_name: str
-    metrics: dict[str, Any]
-
-
-def build_strategy_template_scorecards(rows: Iterable[dict[str, Any]]) -> list[StrategyTemplateScorecard]:
-    scorecards: list[StrategyTemplateScorecard] = []
-    for row in rows:
-        scorecards.append(
-            StrategyTemplateScorecard(
-                template_id=str(row.get("template_id") or ""),
-                strategy_family=str(row.get("strategy_family") or "unknown_strategy"),
-                display_name=str(row.get("display_name") or row.get("template_key") or row.get("template_id") or "Unknown"),
-                metrics=dict(row.get("metrics") or {}),
-            )
-        )
-    return scorecards
-
-
-def build_paper_live_comparison(*, template_id: str, paper_metrics: dict[str, Any], live_metrics: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "template_id": template_id,
-        "paper": paper_metrics,
-        "live": live_metrics,
-        "combined": None,
     }

@@ -9,6 +9,7 @@ It gives traders and strategy developers one backend-owned control plane for bro
 ## Quick links
 
 - [Quick start](#quick-start)
+- [Create your first Python strategy in Practice](documents/code-strategies.md)
 - [Production auth and admin password hash](#production-auth-and-admin-password-hash)
 - [Why traders use it](#why-traders-use-it)
 - [Trader-facing capabilities](#trader-facing-capabilities)
@@ -71,10 +72,10 @@ Start here:
 Current public package install:
 
 ```bash
-python3 -m pip install kite-algo-worker==0.13.0
+python3 -m pip install kite-algo-worker==0.14.0
 ```
 
-`kite-algo-worker==0.13.0` is the 0.13.0 release described by this branch; publication from the `kite-algo-worker-v0.13.0` tag requires the release gate.
+`kite-algo-worker==0.14.0` is the 0.14.0 release described by this branch; publication from the `kite-algo-worker-v0.14.0` tag requires the release gate.
 
 ## Quick start
 
@@ -180,7 +181,7 @@ At startup, the app accepts `APP_ADMIN_PASSWORD`, `APP_ADMIN_PASSWORD_HASH`, `AP
 | App bootstrap and auth | Startup, middleware, auth config validation, request protection | `main.py`, `app/`, `api/routers/auth.py` |
 | Broker session layer | Own Kite login/session lifecycle and broker-facing services | `broker_api/` |
 | Typed API layer | Stable contracts for frontend and workers | `api/routers/`, `api/services/`, `api/repositories/` |
-| Algo runtime | Strategy lifecycle, attribution, execution wiring | `algo_runtime/` |
+| Runtime helpers | Shared account scope, order intent, attribution, and candle reads | `algo_runtime/` |
 | Options core | Options sessions, strategy flows, protection, and execution helpers | `options/` |
 | Paper runtime | Durable simulated execution state | `paper_runtime/` |
 | Execution accounting | Shared attribution and cost contracts | `execution_accounting/` |

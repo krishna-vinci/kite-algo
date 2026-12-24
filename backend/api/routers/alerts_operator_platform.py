@@ -17,7 +17,7 @@ concurrency.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
@@ -40,10 +40,8 @@ from backend.api.schemas.universes import (
     UniverseRevisionsResponse,
     UniverseSummary,
 )
-from backend.api.schemas.screeners import ScreenerPreviewRequest
 from backend.api.services.alerts_operator import require_operator_scope
 from backend.api.services.csrf import enforce_same_origin
-from backend.api.routers.worker_screeners import preview_screener_for
 from backend.api.routers.worker_signals import (
     ProducerCreateRequest,
     _producer_payload,
@@ -465,39 +463,6 @@ async def trigger_screener_run(
     return {"ok": True, "run_id": str(run.id), "status": str(run.status)}
 
 
-@router.get("/screeners/{workflow_id}/events")
-async def list_screener_events(
-    request: Request,
-    workflow_id: str,
-    scope: str = Depends(require_operator_scope),
-    session_factory: Any = Depends(_alerts_db),
-    limit: int = Query(50, ge=1, le=200),
-    offset: int = Query(0, ge=0),
-):
-    """Attachment events: entry/exit/top_n/rank_delta firings for this screener."""
-    _require_screener(session_factory, workflow_id, scope)
-    events = _screener_helper("list_workflow_events")(
-        _screener_helper("_session_factory")(request),
-        str(workflow_id),
-        limit=limit,
-        offset=offset,
-    )
-    return {
-        "ok": True,
-        "workflow_id": workflow_id,
-        "events": [
-            {
-                "event_id": str(event.id),
-                "fired_at": _iso(event.fired_at),
-                "evidence": dict(event.evidence or {}),
-            }
-            for event in events
-        ],
-        "limit": limit,
-        "offset": offset,
-    }
-
-
 @router.get("/screeners/{workflow_id}/attachments")
 async def list_screener_attachments(
     request: Request,
@@ -603,22 +568,6 @@ async def list_screener_attachments(
             "seen a complete run and will only initialize on the next one"
         ),
     }
-
-
-@router.post("/screeners/preview")
-async def preview_screener(
-    request: Request,
-    payload: ScreenerPreviewRequest,
-    scope: str = Depends(require_operator_scope),
-):
-    """Pure screener dry-run. Persists nothing and sends nothing.
-
-    Calls the SAME function the worker route calls, with the owner the server
-    authorized — so the preview an operator sees is the preview the SDK would
-    get, and the two cannot drift.
-    """
-    enforce_same_origin(request)
-    return preview_screener_for(request, scope, payload)
 
 
 # ---------------------------------------------------------------------------

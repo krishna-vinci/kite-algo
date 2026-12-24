@@ -1,5 +1,6 @@
 "use client";
 
+import { plainWord } from "@/lib/format";
 import { AlertCircleIcon } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -50,7 +51,7 @@ export function UniverseDetailPage({
         <AlertTitle>{notFound ? "Universe not found" : "Could not load this universe"}</AlertTitle>
         <AlertDescription>
           {notFound
-            ? "This universe does not exist in the selected scope."
+            ? "This universe was not found for this account."
             : alertsErrorMessage(universeQuery.error, "The request failed.")}
         </AlertDescription>
       </Alert>
@@ -74,7 +75,7 @@ export function UniverseDetailPage({
         />
         <SectionLabel eyebrow="Universe" />
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Badge variant="outline">{universe.kind}</Badge>
+          <Badge variant="outline">{plainWord(universe.kind)}</Badge>
           <Badge variant={universe.enabled ? "secondary" : "destructive"}>
             {universe.enabled ? "enabled" : "disabled"}
           </Badge>
@@ -95,7 +96,7 @@ export function UniverseDetailPage({
           {resolve.isPending ? "Resolving…" : "Resolve now"}
         </Button>
         <span className="text-xs text-muted-foreground">
-          Resolution consults the live catalog and persists a new revision.
+          Refreshing reads the latest list and saves a new version.
         </span>
         {resolve.error ? (
           <span className="text-xs text-rose-300">
@@ -105,7 +106,7 @@ export function UniverseDetailPage({
       </div>
 
       <Panel tone="subtle">
-        <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+        <p className="text-xs text-muted-foreground/60">
           Current membership
         </p>
         {members.length === 0 ? (
@@ -125,7 +126,7 @@ export function UniverseDetailPage({
       </Panel>
 
       <div className="flex flex-col gap-2">
-        <h3 className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+        <h3 className="text-xs text-muted-foreground/60">
           Revision history
         </h3>
         {revisionsQuery.isLoading ? (

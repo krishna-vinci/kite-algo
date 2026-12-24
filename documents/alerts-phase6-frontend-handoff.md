@@ -188,7 +188,6 @@ owner-scoped. Base path is `/api/alerts`. All responses are JSON.
 | Resume | `POST /workflows/{workflow_id}/resume` |
 | Archive | `POST /workflows/{workflow_id}/archive` |
 | Read the definition as YAML | `GET /workflows/{workflow_id}/yaml?revision=N` |
-| Export document + YAML | `GET /workflows/{workflow_id}/export?revision=N` |
 | See signal history | `GET /workflows/{workflow_id}/events?limit=50&offset=0` |
 | See whether it is actually receiving data | `GET /workflows/{workflow_id}/health` |
 
@@ -197,7 +196,6 @@ owner-scoped. Base path is `/api/alerts`. All responses are JSON.
 | User action | Call |
 | --- | --- |
 | "Did my alert go out?" | `GET /workflows/{workflow_id}/deliveries?limit=50&offset=0&status=failed` |
-| Per-attempt detail for one delivery | `GET /deliveries/{delivery_id}/attempts` |
 
 ### Channels
 
@@ -242,9 +240,7 @@ A screener **is** a workflow with a `screener` block. `{workflow_id}` is the wor
 | Run history | `GET /screeners/{workflow_id}/runs?limit=20&offset=0` |
 | One run with ranked members | `GET /screener-runs/{run_id}?limit=100&offset=0` |
 | Trigger a run now | `POST /screeners/{workflow_id}/runs?idempotency_key=...` |
-| Attachment events | `GET /screeners/{workflow_id}/events?limit=50&offset=0` |
 | **Attachment baselines** | `GET /screeners/{workflow_id}/attachments?revision=N` |
-| Dry-run a screener | `POST /screeners/preview` |
 
 ### External producers
 

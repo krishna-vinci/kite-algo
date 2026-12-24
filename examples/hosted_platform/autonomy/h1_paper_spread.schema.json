@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paper NIFTY bull call spread",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["enter_above"],
+  "properties": {
+    "enter_above": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Enter when the fresh NIFTY index price is strictly above this level."
+    },
+    "lots": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1
+    },
+    "expiry": {
+      "type": "string",
+      "minLength": 1,
+      "default": "next_week",
+      "description": "A later expiry, such as next_week or an available YYYY-MM-DD date."
+    }
+  }
+}
