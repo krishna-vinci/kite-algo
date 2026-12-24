@@ -65,11 +65,11 @@ def strategy_pnl(strategy_id: str, environment: str, *, session_factory=None, no
     return pnl_from_trades(trades, prior)
 
 
-def strategy_pnl_by_setup(db, *, owner, environment, now, idea_id=None, summary_only=False):
+def strategy_pnl_by_setup(db, *, owner, environment, now, idea_id=None, summary_only=False, open_costs_by_setup=None):
     """Setup summaries need the latest P&L, detailed trades also need the intratrade path."""
     current, _ = load_trades(
         db, environment=environment, owner=owner, idea_id=idea_id, cutoff=now,
-        observations="latest" if summary_only else True,
+        observations="latest" if summary_only else True, open_costs_by_setup=open_costs_by_setup,
     )
     trades = defaultdict(list)
     for trade in current:

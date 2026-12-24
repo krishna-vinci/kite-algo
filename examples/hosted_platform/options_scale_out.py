@@ -95,7 +95,7 @@ def _confirmed_units(run, pnl):
 
 
 def _estimate(before, after):
-    """Match paper fallback rates, excluding hedge offsets and slippage."""
+    """Estimate an NFO roll, excluding hedge offsets and slippage."""
     def values(legs):
         return {leg["symbol"]: (leg["quantity"] * (1 if leg["side"] == "BUY" else -1),
                                 Decimal(str(leg["price"]))) for leg in legs}
@@ -107,7 +107,15 @@ def _estimate(before, after):
         prior, old_price = old.get(symbol, (0, None))
         change = (qty - prior) * (price or old_price)
         cash -= change
-        charges += (abs(change) * Decimal("0.0005")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if change:
+            # This example also runs standalone without imports from the server.
+            premium = abs(change)
+            exchange = premium * Decimal("0.0003553")
+            sebi = premium * Decimal("0.000001")
+            levy = premium * Decimal("0.0015" if change < 0 else "0.00003")
+            gst = (20 + exchange + sebi) * Decimal("0.18")
+            charges += 20 + sum(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                                for value in (exchange, sebi, levy, gst))
         delta = change if (qty or prior) > 0 else -change * Decimal("1.25")
         margin += delta
         peak_add += max(0, delta)

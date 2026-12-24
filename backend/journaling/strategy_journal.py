@@ -153,7 +153,7 @@ def _scope_lock(db):
 
 def load_trades(
     db, *, environment, cutoff, owner=None, strategy_id=None, idea_id=None,
-    day_start=None, historical=False, persist=False, observations=True, open_costs=None,
+    day_start=None, historical=False, persist=False, observations=True, open_costs=None, open_costs_by_setup=None,
 ):
     trades, incidents = [], []
     if persist:
@@ -161,13 +161,20 @@ def load_trades(
     for account, strategies, runs, plans, fills, positions, changes in load_strategy_evidence(
         db, environment=environment, cutoff=cutoff, owner=owner, strategy_id=strategy_id, idea_id=idea_id,
     ):
+        if open_costs_by_setup is not None:
+            # Keep known empty books distinct from unlinked legacy strategies.
+            for sid in strategies:
+                open_costs_by_setup[sid] = {}
         folded = fold_episodes(fills, changes, cutoff)
         capacity = defaultdict(int)
         for episode in folded:
             for key, pos in episode.open_positions.items():
                 capacity[(key, pos.quantity > 0)] += abs(pos.quantity)
-                if open_costs is not None and episode.option_run_id is None:
-                    open_costs[key] = round(float(pos.average), 4)
+                if episode.option_run_id is None:
+                    if open_costs is not None:
+                        open_costs[key] = round(float(pos.average), 4)
+                    if open_costs_by_setup is not None:
+                        open_costs_by_setup[episode.strategy_id][key] = round(float(pos.average), 4)
         workers = {fill["worker_run"] for fill in fills if fill["worker_run"]}
         workers.update(run["worker_run_id"] for run in runs.values() if run["worker_run_id"])
         mark_runs = {

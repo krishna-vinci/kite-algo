@@ -1290,8 +1290,9 @@ def test_paper_roll_estimate_matches_platform_fallback_cost_and_margin():
     margins = [PaperMarginEngine().required_margin(
         side="SELL", product="NRML", quantity=20, reference_price=Decimal(row["price"]), instrument_type="CE"
     ) for row in legs]
-    costs = [PaperChargesCalculator().estimate(price=Decimal(row["price"]), quantity=20, instrument_type="CE")
-             for row in legs]
+    costs = [PaperChargesCalculator().estimate(price=Decimal(row["price"]), quantity=20, instrument_type="CE",
+                                               exchange="NFO", side=side)
+             for row, side in zip(legs, ("BUY", "SELL"))]
     assert estimate == dict(credit_inr=20, estimated_margin_change_inr=float(margins[1] - margins[0]),
                             estimated_acquire_margin_inr=float(margins[1]), estimated_cost_inr=float(sum(costs)))
 

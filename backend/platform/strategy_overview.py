@@ -527,7 +527,10 @@ def overview(session_factory, owner, *, next_run, ticks, now):
         broker_flat = broker_flat_coordinates(db, {row.default_account_scope for row in strategies}, now) if runs else {}
 
 
-    token = pnl_context.set(StrategyPnlContext(session_factory, ticks, now))
+    context = StrategyPnlContext(session_factory, ticks, now)
+    if len(strategies) > 1:
+        context.preload(owner, {row.default_execution_mode for row in strategies} & {"paper", "live"})
+    token = pnl_context.set(context)
     try:
         return {"strategies": [
             _view(strategy, schedules, latest_job, latest_request, occurrences, logs, requests_by_strategy, blocked, unknown,

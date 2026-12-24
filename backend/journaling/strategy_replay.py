@@ -41,6 +41,12 @@ def allocate_charges(fills, environment):
                 fill["charges"] = estimate * fill["quantity"] / quantity
             elif environment == "live" and not estimate and fill["charges_status"] != "reconciled" and duplicate_order_cost:
                 fill["charges"] = fact_cost * fill["quantity"] / quantity
+            elif (
+                environment == "paper" and fill["charges"] is None
+                and ((fill["cost"] or {}).get("raw") or {}).get("scope") == "fill"
+            ):
+                # A partial option fill has its own turnover and may have zero brokerage.
+                fill["charges"] = ExecutionCostContract.model_validate(fill["cost"]).total_charges
             else:
                 fill["charges"] = fact_cost if fill["charges"] is not None else estimate
 

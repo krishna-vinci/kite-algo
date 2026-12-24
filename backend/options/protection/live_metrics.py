@@ -78,10 +78,12 @@ async def derive_live_option_protection_metrics(
             positions, tokens[1:], option_tick_loader, now, max_age_seconds,
         )
         now = option_tick_loader.clock()
-        (index_ltp,) = await _cached_prices([index_token], [index_tick_loader], now, max_age_seconds)
+        (index_ltp,) = await _cached_prices(
+            [index_token], [index_tick_loader], now, max_age_seconds, clock=clock,
+        )
     else:
         loaders = [index_tick_loader] + [option_tick_loader] * len(positions)
-        index_ltp, *option_prices = await _cached_prices(tokens, loaders, now, max_age_seconds)
+        index_ltp, *option_prices = await _cached_prices(tokens, loaders, now, max_age_seconds, clock=clock)
     if index_ltp is None:
         errors["index_ltp"] = "underlying index LTP is missing or older than 10 seconds"
 
@@ -198,41 +200,41 @@ async def _position_token(
 
 async def _cached_prices(
     tokens: list[int | None], loaders: list[TickLoader], now: datetime, max_age_seconds: float,
+    *, clock: Callable[[], datetime] | None = None,
 ) -> list[float | None]:
-    prices = [
-        await _fresh_tick_price(token, loader, now, max_age_seconds)
-        for token, loader in zip(tokens, loaders)
-    ]
-    # The worker shares a loader across the index and legs. Batch only misses
-    # from that loader, leaving independently injected feeds separate.
+    ticks = []
+    for token, loader in zip(tokens, loaders):
+        try:
+            ticks.append(await loader(token) if token is not None else None)
+        except Exception:
+            ticks.append(None)
+
+    def validate(at: datetime) -> list[float | None]:
+        return [
+            _validated_price(token, tick, at, max_age_seconds) if token is not None else None
+            for token, tick in zip(tokens, ticks)
+        ]
+
+    # A tick can arrive while resolving tokens. Use one instant for the entire
+    # basket and recheck even local hits if Redis adds a wait.
+    prices = validate(clock() if clock else now)
     missing: dict[CachedTickLoader, set[int]] = defaultdict(set)
     for token, loader, price in zip(tokens, loaders, prices):
         if token is not None and price is None and isinstance(loader, CachedTickLoader):
             missing[loader].add(token)
+    if not missing:
+        return prices
     for loader, unresolved in missing.items():
         try:
             fallback = await loader.fallback(sorted(unresolved))
         except Exception:
             continue
+        if not isinstance(fallback, dict):
+            continue
         for i, token in enumerate(tokens):
-            if loaders[i] is loader and token in unresolved:
-                prices[i] = _validated_price(token, fallback.get(token), now, max_age_seconds)
-    return prices
-
-
-async def _fresh_tick_price(
-    token: int | None,
-    tick_loader: TickLoader,
-    now: datetime,
-    max_age_seconds: float,
-) -> float | None:
-    if token is None:
-        return None
-    try:
-        tick = await tick_loader(int(token))
-    except Exception:
-        return None
-    return _validated_price(token, tick, now, max_age_seconds)
+            if loaders[i] is loader and token in unresolved and token in fallback:
+                ticks[i] = fallback[token]
+    return validate(clock() if clock else now)
 
 
 def _validated_price(token: int, tick: Any, now: datetime, max_age_seconds: float) -> float | None:

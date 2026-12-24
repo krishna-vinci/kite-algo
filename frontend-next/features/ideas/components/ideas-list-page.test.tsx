@@ -49,6 +49,23 @@ beforeEach(() => {
 describe("strategies list", () => {
   const mixed = idea({ books: [book({ mode: "paper", pnl_today: -300, pnl_total: 4000 }), book({ pnl_today: 1200, pnl_total: -500 })] });
 
+  it("uses the latest complete same-mode setup snapshot and its timestamp for a sole book", () => {
+    const item = idea({ sole_setup_id: "s", books: [book({ mode: "paper", open_run_count: 1 })] });
+    const pnl = { as_of: "2026-01-15T05:00:13Z", today: -6.5, total: 93.5 };
+    const row = { strategy_id: "s", mode: "paper", pnl };
+    const render = (rows: unknown[]) => {
+      state.approvals = { data: { strategies: rows } };
+      return section(show([item]), "Practice");
+    };
+    const html = render([row]);
+    expect(html).toContain("−₹6.50");
+    expect(html).toContain("+₹93.50");
+    expect(html).toContain("As of 10:30:13");
+    expect(render([{ ...row, mode: "live" }])).toContain("+₹200");
+    expect(render([{ ...row, pnl: { ...pnl, as_of: "2026-01-15T04:59:59Z" } }])).toContain("+₹200");
+    expect(render([{ ...row, pnl: { ...pnl, today: null, total: null } }])).toContain("Not available");
+  });
+
   it("opens a sole setup by ID and keeps the filter without guessing from names", () => {
     state.search = "mode=paper";
     const one = idea({ books: [book({ mode: "paper" })], sole_setup_id: "setup/1" });

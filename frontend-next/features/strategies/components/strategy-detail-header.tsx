@@ -18,7 +18,7 @@ import { rowActions, stateView } from "@/features/strategies/lib/v2-model";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { SetupInfo } from "@/features/ideas/hooks/use-ideas";
 import { lotsText } from "@/features/ideas/lib/model";
-import { dayAndTime } from "@/lib/format";
+import { markTime, setupPnl } from "@/features/ideas/lib/pnl";
 import { useNow } from "@/lib/owner/queries";
 import type { ReactNode } from "react";
 
@@ -66,18 +66,12 @@ export function StrategyDetailHeader({
   const actions = row ? rowActions(row) : null;
   const view = row ? stateView(row) : null;
   const authority = authorityLabel(row?.authorization_mode);
-  // Keep the two amounts and timestamp together. The overview can lag the single strategy
-  // during a refresh, but still owns unavailable results while fills are reconciling.
   const mark = setup?.setup;
   const title = mark?.label ?? name;
   const detail = setup
     ? [lotsText(setup.setup.lots), row?.next_run_text].filter(Boolean).join(" · ")
     : row?.next_run_text || description;
-  const pnl = row && mark?.id === row.strategy_id && mark.mode === row.mode &&
-    row.pnl.today != null && row.pnl.total != null && mark.pnl_today != null && mark.pnl_total != null &&
-    mark.as_of && (!row.pnl.as_of || Date.parse(mark.as_of) >= Date.parse(row.pnl.as_of))
-    ? { today: mark.pnl_today, total: mark.pnl_total, as_of: mark.as_of }
-    : row?.pnl;
+  const pnl = row ? setupPnl(row, mark) : undefined;
 
   async function togglePause() {
     if (!row || !actions?.pause) return;
@@ -179,7 +173,7 @@ export function StrategyDetailHeader({
             <dd>
               <span className={row.mode === "live" ? "font-medium text-live" : "font-medium"}>{executionModeLabel(row.mode)}</span>
               {" P&L before charges · "}
-              {pnl.as_of ? `As of ${dayAndTime(pnl.as_of, now)}` : "Update time not known"}
+              {pnl.as_of ? `As of ${markTime(pnl.as_of, now)}` : "Update time not known"}
             </dd>
           </div>
         </dl>

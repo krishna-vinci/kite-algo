@@ -457,7 +457,9 @@ checks the installed kiteconnect 5.2.2 initializer against a known digest. A dif
     positions from the strategy book and option-run ledgers, exit distances from protection metrics,
     and only actionable owner alerts (`backend/platform/strategy_overview.py`). The overview reads
     gross strategy P&L from journal v3 through `backend/platform/strategy_pnl.py:get_strategy_pnl`.
-    It falls back to average-cost fill replay if the journal lookup raises.
+    For multiple setups it loads the same grouped journal summaries as the strategy list, once per owner and mode.
+    Cost bases stay keyed by setup, mode, instrument and product. Unlinked setups and failed grouped reads use
+    individual lookups. An individual lookup that raises falls back to average-cost fill replay.
   - Archive and unarchive require a flat book and no active jobs or unresolved execution work.
     Archiving disables the hosted definition and schedule in one transaction. Unarchive makes the
     definition runnable and leaves the schedule off. Pause and resume use schedule enablement.
@@ -824,8 +826,13 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
   - Slippage is 0.
   - Lot multiples and funds are enforced.
   - Partial fills are opt-in: `PAPER_PARTIAL_FILL_RATIO` defaults to 1.0, a full fill.
-- **Paper margin and charges are heuristics** (`margin_engine.py:28-36`, `charges.py:21-27`). There is no expiry
-  or T+1 settlement.
+- **Practice fees are estimates.** Equity option previews and fills use the [Zerodha domestic rates](https://zerodha.com/charges/)
+  for NFO and BFO in [the calculator](../backend/paper_runtime/charges.py). Brokerage is ₹20 on the first fill of an order.
+  Each fill uses its own premium for exchange fees, SEBI charges, GST, sale STT and purchase stamp duty, rounded
+  by component to paise. Exercise and contract-note rounding are outside the estimate. Orders retain the reference
+  estimate. Trades and the journal use the fill amount. Other products and legacy calls without a side or venue
+  retain their earlier estimates. Margin remains a fallback estimate when broker margin is unavailable.
+  There is no expiry or T+1 settlement.
 
 ### 5.6 Live (`backend/strategies/live_*.py`)
 
@@ -1081,7 +1088,9 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
   `WORKER_PROTECTION_INTERVAL_SECONDS`). Watchdog runs are evaluated concurrently (default 8), with a per-run lock
   preventing overlapping in-process evaluation. Option protection checks in-memory prices first. Missing,
   stale or invalid index and leg observations share a Redis MGET bounded to 100 ms per evaluation.
-  Replacements must pass token, price and freshness checks. If both sources fail, affected metrics remain
+  The default stream path checks all index and leg timestamps against one clock reading after retrieval.
+  If Redis is needed it rechecks the whole basket, including local hits, after the wait. Future and stale
+  prices remain invalid. Replacements must pass token, price and freshness checks. If both sources fail, affected metrics remain
   unavailable (`backend/app/background.py`, `backend/options/protection/live_metrics.py`).
   - Rules (`backend/api/services/protection.py:117-613`):
     - per position: SL %, target % and trailing SL %
@@ -1341,7 +1350,7 @@ nothing else. The header links account permission, kill-switch progress and entr
 | Route | What it shows |
 | --- | --- |
 | `/dashboard` | [Strategy briefing](../frontend-next/features/market/components/market-briefing.tsx) above charts and movers. Real money and Practice have separate daily figures and mark times. On phones open Sigma, Options, Global or Events below Movers. |
-| `/strategies` | [Strategy list](../frontend-next/features/ideas/components/ideas-list-page.tsx) separates Real money and Practice. Each shows today's change and total gross P&L including open trades. Filter with `?mode=paper` or `?mode=live`. Real-money issues from the overview stay visible in Practice. One New strategy menu, approvals when pending, archived strategies folded unless open. |
+| `/strategies` | [Strategy list](../frontend-next/features/ideas/components/ideas-list-page.tsx) separates Real money and Practice. Each shows today's change and total gross P&L including open trades. The list, strategy and setup use [one selection rule](../frontend-next/features/ideas/lib/pnl.ts) for an identified single setup. They use the newer complete same-mode snapshot and preserve unavailable overview values during reconciliation. Multi-setup totals stay server-owned. Visible market-hour polling aligns to the clock and current open marks show IST seconds. Independent responses can arrive at different times. Filter with `?mode=paper` or `?mode=live`. Real-money issues from the overview stay visible in Practice. One New strategy menu, approvals when pending, archived strategies folded unless open. |
 | `/strategies/ideas/[ideaId]` | [Strategy detail](../frontend-next/features/ideas/components/idea-page.tsx) shows the same amounts by mode, with the opening balance of cumulative P&L when nonzero. Closed-trade results after charges are under each mode's comparison. See [Ideas API](plans/api/strategy-ideas.md). |
 | `/strategies/new` | Ready-made Nifty trend or own code; paper by default |
 | `/strategies/[id]` | The header shows journal P&L today and total before charges. The [setup query](../frontend-next/features/ideas/hooks/use-ideas.ts) follows its parent strategy and polls the same detail feed. The [header](../frontend-next/features/strategies/components/strategy-detail-header.tsx) uses that setup’s amounts and timestamp together when the ID and mode match and the mark is at least as recent as the overview. Unavailable overview amounts stay unavailable during reconciliation. Individual Practice holdings can use dated closes without recalculating the strategy result. The [four tabs](../frontend-next/features/strategies/components/strategy-tabs.tsx) are Overview, Timeline, Performance and Manage. Manage groups Checklist, Schedule, Money and Controls and code. Older section links retain their destinations. In mixed books the page labels positions and Exit now separately from the selector for the options list, history, performance and Flatten. A live position row also triggers the real-order warning. |

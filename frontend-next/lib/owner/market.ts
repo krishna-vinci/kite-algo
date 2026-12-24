@@ -6,6 +6,17 @@ export function pollEvery(openMs: number, closedMs: number) {
   return () => (inMarketHours(new Date()) ? openMs : closedMs);
 }
 
+/** Align strategy refreshes to the wall clock so request duration and page mount time don't add drift. */
+export function strategyPoll(openMs: number, closedMs: number) {
+  return () => {
+    const now = new Date();
+    if (!inMarketHours(now)) return closedMs;
+    const wait = openMs - now.getTime() % openMs;
+    // A response just before the boundary shouldn't immediately start another request.
+    return wait < 250 ? wait + openMs : wait;
+  };
+}
+
 /** NSE hours on a weekday. Holidays come from the server's readiness check. */
 export function inMarketHours(now: Date): boolean {
   const parts = new Intl.DateTimeFormat("en-GB", {

@@ -53,6 +53,22 @@ function show({ books, setups, rows = [], idea = {} }: { books?: IdeaBook[]; set
 const section = (html: string, label: string) => html.split(`<section aria-label="${label}"`)[1]?.split("</section>")[0] ?? "";
 
 describe("strategy page", () => {
+  it("refreshes a sole book from the overview without replacing aggregate amounts", () => {
+    state.live = { data: { strategies: [{ strategy_id: "hs_1", mode: "live",
+      pnl: { today: -6.5, total: 93.5, as_of: "2026-01-15T05:00:13Z" } }] } };
+    try {
+      const html = show({ idea: { sole_setup_id: "hs_1" }, books: [book()], setups: [setup()] });
+      expect(html).toContain("−₹6.50");
+      expect(html).toContain("+₹93.50");
+      expect(html).toContain("As of 10:30:13");
+      const group = show({ books: [book({ setup_count: 2 })], setups: [setup(), setup({ id: "hs_2" })] });
+      expect(group).toContain("+₹200");
+      expect(group).not.toContain("+₹93.50");
+    } finally {
+      state.live = {};
+    }
+  });
+
   it("distinguishes the opening loss from the current total", () => {
     const html = show({
       books: [book({ mode: "paper", pnl_at_start: -300.25, pnl_today: 700.75, pnl_total: 400.50 })],

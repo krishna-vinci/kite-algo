@@ -149,6 +149,7 @@ class PaperTradingService:
         incremental_margin = max(new_margin - old_margin, Decimal("0"))
         cost_contract = self.charges_calculator.estimate_contract(
             price=reference_price,
+            side=request["transaction_type"],
             quantity=request["quantity"],
             instrument_type=instrument.get("instrument_type"),
             exchange=request["exchange"],
@@ -1267,8 +1268,7 @@ class PaperTradingService:
 
     @staticmethod
     def _fill_metadata(order: PaperOrder) -> Dict[str, Any]:
-        # Keep the original estimate on the order. Only the first trade
-        # settles its reservation and charges, even across a restart.
+        # Release the reservation once. Equity option fees are repriced per fill below.
         if order.filled_quantity:
             return {**order.metadata, "reserved_margin": "0", "estimated_charges": "0", "cost_contract": {}}
         return dict(order.metadata)
@@ -1468,6 +1468,7 @@ class PaperTradingService:
             incremental_margin = max(new_margin - old_margin, Decimal("0"))
         cost_contract = self.charges_calculator.estimate_contract(
             price=reference_price,
+            side=request["transaction_type"],
             quantity=request["quantity"],
             instrument_type=instrument.get("instrument_type"),
             exchange=request["exchange"],
@@ -1544,6 +1545,14 @@ class PaperTradingService:
         new_position = self._apply_fill_to_position(account_scope=order.account_scope, position=existing_position, request=request, fill_price=fill_price, instrument=instrument)
         new_position = new_position.model_copy(update={"account_scope": order.account_scope})
         if str(instrument.get("instrument_type") or "").upper() in OPTION_TYPES:
+            if order.exchange.upper() in {"NFO", "BFO"}:
+                cost = self.charges_calculator.estimate_contract(
+                    price=fill_price, quantity=request["quantity"], instrument_type=instrument["instrument_type"],
+                    exchange=order.exchange, product=order.product, side=request["transaction_type"],
+                    first_fill=not order.filled_quantity,
+                )
+                cost.raw["scope"] = "fill"
+                fill_metadata.update(estimated_charges=str(cost.total_charges), cost_contract=cost.journal_payload())
             if option_margin is None or option_margin.source == "estimate":
                 option_margin = self._option_margin(uow, existing_position, new_position, fill_price, requote=option_margin is None)
             margin_adjustment = option_margin.delta - reserved_margin

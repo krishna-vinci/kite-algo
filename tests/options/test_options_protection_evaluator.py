@@ -670,6 +670,51 @@ def test_worker_protection_retries_stale_leg_then_withholds_stalled_basket(monke
     assert "combined_premium" not in metrics
 
 
+@pytest.mark.parametrize("redis", [False, True])
+def test_option_marks_use_one_completion_time_and_reject_stale_or_future_ticks(redis):
+    from unittest.mock import AsyncMock
+
+    from backend.options.protection.live_metrics import CachedTickLoader
+
+    run = _option_run()
+    run.trades = [dict(leg, phase="entry") for leg in run.legs]
+    start = datetime(2026, 12, 24, 5, tzinfo=timezone.utc)
+
+    def evaluate(receipt_ms, exchange_ms, other_ms=-100):
+        def tick(token, price, received, exchanged):
+            return dict(instrument_token=token, last_price=price,
+                        received_at=start + timedelta(milliseconds=received),
+                        exchange_timestamp=start + timedelta(milliseconds=exchanged))
+
+        ticks = {1: tick(1, 22000, -90, -650), 101: tick(101, 140, receipt_ms, exchange_ms),
+                 102: tick(102, 80, other_ms, other_ms)}
+        elapsed = 8
+
+        async def fallback(tokens):
+            nonlocal elapsed
+            elapsed = 15
+            return {token: ticks[token] for token in tokens}
+
+        loader = CachedTickLoader({k: v for k, v in ticks.items() if not (redis and k == 101)}, fallback)
+        return asyncio.run(derive_live_option_protection_metrics(
+            run, index_token_resolver=AsyncMock(return_value=1), index_tick_loader=loader,
+            option_tick_loader=loader, now=start, clock=lambda: start + timedelta(milliseconds=elapsed),
+        ))[0]
+
+    metrics = evaluate(7, -1200)
+    assert metrics["strategy_mtm"] == -1500
+    assert evaluate_option_protection_state(
+        run=run, protection={"rules": [{"metric": "strategy_mtm", "operator": "lte", "threshold": -1500}]},
+        metric_snapshot=metrics,
+    )["triggered"]
+    for receipt, exchange in [(20, -100), (7, 20), (7, -11000), (-11000, -11000)]:
+        assert "strategy_mtm" not in evaluate(receipt, exchange)
+    # Valid at the first read, but expired by the time Redis returns.
+    expiring = evaluate(7, -1200, -9990)
+    assert ("strategy_mtm" in expiring) is (not redis)
+    assert expiring["index_ltp"] == 22000
+
+
 def test_worker_protection_bounds_redis_wait_and_keeps_independent_index(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock

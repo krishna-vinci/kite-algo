@@ -43,4 +43,8 @@ def test_estimate_preview_costs_uses_sequence_aware_margin_deltas_for_closing_or
     assert margin["required"] == 0
     assert margin["final_required"] == 0
     assert [item["sequence_index"] for item in charges["per_leg"]] == [1, 2]
-    assert charges["estimated"] > 0
+    buy, sell = [leg["cost_contract"]["charges_contract"] for leg in charges["per_leg"]]
+    assert float(buy["brokerage"]) == float(sell["brokerage"]) == 20
+    assert float(buy["stamp_duty"]) == 0.18 and float(buy["stt"]) == 0
+    assert float(sell["stt"]) == 13.5 and float(sell["stamp_duty"]) == 0
+    assert round(sum(float(item["total_charges"]) for item in (buy, sell)), 2) == charges["estimated"]

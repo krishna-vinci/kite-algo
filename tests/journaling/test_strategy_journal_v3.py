@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from backend.journaling.strategy_analytics import day_summary, performance_metrics, strategy_comparison
 from backend.journaling.strategy_journal import review_refresh_due
-from backend.journaling.strategy_replay import ZERO, exit_evidence, fold_episodes
+from backend.journaling.strategy_replay import ZERO, allocate_charges, exit_evidence, fold_episodes
 from backend.options.protection.evaluator import trailing_state_key
 
 
@@ -31,6 +31,16 @@ def _trade(index, net, *, closed_at=None, reason="target", status="closed", **ex
     }
     trade.update(extra)
     return trade
+
+
+def test_paper_replay_uses_each_fill_estimate_only_when_the_fact_is_missing():
+    fills = [
+        {"order_id": "o", "quantity": 50, "charges": fact,
+         "cost": {"raw": {"scope": "fill"}, "total_charges": estimate}}
+        for fact, estimate in [(None, "33.21"), (None, "8.50"), (Decimal("7"), "8.00")]
+    ]
+    allocate_charges(fills, "paper")
+    assert [fill["charges"] for fill in fills] == [Decimal("33.21"), Decimal("8.50"), Decimal("7")]
 
 
 def test_performance_metrics_use_net_returns_and_fraction_win_rate():

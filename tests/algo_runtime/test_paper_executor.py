@@ -1109,6 +1109,36 @@ class PaperOptionMarginTests(unittest.IsolatedAsyncioTestCase):
     def _option_margin(self):
         return sum(Decimal(p.metadata["margin_in_use"]) for p in self.repository.positions.values())
 
+    async def test_option_fill_costs_follow_price_and_charge_brokerage_once(self):
+        service = self._service(None)
+        # The actual bid can differ from the last price used for the reservation.
+        self.market_runtime.ticks[5001]["depth"]["buy"][0]["price"] = 100
+        await self._order(service, "NIFTY24APR22000CE", "SELL")
+        trade = next(iter(self.repository.trades.values()))
+        self.assertEqual(trade.price, Decimal("100"))
+        cost = trade.metadata["cost_contract"]
+        self.assertEqual(Decimal(cost["brokerage"]), 20)
+        self.assertEqual(Decimal(cost["stt"]), Decimal("7.50"))
+        self.assertEqual(Decimal(cost["stamp_duty"]), 0)
+        self.assertEqual(Decimal(cost["total_charges"]), Decimal("33.21"))
+        self.assertEqual(Decimal(trade.metadata["estimated_charges"]), Decimal(cost["total_charges"]))
+        account = self.repository.get_account(self.SCOPE)
+        self.assertEqual(account.available_funds + account.blocked_funds,
+                         Decimal("1000000.00") - Decimal(cost["total_charges"]))
+
+    async def test_option_charges_split_brokerage_and_turnover_on_later_fills(self):
+        calculator = self._service(None).charges_calculator
+        args = dict(instrument_type="PE", exchange="BFO", side="BUY", quantity=100, price=Decimal("100"))
+        first = calculator.estimate_contract(**args)
+        later = calculator.estimate_contract(**args, first_fill=False)
+        self.assertEqual(first.brokerage, 20)
+        self.assertEqual(later.brokerage, 0)
+        self.assertEqual(first.total_charges - later.total_charges, Decimal("23.60"))
+        self.assertEqual(later.exchange_txn_charge, Decimal("3.25"))
+        self.assertEqual(later.stamp_duty, Decimal("0.30"))
+        self.assertEqual(later.stt, 0)
+        self.assertEqual(calculator.estimate(**args), first.total_charges)
+
     async def test_paper_option_margin_reprices_the_whole_book_with_kite(self):
         service = self._service(self.kite)
 

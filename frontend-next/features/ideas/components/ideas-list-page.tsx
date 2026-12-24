@@ -10,13 +10,14 @@ import { Empty, LoadError, LoadingRows, PageHeader, Surface } from "@/components
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ModeTag } from "@/features/ideas/components/parts";
+import { currentBook, markTime } from "@/features/ideas/lib/pnl";
 import { useIdeas } from "@/features/ideas/hooks/use-ideas";
 import { attentionWord, stateTone, stateWord } from "@/features/ideas/lib/model";
 import { Pnl, StateLabel } from "@/features/strategies/components/strategy-parts";
 import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
 import { authorityLabel, executionModeLabel } from "@/features/strategies/lib/modes";
 import { canApprove, needsYou } from "@/features/strategies/lib/v2-model";
-import { dayAndTime, isSameDay } from "@/lib/format";
+import { isSameDay } from "@/lib/format";
 import { useNow } from "@/lib/owner/queries";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { IdeaActivity, IdeaBook, IdeaRow, SetupMode } from "@/lib/strategy-ideas/types";
@@ -162,8 +163,8 @@ function urgency(book: IdeaBook): number {
 function BookRow({ idea, book, now, tagged = false }: Readonly<{ idea: IdeaRow; book: IdeaBook; now: Date; tagged?: boolean }>) {
   const sole = idea.status === "active" && idea.setup_count === 1 && idea.books?.length === 1 &&
     book.setup_count === 1 && idea.sole_setup_id;
-  const old = book.as_of && !isSameDay(book.as_of, now) ? dayAndTime(book.as_of, now) : "";
-  const meta = [book.setup_count === 1 ? "" : plural(book.setup_count, "setup"), authorityLabel(book.authorization_mode), old ? `As of ${old}` : ""];
+  const asOf = book.open_run_count || !isSameDay(book.as_of, now) ? markTime(book.as_of, now) : "";
+  const meta = [book.setup_count === 1 ? "" : plural(book.setup_count, "setup"), authorityLabel(book.authorization_mode), asOf ? `As of ${asOf}` : ""];
   return (
     <MoneyRow
       href={sole ? `/strategies/${encodeURIComponent(sole)}?idea=${encodeURIComponent(idea.id)}` : ideaHref(idea)}
@@ -347,7 +348,10 @@ function IdeasList() {
     .filter((row) => needsYou(row) && (only?.mode !== "live" || row.mode === "live"))
     .sort((a, b) => Number(b.mode === "live") - Number(a.mode === "live"));
 
-  const items = all.data?.items ?? [];
+  const items = (all.data?.items ?? []).map((idea) => ({
+    ...idea,
+    books: idea.books?.map((book) => currentBook(idea, book, approvals.isError ? [] : overview)),
+  }));
   const active = items.filter((idea) => idea.status !== "archived");
   const unsorted = active.filter((idea) => !isSorted(idea));
 

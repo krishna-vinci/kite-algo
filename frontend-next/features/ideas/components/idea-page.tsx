@@ -19,7 +19,8 @@ import { StateLabel } from "@/features/strategies/components/strategy-parts";
 import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
 import { authorityLabel } from "@/features/strategies/lib/modes";
-import { dayAndTime, signedRupees } from "@/lib/format";
+import { currentBook, markTime } from "@/features/ideas/lib/pnl";
+import { signedRupees } from "@/lib/format";
 import { moneyOrDash, percentOf } from "@/lib/journal/format";
 import { useNow } from "@/lib/owner/queries";
 import type { CompareRow, IdeaBook, SetupMode, SetupRow } from "@/lib/strategy-ideas/types";
@@ -134,7 +135,7 @@ function BookSection({
   now,
 }: Readonly<{ mode: SetupMode; book: IdeaBook | undefined; setups: SetupRow[]; compare: CompareRow[]; ideaId: string; now: Date }>) {
   const title = mode === "live" ? "Real money" : "Practice";
-  const asOf = book ? dayAndTime(book.as_of, now) : "";
+  const asOf = book ? markTime(book.as_of, now) : "";
   const started = book?.pnl_at_start ? `Started at ${signedRupees(book.pnl_at_start)}` : null;
   // A sole setup's figures are the book's figures, so they show once, in its row.
   const sole = book?.setup_count === 1 && setups.length === 1 ? book : null;
@@ -244,14 +245,16 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
     );
   }
   const { idea, compare } = detail;
-  const setups = detail.setups.map((setup) => withLiveAttention(setup, live.isError ? [] : (live.data?.strategies ?? [])));
+  const overview = live.isError ? [] : (live.data?.strategies ?? []);
+  const setups = detail.setups.map((setup) => withLiveAttention(setup, overview));
+  const books = idea.books?.map((book) => currentBook(idea, book, overview));
   const archived = idea.status === "archived";
   const waiting = idea.state === "waiting" || setups.some(needsApproval);
   // Each setup shows its own state. The title carries only what applies to the whole page.
   const problem = setups.some((setup) => setup.attention);
   const sections = MODES.map(({ mode }) => ({
     mode,
-    book: idea.books?.find((item) => item.mode === mode),
+    book: books?.find((item) => item.mode === mode),
     setups: setups.filter((setup) => setup.mode === mode),
   })).filter((section) => section.book || section.setups.length > 0);
   const unknown = setups.filter((setup) => setup.mode !== "live" && setup.mode !== "paper");

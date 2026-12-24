@@ -5,7 +5,7 @@ import { useMemo } from "react";
 
 import { fetchIdea, fetchIdeas, launchIdea, matchSetup, patchIdea } from "@/lib/strategy-ideas/api";
 import type { IdeaDetail, LaunchBody, SetupMatchBody, SetupRow } from "@/lib/strategy-ideas/types";
-import { pollEvery } from "@/lib/owner/market";
+import { strategyPoll } from "@/lib/owner/market";
 
 export const ideaKeys = {
   all: ["strategy-ideas"] as const,
@@ -18,7 +18,7 @@ export function useIdeas(status: "active" | "archived" | "all" = "active", struc
   return useQuery({
     queryKey: ideaKeys.list(status, structure),
     queryFn: ({ signal }) => fetchIdeas({ status, structure }, signal),
-    refetchInterval: pollEvery(10_000, 60_000),
+    refetchInterval: strategyPoll(10_000, 60_000),
     enabled,
   });
 }
@@ -27,7 +27,7 @@ export function useIdea(ideaId: string) {
   return useQuery({
     queryKey: ideaKeys.detail(ideaId),
     queryFn: ({ signal }) => fetchIdea(ideaId, signal),
-    refetchInterval: pollEvery(10_000, 60_000),
+    refetchInterval: strategyPoll(10_000, 60_000),
     enabled: Boolean(ideaId),
   });
 }

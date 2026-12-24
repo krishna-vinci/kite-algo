@@ -12,7 +12,7 @@ import {
   submitOptionExit,
 } from "@/lib/hosted-strategies/api";
 import { fetchStrategyPerformance, type JournalEnvironment } from "@/lib/journal/v3";
-import { pollEvery } from "@/lib/owner/market";
+import { pollEvery, strategyPoll } from "@/lib/owner/market";
 import { ownerKeys } from "@/lib/owner/queries";
 import {
   archiveStrategy,
@@ -38,7 +38,7 @@ export function useStrategiesV2({ poll = true }: { poll?: boolean } = {}) {
   return useQuery({
     queryKey: strategiesV2Keys.overview,
     queryFn: ({ signal }) => fetchStrategiesOverviewV2(signal),
-    refetchInterval: poll ? pollEvery(5_000, 30_000) : false,
+    refetchInterval: poll ? strategyPoll(5_000, 30_000) : false,
     refetchOnWindowFocus: true,
     staleTime: 3_000,
   });

@@ -346,6 +346,36 @@ def test_overnight_code_pnl_today_is_the_change_since_prior_close(disposable_db)
         pnl_context.reset(token)
 
 
+def test_overview_batches_by_mode_without_blending_cost_basis(disposable_db, monkeypatch):
+    from backend.platform import strategy_pnl as view
+
+    sf = disposable_db
+    seed_paper_account(sf)
+    for sid, price in (("first", 90), ("second", 105)):
+        _seed_strategy(sf, sid, account="kite:paper-a", mode="paper")
+        seed_paper_order(sf, scope="kite:paper-a", order_id=sid, run_id=f"r-{sid}")
+        seed_paper_trade(sf, scope="kite:paper-a", order_id=sid, trade_id=sid, side="buy", qty=1,
+                         at="2026-12-16T04:00:00+00:00")
+        _exec(sf, "UPDATE public.paper_trades SET price = :price WHERE trade_id = :sid", {"price": price, "sid": sid})
+    _exec(sf, """
+        INSERT INTO public.paper_positions
+            (account_scope, instrument_token, product, net_quantity, average_price, unrealized_pnl, updated_at)
+        VALUES ('kite:paper-a', 738561, 'CNC', 2, 97.5, 25, '2026-12-16T05:00:00Z')
+    """)
+    context = view.StrategyPnlContext(sf, {}, NOW)
+    context.preload(OWNER, {"paper", "live"})
+    monkeypatch.setattr(view, "strategy_pnl", lambda *a, **kw: pytest.fail("unexpected per-row read"))
+    token = view.pnl_context.set(context)
+    try:
+        for sid, price in (("first", 90), ("second", 105)):
+            assert view.get_strategy_pnl(sid, "paper")["total"] == 110 - price
+            assert context.averages[sid, "paper"] == {(738561, "CNC"): price}
+            assert view.get_strategy_pnl(sid, "live")["total"] == 0
+            assert not context.averages[sid, "live"]
+    finally:
+        view.pnl_context.reset(token)
+
+
 def test_summary_pnl_uses_latest_priced_mark_at_cutoff(request):
     sf = request.getfixturevalue("disposable_db")
     _seed_strategy(sf, "opt")

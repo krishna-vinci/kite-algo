@@ -785,3 +785,33 @@ async def test_manual_intervention_recovers_first_deadline_and_claim(pg, monkeyp
         with factory() as db:
             blocker = manual_intervention_blocker(db, strategy_id=env.strategy_id, account_id=ACCOUNT)
             assert blocker["incident_id"] == first["incident_id"]
+
+
+@pytest.mark.asyncio
+async def test_paper_option_brokerage_once_across_restart_and_two_fill_prices(pg, monkeypatch):
+    """Fill the same order in two lots, restarting between fills."""
+    account = "kite:partial-cost"
+    factory = pg["factory"]
+    monkeypatch.setenv("PAPER_PARTIAL_FILL_RATIO", "0.5")
+    with patch("backend.paper_runtime.service.publish_event", autospec=True):
+        paper = _paper_runtime(factory)
+        paper.option_margin_kite = lambda: None
+        accepted = await paper.place_order(
+            account_scope=account,
+            order_payload=dict(exchange="NFO", tradingsymbol=SHORT_SYMBOL, transaction_type="SELL",
+                               quantity=150, product="NRML", order_type="MARKET", variety="regular"),
+            attribution={"algo_instance_id": "partial-cost"},
+        )
+        assert accepted["status"] == "partially_filled"
+        monkeypatch.setenv("PAPER_PARTIAL_FILL_RATIO", "1")
+        restarted = _paper_runtime(factory)
+        restarted.option_margin_kite = lambda: None
+        await restarted.process_tick({"instrument_token": 900001, "last_price": 1400})
+
+    trades = _rows(factory, """
+        SELECT quantity, price, metadata_json->'cost_contract' AS cost
+        FROM paper_trades WHERE account_scope=:account ORDER BY trade_timestamp
+    """, {"account": account})
+    assert [(t["quantity"], t["price"]) for t in trades] == [(75, 1500), (75, 1400)]
+    assert [Decimal(t["cost"]["brokerage"]) for t in trades] == [20, 0]
+    assert [Decimal(t["cost"]["stt"]) for t in trades] == [Decimal("168.75"), Decimal("157.50")]
