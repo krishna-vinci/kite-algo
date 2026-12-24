@@ -54,9 +54,11 @@ const CARD = {
 };
 
 type Route = (url: string, init: RequestInit) => Promise<Response> | undefined;
-function mockApi(route: Route = () => undefined) {
+/** Returns the record requests only. Chat requests go to `chat` and are counted there. */
+function mockApi(route: Route = () => undefined, chat: Route = () => undefined) {
   const fetchMock = vi.fn((url: string, init: RequestInit = {}) => route(url, init) ?? reply(context("Held the position.")));
-  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("fetch", (url: string, init: RequestInit = {}) =>
+    /\/chat(\?|\/|$)/.test(url) ? (chat(url, init) ?? reply({ turns: [], monitor: null })) : fetchMock(url, init));
   return fetchMock;
 }
 
@@ -74,6 +76,8 @@ function view(mode: "paper" | "live" = "paper") {
 async function open() {
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Ask about this strategy" }));
+  await user.click(screen.getByText("Change mode, run or decision"));
+  await user.click(screen.getByText("Records and settings"));
   return user;
 }
 
@@ -346,7 +350,7 @@ describe("StrategyAssistant", () => {
       const explanation = await screen.findByText("Bought two.");
       expect(companion()).toHaveTextContent('["INFY","TCS"]');
       expect(explanation.compareDocumentPosition(companion()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(companion().closest("details")).toBeNull();
+      expect(companion().closest("details")).toBe(screen.getByTestId("strategy-records"));
       expect(f).toHaveBeenCalledTimes(1);
     });
 
@@ -411,6 +415,49 @@ describe("StrategyAssistant", () => {
     expect(await screen.findByText("Real money answer.")).toBeInTheDocument();
     await act(async () => late(new Response(JSON.stringify(context("Old practice answer.")))));
     expect(screen.queryByText("Old practice answer.")).not.toBeInTheDocument();
+  });
+
+  it("puts the chat first, with records and settings folded away", async () => {
+    mockApi();
+    view();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Ask about this strategy" }));
+    const chat = screen.getByRole("region", { name: "Strategy chat" });
+    const records = screen.getByTestId("strategy-records");
+    expect(records).not.toHaveAttribute("open");
+    expect(chat.compareDocumentPosition(records) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(await screen.findByTestId("assistant-scope")).toHaveTextContent("Practice");
+  });
+
+  it("asks in the resolved scope, and starts an empty chat when the mode changes", async () => {
+    let late!: (response: Response) => void;
+    const chat = vi.fn((_url: string, init: RequestInit) =>
+      init.method === "POST" ? new Promise<Response>((resolve) => { late = resolve; }) : undefined);
+    mockApi((url) => {
+      const live = url.includes("mode=live");
+      return reply(context("Held.", {
+        scope: {
+          strategy_name: "Trend", mode: live ? "live" : "paper", job_id: live ? null : "j-1", version_id: live ? null : "v-2",
+          version_number: live ? null : 2, evaluation_id: live ? null : "e-2", day: "2026-12-21",
+        },
+      }));
+    }, chat);
+    view();
+    const user = await open();
+    await waitFor(() => expect(chat.mock.calls[0]?.[0]).toBe(
+      "/api/assistant/strategies/s-1/chat?mode=paper&version_id=v-2&job_id=j-1&evaluation_id=e-2&date=2026-12-21",
+    ));
+    const box = () => screen.getByRole("textbox", { name: /Ask about this strategy/ });
+    await user.type(box(), "Practice question{Enter}");
+    await user.type(box(), "Unsent words");
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Mode" }), "live");
+    // Without a run, the unknown ids are left out.
+    await waitFor(() => expect(chat.mock.calls.at(-1)![0]).toBe("/api/assistant/strategies/s-1/chat?mode=live&date=2026-12-21"));
+    expect(box()).toHaveValue("");
+    await act(async () => late(new Response(JSON.stringify({
+      id: "t-1", question: "Practice question", answer: "Practice answer", as_of: NOW, sources: [], engine: "local",
+    }))));
+    expect(screen.queryByText(/^Practice (question|answer)$/)).not.toBeInTheDocument();
   });
 
   it("compares only when asked, with setup differences above the paired decisions", async () => {

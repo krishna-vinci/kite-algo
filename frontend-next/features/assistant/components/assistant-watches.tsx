@@ -11,6 +11,7 @@ import { getWatches, pauseWatch, removeWatch, type WatchNotice, type WatchRow } 
 export const REFRESH_MS = 60_000;
 
 function describe(w: WatchRow): string {
+  if (w.skill === "strategy") return w.label ?? "Strategy monitoring";
   if (w.skill === "breadth") return `${w.scope} breadth · fewer than ${w.below} advancing`;
   if (w.skill === "news") return `${w.scope} news · ${w.results_only ? "published results only" : "all headlines"}`;
   return `${w.scope} events · timed India events within the hour`;
@@ -72,7 +73,7 @@ export function AssistantWatches() {
       </summary>
       <div className="flex flex-col gap-3 border-t px-4 py-3 text-sm">
         <p className="text-xs text-muted-foreground">
-          Checked every minute during the NSE session (breadth) or every 5 minutes (news, events). Shown in app. Push follows your Updates settings.
+          Checked every minute during the NSE session (breadth) or every 5 minutes (news, events, strategies). Shown in app. Push follows your Updates settings, except strategy notices, which stay in the app.
         </p>
         {failed ? <p role="alert" className="text-warn">{failed}</p> : null}
         {data && watches.length === 0 ? <p className="text-muted-foreground">No follows yet. Use Follow on an assistant answer.</p> : null}

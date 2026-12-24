@@ -29,6 +29,18 @@ it("requires service authentication independently of an app cookie", async () =>
   expect((await post({ kind: "classify", titles: Array(9).fill("x") })).status).toBe(400);
 });
 
+it("accepts only redacted strategy text and a listed previous intent", async () => {
+  vi.stubEnv("KITE_ASSISTANT_SECRET", secret);
+  vi.stubEnv("KITE_OPENCODE_GO_KEY", "");
+  for (const bad of [
+    { text: "why did it sell 75 lots", previous: null }, { text: "why did Alpha exit", previous: null },
+    { text: "", previous: null }, { text: "why", previous: "buy" }, { text: "why" }, { previous: null },
+    { text: "why", previous: null, previous_text: "Alpha lost 500" }, { text: "why", previous: null, previous_text: undefined },
+  ]) expect((await post({ kind: "strategy", previous_text: null, ...bad })).status).toBe(400);
+  // Valid input reaches the model step, which has no key here.
+  expect((await post({ kind: "strategy", text: "why did _ exit after # minutes", previous: "decision", previous_text: "my _ positions" })).status).toBe(503);
+});
+
 it("resolves both Pi model types and fails closed without explicit service credentials", async () => {
   vi.stubEnv("KITE_ASSISTANT_SECRET", secret);
   vi.stubEnv("KITE_OPENCODE_GO_KEY", "");

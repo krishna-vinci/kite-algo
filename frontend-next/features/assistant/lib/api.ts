@@ -12,7 +12,7 @@ export type Card = {
 };
 
 export type Watch = { skill: Skill; scope: string; below?: number | null; results_only: boolean };
-export type WatchRow = Watch & { id: string; paused: boolean; last_check: string | null; next_check: string; status: string };
+export type WatchRow = Omit<Watch, "skill"> & { skill: Skill | "strategy"; label?: string; id: string; paused: boolean; last_check: string | null; next_check: string; status: string };
 export type WatchNotice = { id: string; summary: string; created_at: string; card: Card };
 
 /** Every field may be null: the UI says "Unknown" rather than guessing. */

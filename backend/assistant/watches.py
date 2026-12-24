@@ -198,9 +198,16 @@ async def run(factory, deps):
                 continue
             try:
                 async with asyncio.timeout(20):
-                    status, notices = await evaluate(job, deps, store.now())
+                    if job["rule"]["skill"] == "strategy":
+                        from backend.assistant import strategy_monitor
+
+                        status, notices = await asyncio.to_thread(
+                            strategy_monitor.check, factory, job, store.now()
+                        )
+                    else:
+                        status, notices = await evaluate(job, deps, store.now())
             except Exception:
-                status, notices = "Source unavailable", []
+                status, notices = store.UNAVAILABLE, []
             if enabled():
                 await asyncio.to_thread(store.record, factory, job, status, notices)
         except Exception as exc:

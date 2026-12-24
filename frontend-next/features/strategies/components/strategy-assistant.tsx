@@ -1,8 +1,8 @@
 "use client";
 
 /**
- * "Ask about this strategy": fixed questions answered from the strategy's own records
- * (backend/assistant/strategy-contract.md). No model is called and nothing here can trade.
+ * "Ask about this strategy": a chat first, then fixed questions answered from the strategy's own records
+ * (backend/assistant/strategy-contract.md). Nothing here can trade.
  */
 
 import Link from "next/link";
@@ -14,8 +14,10 @@ import { useAssistant } from "@/features/assistant/components/assistant-provider
 import { Evidence, istTime } from "@/features/assistant/components/evidence";
 import { MarketContext } from "@/features/assistant/components/market-context";
 import type { Card } from "@/features/assistant/lib/api";
+import { StrategyChat, type ChatScope } from "@/features/strategies/components/strategy-chat";
 import { jobStatusLabel } from "@/features/strategies/lib/format";
 import { executionModeLabel, type HostedScope } from "@/features/strategies/lib/modes";
+import { call, RequestError } from "@/features/strategies/lib/strategy-assistant-api";
 import { plainWord } from "@/lib/format";
 import type { HostedJobSummary } from "@/lib/hosted-strategies/types";
 
@@ -45,7 +47,9 @@ type Context = {
     strategy_name: string;
     mode: Mode;
     job_id: string | null;
+    version_id?: string | null;
     version_number: number | null;
+    evaluation_id?: string | null;
     day: string;
   };
   job: null | { status: string; attempt: number; created_at: string };
@@ -107,27 +111,6 @@ type Comparison = {
 };
 
 type DutiesPreview = { preview_id: string; expires_at: string; current: Duty[]; duties: Duty[]; message: string };
-
-class RequestError extends Error {
-  constructor(message: string, readonly status: number) {
-    super(message);
-  }
-}
-
-async function call<T>(strategyId: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`/api/assistant/strategies/${encodeURIComponent(strategyId)}/${path}`, {
-    credentials: "same-origin",
-    signal,
-    ...(body === undefined
-      ? {}
-      : { method: "POST", headers: { "Content-Type": "application/json", "X-Kite-Assistant": "1" }, body: JSON.stringify(body) }),
-  });
-  if (!response.ok) {
-    const detail = await response.json().then((b: { detail?: unknown }) => b?.detail, () => undefined);
-    throw new RequestError(typeof detail === "string" ? detail : `Request failed (${response.status})`, response.status);
-  }
-  return (await response.json()) as T;
-}
 
 const MODES: Mode[] = ["paper", "live", "dry_run"];
 const DUTIES: Record<Duty, { name: string; question: string }> = {
@@ -692,6 +675,19 @@ function DutiesEditor({ strategyId, mode, duties }: Readonly<{ strategyId: strin
   );
 }
 
+/** The scope the server resolved, with unknown ids left out. */
+function chatScope({ mode, version_id, job_id, evaluation_id, day }: Context["scope"]): ChatScope {
+  return {
+    mode,
+    ...(version_id ? { version_id } : {}),
+    ...(job_id ? { job_id } : {}),
+    ...(evaluation_id ? { evaluation_id } : {}),
+    ...(day ? { date: day } : {}),
+  };
+}
+
+const fold = "cursor-pointer rounded-sm py-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
+
 /** Keyed by strategy and the page's book, so a change there drops every choice and pending answer. */
 function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pageMode: Mode; jobs: HostedJobSummary[] }>) {
   const [mode, setMode] = useState<Mode>(pageMode);
@@ -733,10 +729,33 @@ function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pa
 
   return (
     <div className="flex flex-col gap-3 text-[13px]">
-      <p className="text-xs text-muted-foreground">
-        Answers come from this strategy&apos;s saved records. No model is used and nothing here can trade.
-      </p>
-      <div className="grid gap-2 sm:grid-cols-4">
+      {data ? (
+        <p data-testid="assistant-scope" className="text-xs wrap-anywhere text-muted-foreground">
+          <span className="font-medium text-foreground">{executionModeLabel(data.scope.mode)}</span>
+          {" · "}
+          {data.scope.strategy_name}
+          {" · "}
+          {data.job ? `Run #${data.job.attempt}, ${jobStatusLabel(data.job.status)}, started ${when(data.job.created_at)}` : "No run"}
+          {data.decision ? ` · Decision ${when(data.decision.decided_at)}` : ""}
+          {" · "}
+          {data.scope.version_number === null ? "Version not recorded" : `Version ${data.scope.version_number}`}
+          {" · "}as of {istTime(data.as_of)}{" "}
+          <button
+            type="button"
+            className="underline underline-offset-2"
+            disabled={context.isFetching}
+            onClick={() => {
+              setAsked(null);
+              void context.refetch();
+            }}
+          >
+            Refresh
+          </button>
+        </p>
+      ) : null}
+      <details>
+      <summary className={fold}>Change mode, run or decision</summary>
+      <div className="grid gap-2 pt-1 sm:grid-cols-4">
         <label className={field}>
           Mode
           <select
@@ -801,6 +820,7 @@ function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pa
           />
         </label>
       </div>
+      </details>
       {context.isLoading ? <p role="status">Reading records…</p> : null}
       {context.isError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-warn">
@@ -814,29 +834,18 @@ function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pa
           </button>
         </div>
       ) : null}
+      {/* A new choice starts with an empty box, so words meant for one book are never sent to another. */}
+      <StrategyChat
+        key={[mode, pick.jobId, pick.evaluationId, pick.date].join("|")}
+        strategyId={strategyId}
+        scope={data ? chatScope(data.scope) : null}
+      />
+      <details data-testid="strategy-records">
+      <summary className={fold}>Records and settings</summary>
+      <div className="flex flex-col gap-3 pt-1">
+      <p className="text-xs text-muted-foreground">Read directly from saved records, without AI. Nothing here can trade.</p>
       {data ? (
         <>
-          <p data-testid="assistant-scope" className="text-xs wrap-anywhere text-muted-foreground">
-            <span className="font-medium text-foreground">{executionModeLabel(data.scope.mode)}</span>
-            {" · "}
-            {data.scope.strategy_name}
-            {" · "}
-            {data.job ? `Run #${data.job.attempt}, ${jobStatusLabel(data.job.status)}, started ${when(data.job.created_at)}` : "No run"}
-            {" · "}
-            {data.scope.version_number === null ? "Version not recorded" : `Version ${data.scope.version_number}`}
-            {" · "}as of {istTime(data.as_of)}{" "}
-            <button
-              type="button"
-              className="underline underline-offset-2"
-              disabled={context.isFetching}
-              onClick={() => {
-                setAsked(null);
-                void context.refetch();
-              }}
-            >
-              Refresh
-            </button>
-          </p>
           <Questions
             strategyId={strategyId}
             data={data}
@@ -860,6 +869,8 @@ function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pa
         </>
       ) : null}
       <Compare key={`${mode}:${pick.jobId}`} strategyId={strategyId} mode={mode} jobId={pick.jobId} />
+      </div>
+      </details>
     </div>
   );
 }

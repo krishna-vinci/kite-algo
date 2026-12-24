@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend.assistant import store, strategy_context
+from backend.assistant import store, strategy_chat, strategy_context
 
 Mode = Literal["paper", "live", "dry_run"]
 Duty = Literal[
@@ -49,6 +49,33 @@ class DutyConfirmation(BaseModel):
 
 def build_router(active, factory):
     router = APIRouter(prefix="/strategies/{strategy_id}")
+
+    @router.get("/chat")
+    def chat_history(
+        strategy_id: str,
+        pick: Annotated[strategy_chat.Selection, Query()],
+        user=Depends(active),
+        db=Depends(factory),
+    ):
+        return strategy_chat.history(db, user, strategy_id, pick)
+
+    @router.post("/chat")
+    async def chat(
+        strategy_id: str,
+        body: strategy_chat.Question,
+        user=Depends(active),
+        db=Depends(factory),
+    ):
+        return await strategy_chat.ask(db, user, strategy_id, body)
+
+    @router.post("/chat/confirm")
+    def confirm_chat(
+        strategy_id: str,
+        body: strategy_chat.Confirmation,
+        user=Depends(active),
+        db=Depends(factory),
+    ):
+        return strategy_chat.confirm(db, user, strategy_id, body)
 
     @router.get("/context")
     def context(

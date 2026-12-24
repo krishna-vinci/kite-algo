@@ -7,6 +7,9 @@ from uuid import uuid4
 from sqlalchemy import text
 
 
+UNAVAILABLE = "Source unavailable"
+
+
 def now():
     return datetime.now(timezone.utc)
 
@@ -26,10 +29,12 @@ def history(factory, owner, thread=None):
 def clear(factory, owner):
     with factory.begin() as db:
         db.execute(
-            text("DELETE FROM assistant_turns WHERE owner=:owner"), dict(owner=owner)
+            text("DELETE FROM assistant_turns WHERE owner IN (:owner,:private)"),
+            dict(owner=owner, private="strategy:" + owner),
         )
         db.execute(
-            text("DELETE FROM assistant_threads WHERE owner=:owner"), dict(owner=owner)
+            text("DELETE FROM assistant_threads WHERE owner IN (:owner,:private)"),
+            dict(owner=owner, private="strategy:" + owner),
         )
 
 
@@ -152,8 +157,12 @@ def update_watch(factory, owner, watch_id, paused=None):
     query = (
         "DELETE FROM assistant_watches"
         if paused is None
-        else "UPDATE assistant_watches SET paused=:paused, next_check=:stamp, status=:status"
+        # A resumed strategy watch starts again from now. What happened while paused stays quiet.
+        else """UPDATE assistant_watches SET paused=:paused, next_check=:stamp, status=:status,
+            rule=CASE WHEN rule->>'skill'='strategy' AND paused AND NOT CAST(:paused AS boolean)
+                THEN jsonb_set(rule, '{resumed}', to_jsonb(CAST(:resumed AS text))) ELSE rule END"""
     )
+    stamp = now()
     with factory.begin() as db:
         return (
             db.execute(
@@ -162,7 +171,8 @@ def update_watch(factory, owner, watch_id, paused=None):
                     owner=owner,
                     id=watch_id,
                     paused=paused,
-                    stamp=now(),
+                    stamp=stamp,
+                    resumed=stamp.isoformat(),
                     status="Paused" if paused else "Resuming",
                 ),
             ).rowcount
@@ -195,10 +205,12 @@ def record(factory, job, status, notices):
     if notices and job["rule"]["skill"] == "news" and delivery.enabled():
         extra = attention.links(factory, job["owner"], job["rule"]["scope"], stamp)
     delay = 60 if job["rule"]["skill"] == "breadth" else 300
+    strategy = job["rule"]["skill"] == "strategy"
     with factory.begin() as db:
         updated = db.execute(
             text("""
-            UPDATE assistant_watches SET next_check=:due, last_check=:stamp, status=:status
+            UPDATE assistant_watches SET next_check=:due, status=:status,
+                last_check=CASE WHEN CAST(:retry AS boolean) THEN last_check ELSE :stamp END
             WHERE owner=:owner AND id=:id AND NOT paused AND next_check=:lease AND :lease>:stamp
         """),
             dict(
@@ -208,6 +220,8 @@ def record(factory, job, status, notices):
                 stamp=stamp,
                 due=stamp + timedelta(seconds=delay),
                 status=status,
+                # The next strategy check must cover the period this one could not read.
+                retry=strategy and status == UNAVAILABLE,
             ),
         )
         if not updated.rowcount:
@@ -228,7 +242,8 @@ def record(factory, job, status, notices):
                     ),
                 ),
             )
-            if added.rowcount == 1:
+            # Strategy notices stay in the app.
+            if added.rowcount == 1 and not strategy:
                 delivery.record_watch(db, job, key, payload, stamp, extra)
         db.execute(
             text("""

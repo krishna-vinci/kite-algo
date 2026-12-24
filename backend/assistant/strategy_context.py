@@ -51,6 +51,7 @@ _DECISION_SCOPE = """
 def read_only(db):
     # One consistent snapshot. PostgreSQL itself refuses a write in this request.
     db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+    db.execute(text("SET LOCAL statement_timeout='8s'"))
 
 
 def setup(db, owner, strategy_id):

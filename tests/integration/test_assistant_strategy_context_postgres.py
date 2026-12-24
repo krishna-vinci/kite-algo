@@ -293,3 +293,74 @@ async def test_duties_need_a_current_preview_and_stay_with_the_version(client):
         assert response.status_code == 404
         with factory() as db:
             assert db.scalar(text("SELECT count(*) FROM hosted_execution_grants")) == 0
+
+
+@pytest.mark.asyncio
+async def test_private_strategy_chat_reload_followup_and_confirm(client, monkeypatch):
+    from uuid import uuid4
+    from backend.assistant import pi, store, strategy_monitor, strategy_chat, strategy_answers
+
+    _, factory, http = client
+    for flag in ("ENABLED", "MEMORY_ENABLED", "WATCHES"):
+        monkeypatch.setenv("KITE_ASSISTANT_" + flag, "1")
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "0")
+    calls = []
+
+    async def model(kind, **payload):
+        calls.append((kind, payload))
+        return {"intents": ["decision"], "explanation": ""}
+
+    monkeypatch.setattr(pi, "request", model)
+    url = BASE + "/chat"
+    scope = dict(mode="paper", version_id="v1", job_id="job")
+    body = dict(scope, message_id=str(uuid4()), question="Why did example skip ABCSECRET123?")
+    async with http:
+        first = await http.post(url, json=body)
+        assert first.status_code == 200, first.text
+        assert first.json()["engine"] == "ai"
+        assert "ABCSECRET" not in str(calls) and "example" not in str(calls)
+        assert (await http.post(url, json=body)).json() == first.json()
+        assert len(calls) == 1
+        assert (await http.get(url, params=scope)).json()["turns"] == [first.json()]
+        assert not (await http.get("/api/assistant/history")).json()["turns"]
+        assert not (await http.get(url, params=dict(mode="live"))).json()["turns"]
+        assert (await http.get(url, params=dict(scope, version_id="v2"))).status_code == 404
+        assert (await http.get(url, params=dict(scope, mode="live"))).status_code == 404
+        assert (await http.post(url, json=dict(body, command="execute"))).status_code == 422
+        assert (await http.post(url, json=dict(body, message_id=str(uuid4()), question="And why?"))).status_code == 200
+        assert calls[-1][1]["previous"] == "decision"
+        remember = dict(scope, message_id=str(uuid4()))
+        assert (await http.post(url, json=dict(remember, question="Remember to check breadth"))).json()["preview"]["kind"] == "memory"
+        assert (await http.post(url + "/confirm", json=remember)).status_code == 200
+        assert (await http.post(url + "/confirm", json=remember)).status_code == 409
+        assert len(calls) == 2
+        with factory.begin() as db:
+            assert db.scalar(text("SELECT count(*) FROM assistant_memory WHERE owner='owner' AND NOT share")) == 1
+            db.execute(text("""
+                INSERT INTO hosted_strategy_schedules
+                (id,strategy_id,version_id,owner_id,account_scope,execution_mode,job_kind,
+                 max_duration_s,progress_deadline_s,schedule_kind,at_time,timezone,enabled)
+                VALUES ('chat-test','setup','v2','owner','kite:paper','paper','finite',
+                        3600,600,'daily','09:30','Asia/Kolkata',true)
+            """))
+        preview = dict(scope, message_id=str(uuid4()))
+        draft = await http.post(url, json=dict(preview, question="Notify me if a run fails"))
+        assert draft.json()["preview"]["kind"] == "monitor"
+        assert "Scheduled version 2" in draft.json()["preview"]["label"]
+        assert not store.list_watches(factory, "owner")["watches"]
+        confirmed = await http.post(url + "/confirm", json=preview)
+        assert confirmed.status_code == 200 and confirmed.json()["monitor"], confirmed.text
+        job = store.claim(factory)
+        assert job["rule"]["version_id"] == "v2"
+        job["rule"]["checks"] = list(strategy_monitor.CHECKS)
+        job["rule"]["since"] = dict.fromkeys(strategy_monitor.CHECKS, store.now().isoformat())
+        _, notices = strategy_monitor.check(factory, job, store.now())
+        assert not notices
+        ctx = strategy_chat._context(factory, "owner", "setup", strategy_chat.Selection(**scope))
+        for intent in ("positions", "settings", "momentum", "rules", "performance", "market", "scenario"):
+            answer, labels = strategy_answers.answer(factory, "owner", ctx, intent, "How did this strategy perform?", store.now())
+            assert labels and answer, (intent, answer)
+        stop = dict(scope, message_id=str(uuid4()))
+        assert (await http.post(url, json=dict(stop, question="Stop monitoring"))).json()["preview"]["action"] == "stop"
+        assert (await http.post(url + "/confirm", json=stop)).json()["monitor"] is None
+        assert len(calls) == 2
