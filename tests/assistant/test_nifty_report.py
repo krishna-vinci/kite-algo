@@ -1,7 +1,8 @@
 import json
 import subprocess
 import sys
-from datetime import date, timedelta
+from contextlib import nullcontext
+from datetime import date, datetime, time, timedelta
 
 import pytest
 
@@ -60,6 +61,68 @@ def test_green_index_with_falling_majority_and_unknown_earnings():
     assert result["attribution"]["30"]["residual"] == 1.5
     assert result["attribution"]["30"]["status"] == "complete"
     assert result["changes"]["1"]["newly_qualified"] is None
+
+
+@pytest.mark.parametrize("late", ["NIFTY 50", "S07"])
+def test_close_report_waits_for_the_index_and_every_stock_until_ten(monkeypatch, late):
+    from backend.assistant import briefs
+    from backend.market.market_hours import IST
+
+    class Database:
+        """The close is due and the calendar is complete. Saved rows are kept here."""
+
+        def __init__(self):
+            self.saved = []
+
+        def __call__(self):
+            return nullcontext(self)
+
+        begin = __call__
+
+        def scalar(self, *args):
+            return 1
+
+        def execute(self, statement, row):
+            self.saved.append(json.loads(row["data"]))
+
+    data = _inputs()
+    today = data["as_of"]
+    bar = data["candles"][late].pop(today)
+    monkeypatch.setattr(briefs.market_history, "last_completed", lambda db, now: today)
+    monkeypatch.setattr(briefs.market_history, "load_history", lambda db, **kwargs: data)
+
+    def capture(hour, minute=0):
+        database = Database()
+        briefs.capture_close(database, datetime.combine(today, time(hour, minute), IST))
+        return database.saved
+
+    assert capture(16) == capture(21, 59) == []
+    # Late in the day the gap is saved as a gap.
+    [partial] = capture(22)
+    assert partial["pending_close"] is False
+    assert partial["attribution"]["30"]["status"] == "partial"
+    assert (partial["index_close"] is None) == (late == "NIFTY 50")
+    # Once the missing bar arrives, nothing waits.
+    data["candles"][late][today] = bar
+    [full] = capture(16)
+    assert full["index_close"] == 25030 and full["attribution"]["30"]["status"] == "complete"
+
+
+def test_summary_separates_the_price_close_from_the_earnings_read():
+    from backend.assistant import briefs
+
+    data = _inputs()
+    report = build_nifty_report(**data)
+    report["observed_at"] = "2026-04-03T03:25:00+00:00"
+    assert briefs.summary(report) == (
+        "NIFTY 50 · 2026-03-31 close · +0.12% · 1/50 advancing. "
+        "1 meet the checklist among 1 assessed. 49 unknown. "
+        "Prices are from that close. Earnings are as recorded by 03 Apr 2026 08:55 IST."
+    )
+    # Without a checklist no earnings were used, so none are dated.
+    report = build_nifty_report(**{**data, "fundamentals": {}})
+    report["observed_at"] = "2026-04-03T03:25:00+00:00"
+    assert briefs.summary(report).endswith("Checklist unavailable for all 50 stocks.")
 
 
 def test_dated_weights_membership_and_calendar_gaps():

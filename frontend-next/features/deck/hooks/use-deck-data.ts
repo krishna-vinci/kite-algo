@@ -43,7 +43,12 @@ export function useDeckSignals() {
   const readiness = useSafetyReadiness();
   const problems = useMemo(() => readinessProblems(readinessChecks(readiness.data)), [readiness.data]);
   const status = usePlatformStatus();
-  return { strategies, problems, accountDayPnl: status.data?.risk?.day_pnl_inr ?? null };
+  const stale = status.isError || status.isPaused;
+  return {
+    strategies, problems,
+    stale: stale || strategies.isError || strategies.isPaused,
+    accountDayPnl: stale ? null : status.data?.risk?.day_pnl_inr ?? null,
+  };
 }
 
 export type AlertFeedItem = { id: string; workflowId: string; name: string; firedAt: string | null };

@@ -1,6 +1,6 @@
 /** Shapes of `GET /api/market/*`, copied from backend/market (envelope.py and one module per endpoint). */
 
-export type MarketSource = "kite" | "yfinance" | "biquote" | "derived";
+export type MarketSource = "kite" | "yfinance" | "biquote" | "zerodha" | "derived";
 
 export type MarketEnvelope<T> = {
   data: T;
@@ -153,4 +153,15 @@ export type CalendarEvent = {
   forecast: number | string | null;
   previous: number | string | null;
   revised_previous: number | string | null;
+};
+
+export type ZerodhaFeed = "india" | "bulletin" | "circulars" | "disclosures";
+export type ZerodhaItem = {
+  title: string;
+  day: string;
+  url: string;
+  importance?: string;
+  prev?: string;
+  actual?: string;
+  unit?: string;
 };

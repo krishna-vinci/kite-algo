@@ -235,7 +235,7 @@ export function ChartPanel({
       </div>
       {candles.data === undefined ? (
         candles.isLoading ? (
-          <Skeleton className="min-h-[240px] flex-1" aria-busy="true" />
+          <Skeleton className="min-h-[220px] flex-1 lg:min-h-[155px]" aria-busy="true" />
         ) : (
           <div className="flex flex-1 flex-wrap items-start gap-3 text-[13px] text-muted-foreground" role="status">
             <span>Candles are not available right now.</span>

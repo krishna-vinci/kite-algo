@@ -8,7 +8,7 @@ from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field
 
-MarketSourceName = Literal["kite", "yfinance", "biquote", "derived"]
+MarketSourceName = Literal["kite", "yfinance", "biquote", "zerodha", "derived"]
 
 SOURCE_UNAVAILABLE_CODE = "MARKET_SOURCE_UNAVAILABLE"
 

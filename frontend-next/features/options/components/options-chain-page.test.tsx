@@ -1,5 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CHAIN, IV_SMILE, OI_PROFILE } from "@/features/options/components/options-fixtures";
@@ -8,13 +9,14 @@ import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
 const replace = vi.fn();
 let search = "";
+let layout = "wide";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace }),
   usePathname: () => "/options",
   useSearchParams: () => new URLSearchParams(search),
 }));
-vi.mock("@/features/market/hooks/use-layout-mode", () => ({ useLayoutMode: () => "wide" }));
+vi.mock("@/features/market/hooks/use-layout-mode", () => ({ useLayoutMode: () => layout }));
 vi.mock("@/lib/options/api", () => ({
   startOptionSessions: vi.fn().mockResolvedValue({ status: "ok", watchlist: ["NIFTY"] }),
   fetchOptionSession: vi.fn().mockResolvedValue({ underlying: "NIFTY", expiries: ["2030-10-01", "2030-10-08"], spot_ltp: 25921.8, updated_at: null }),
@@ -28,12 +30,41 @@ vi.mock("@/lib/options/api", () => ({
   previewReadyMade: vi.fn().mockRejectedValue(new Error("no preview in this test")),
 }));
 
-import { fetchOptionChain, fetchOptionIvSmile, fetchOptionOiProfile } from "@/lib/options/api";
+import {
+  fetchOptionChain,
+  fetchOptionExpiries,
+  fetchOptionIvSmile,
+  fetchOptionOiProfile,
+  fetchOptionSession,
+  startOptionSessions,
+} from "@/lib/options/api";
+
+const SESSION = { underlying: "NIFTY", expiries: ["2030-10-01", "2030-10-08"], spot_ltp: 25921.8, updated_at: null };
+
+/** Lets a test change the URL and have the page read it, as a navigation would. */
+function Harness() {
+  const [, navigate] = useState(0);
+  return (
+    <>
+      <button type="button" onClick={() => navigate((n) => n + 1)}>
+        Navigate
+      </button>
+      <OptionsChainPage />
+    </>
+  );
+}
 
 describe("OptionsChainPage", () => {
   beforeEach(() => {
     search = "";
+    layout = "wide";
     replace.mockClear();
+    vi.mocked(startOptionSessions).mockReset().mockResolvedValue({ status: "ok", watchlist: ["NIFTY"] } as never);
+    vi.mocked(fetchOptionSession).mockReset().mockResolvedValue(SESSION as never);
+    vi.mocked(fetchOptionExpiries).mockReset().mockResolvedValue(SESSION as never);
+    vi.mocked(fetchOptionChain).mockClear();
+    vi.mocked(fetchOptionOiProfile).mockClear();
+    vi.mocked(fetchOptionIvSmile).mockClear();
     vi.mocked(fetchOptionChain).mockResolvedValue(CHAIN);
     vi.mocked(fetchOptionOiProfile).mockResolvedValue(OI_PROFILE);
     vi.mocked(fetchOptionIvSmile).mockResolvedValue(IV_SMILE);
@@ -125,5 +156,99 @@ describe("OptionsChainPage", () => {
     vi.mocked(fetchOptionChain).mockRejectedValue(new Error("boom"));
     renderWithQueryClient(<OptionsChainPage />);
     expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("stops at a failed start, asks nothing without an expiry, and starts again only when told to", async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchOptionSession).mockResolvedValue(null as never);
+    vi.mocked(startOptionSessions).mockRejectedValue(new Error("down"));
+    renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText(/could not be started/)).toBeInTheDocument();
+    expect(startOptionSessions).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(1);
+    for (const read of [fetchOptionChain, fetchOptionOiProfile, fetchOptionIvSmile]) expect(read).not.toHaveBeenCalled();
+
+    vi.mocked(startOptionSessions).mockResolvedValue({ status: "ok", watchlist: ["NIFTY"] } as never);
+    vi.mocked(fetchOptionSession).mockResolvedValue(SESSION as never);
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: /^Buy 25,900 call/ })).toBeInTheDocument();
+    expect(startOptionSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not wait forever when a start succeeds but no session appears", async () => {
+    vi.mocked(fetchOptionSession).mockResolvedValue(null as never);
+    renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText(/are not ready yet/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(startOptionSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a failed session read without starting a session", async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchOptionSession).mockRejectedValue(new Error("down"));
+    renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText(/could not be loaded/)).toBeInTheDocument();
+    vi.mocked(fetchOptionSession).mockResolvedValue(SESSION as never);
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: /^Buy 25,900 call/ })).toBeInTheDocument();
+    expect(startOptionSessions).not.toHaveBeenCalled();
+  });
+
+  it("tells a confirmed empty expiry list from one that failed to load", async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchOptionSession).mockResolvedValue({ ...SESSION, expiries: [] } as never);
+    vi.mocked(fetchOptionExpiries).mockResolvedValue({ ...SESSION, expiries: [] } as never);
+    const { unmount } = renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText(/No expiries are listed/)).toBeInTheDocument();
+    expect(fetchOptionChain).not.toHaveBeenCalled();
+    vi.mocked(fetchOptionExpiries).mockResolvedValue(SESSION as never);
+    await user.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByRole("button", { name: /^Buy 25,900 call/ })).toBeInTheDocument();
+    unmount();
+
+    vi.mocked(fetchOptionExpiries).mockRejectedValue(new Error("down"));
+    renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText(/Expiries for .* could not be loaded/)).toBeInTheDocument();
+    expect(screen.queryByText(/No expiries are listed/)).not.toBeInTheDocument();
+  });
+
+  it("counts the picked legs on a phone and jumps to the draft", async () => {
+    layout = "phone";
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    const user = userEvent.setup();
+    renderWithQueryClient(<OptionsChainPage />);
+    const buy = await screen.findByRole("button", { name: /^Buy 25,900 call at 130\.00/ });
+    expect(screen.queryByRole("button", { name: "Review draft" })).not.toBeInTheDocument();
+    await user.click(buy);
+    expect(screen.getByText("1 leg selected")).toHaveAttribute("role", "status");
+    await user.click(screen.getByRole("button", { name: /^Sell 26,000 call at 80\.00/ }));
+    expect(screen.getByText("2 legs selected")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Review draft" }));
+    const draft = screen.getByRole("group", { name: "Draft trade" });
+    expect(scroll).toHaveBeenCalled();
+    expect(draft).toHaveFocus();
+    expect(within(draft).getByRole("button", { name: /25,900 call: change to/ })).toBeInTheDocument();
+    expect(within(draft).getByRole("button", { name: /26,000 call: change to/ })).toBeInTheDocument();
+  });
+
+  it("keeps the draft when another index fails to start, and never shows the old chain under it", async () => {
+    layout = "phone";
+    const user = userEvent.setup();
+    renderWithQueryClient(<Harness />);
+    await user.click(await screen.findByRole("button", { name: /^Buy 25,900 call/ }));
+    expect(screen.getByText("1 leg selected")).toBeInTheDocument();
+
+    vi.mocked(fetchOptionSession).mockImplementation((async (name: string) => (name === "NIFTY" ? SESSION : null)) as never);
+    vi.mocked(startOptionSessions).mockRejectedValue(new Error("down"));
+    search = "underlying=BANKNIFTY";
+    await user.click(screen.getByRole("button", { name: "Navigate" }));
+    expect(await screen.findByText(/could not be started/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Buy 25,900 call/ })).not.toBeInTheDocument();
+
+    search = "";
+    await user.click(screen.getByRole("button", { name: "Navigate" }));
+    expect(await screen.findByText("1 leg selected")).toBeInTheDocument();
   });
 });

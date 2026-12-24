@@ -163,6 +163,39 @@ describe("strategy page", () => {
     }
   });
 
+  it("shows a sole setup once, with the book's figures", () => {
+    const real = section(show({ books: [book({ pnl_today: 0, pnl_total: null })], setups: [setup()] }), "Real money").split("<details")[0];
+    expect(real).not.toContain("<dl");
+    expect(real).toContain("₹0");
+    expect(real).toContain("Not available");
+    expect(real).not.toContain("+₹11<");
+  });
+
+  it("keeps the book total apart when the server counts more setups than it lists", () => {
+    const real = section(show({ books: [book({ setup_count: 2 })], setups: [setup()] }), "Real money");
+    expect(real).toContain("<dl");
+    expect(real).toContain("+₹200");
+    expect(real).toContain("+₹22<");
+  });
+
+  it("lists the setup with a problem first", () => {
+    const html = show({
+      books: [book({ setup_count: 2 })],
+      setups: [setup(), setup({ id: "hs_2", label: "Setup B", attention: { code: "RUN_FAILED", text: "The run failed." } })],
+    });
+    const list = html.split('aria-label="Real money setups"')[1].split("</ul>")[0];
+    expect(list.indexOf("Setup B")).toBeLessThan(list.indexOf("Setup A"));
+  });
+
+  it("says so when stuck exits could not be checked", () => {
+    try {
+      state.live = { isError: true, refetch: vi.fn() };
+      expect(show({ books: [book()], setups: [setup()] })).toContain("Could not check for stuck exits");
+    } finally {
+      state.live = {};
+    }
+  });
+
   it("keeps the main action and the menu", () => {
     const options = show({ books: [book()], setups: [setup()] });
     expect(options).toContain("New run");

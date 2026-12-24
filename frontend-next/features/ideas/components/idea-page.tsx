@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useStrategyLinks } from "@/features/ideas/hooks/use-strategy-links";
 import { ChevronLeftIcon, ChevronRightIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react";
 import { useRef, useState, type ReactNode, type Ref } from "react";
 import { toast } from "sonner";
@@ -10,7 +11,7 @@ import { Stat, StatGrid } from "@/components/shared/stat-grid";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { ActivityStatus, ModeHeading, MODES, Money, MoneyHeader, MoneyRow, PlainRow, StaleNotice } from "@/features/ideas/components/ideas-list-page";
+import { ModeHeading, MODES, Money, MoneyHeader, MoneyRow, PlainRow, StaleNotice } from "@/features/ideas/components/ideas-list-page";
 import { Sparkline } from "@/features/ideas/components/parts";
 import { useIdea, usePatchIdea } from "@/features/ideas/hooks/use-ideas";
 import { attentionWord, bestIndex, curveValues, entryText, exitsText, lotsText, nextText, stateTone, stateWord, withLiveAttention } from "@/features/ideas/lib/model";
@@ -27,6 +28,9 @@ import { cn } from "@/lib/utils";
 const setupHref = (setup: SetupRow, ideaId: string) => `/strategies/${encodeURIComponent(setup.id)}?idea=${encodeURIComponent(ideaId)}`;
 
 const needsApproval = (setup: SetupRow) => setup.needs_approval ?? setup.state === "waiting";
+
+/** Problems, then approvals, then open trades. The rest keep the server's order. */
+const urgency = (setup: SetupRow) => (setup.attention ? 0 : needsApproval(setup) ? 1 : setup.open_run ? 2 : 3);
 
 function SetupStatus({ setup }: Readonly<{ setup: SetupRow }>) {
   const waiting = needsApproval(setup);
@@ -131,36 +135,45 @@ function BookSection({
 }: Readonly<{ mode: SetupMode; book: IdeaBook | undefined; setups: SetupRow[]; compare: CompareRow[]; ideaId: string; now: Date }>) {
   const title = mode === "live" ? "Real money" : "Practice";
   const asOf = book ? dayAndTime(book.as_of, now) : "";
-  // With one setup the figures above are already that setup's figures.
-  const moneyInRows = setups.length > 1 || !book;
+  const started = book?.pnl_at_start ? `Started at ${signedRupees(book.pnl_at_start)}` : null;
+  // A sole setup's figures are the book's figures, so they show once, in its row.
+  const sole = book?.setup_count === 1 && setups.length === 1 ? book : null;
   return (
     <section aria-label={title}>
-      <ModeHeading mode={mode} aside={asOf ? `As of ${asOf}` : null} />
-      {book ? (
+      <ModeHeading mode={mode} aside={`Before charges, open trades included${asOf ? ` · As of ${asOf}` : ""}`} />
+      {!book ? (
+        <p className="mb-2 text-[13px] text-muted-foreground">{title} total is not available.</p>
+      ) : sole ? null : (
         <StatGrid label={`${title} P&L`} className={cn("mb-3 lg:grid-cols-2", mode === "live" && "border-live-border")}>
-          <Stat label="P&L today" note={book.pnl_at_start ? `Started at ${signedRupees(book.pnl_at_start)}` : "Before charges"}>
+          <Stat label="Today" note={started}>
             <Money value={book.pnl_today} />
           </Stat>
-          <Stat label="Total P&L" note="Before charges, with open trades">
+          <Stat label="Total">
             <Money value={book.pnl_total} />
           </Stat>
         </StatGrid>
-      ) : (
-        <p className="mb-2 text-[13px] text-muted-foreground">{title} total is not available.</p>
       )}
       {setups.length > 0 ? (
         <>
-          <Surface className="@container">
-            {moneyInRows ? <MoneyHeader first="Setup" /> : null}
+          <Surface className={cn("@container", mode === "live" && "border-live-border")}>
+            <MoneyHeader first="Setup" />
             <ul aria-label={`${title} setups`}>
-              {setups.map((setup) => {
-                const row = { href: setupHref(setup, ideaId), title: setup.label, meta: setupMeta(setup), status: <SetupStatus setup={setup} /> };
-                return moneyInRows ? (
-                  <MoneyRow key={setup.id} {...row} today={setup.pnl_today} total={setup.pnl_total} />
-                ) : (
-                  <PlainRow key={setup.id} {...row} />
-                );
-              })}
+              {[...setups].sort((a, b) => urgency(a) - urgency(b)).map((setup) => (
+                <MoneyRow
+                  key={setup.id}
+                  href={setupHref(setup, ideaId)}
+                  title={setup.label}
+                  meta={
+                    <>
+                      {setupMeta(setup)}
+                      {sole && started ? <span className="block">{started} today</span> : null}
+                    </>
+                  }
+                  status={<SetupStatus setup={setup} />}
+                  today={sole ? sole.pnl_today : setup.pnl_today}
+                  total={sole ? sole.pnl_total : setup.pnl_total}
+                />
+              ))}
             </ul>
           </Surface>
           <Compare setups={setups} compare={compare} title={title} />
@@ -205,6 +218,7 @@ function RenameForm({ ideaId, name, inputRef, onDone }: Readonly<{ ideaId: strin
 
 /** One strategy: Real money and Practice as separate sections, each with its P&L, its setups and a comparison on demand. */
 export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
+  const links = useStrategyLinks();
   const query = useIdea(ideaId);
   const live = useStrategiesV2();
   const patch = usePatchIdea();
@@ -233,7 +247,8 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
   const setups = detail.setups.map((setup) => withLiveAttention(setup, live.isError ? [] : (live.data?.strategies ?? [])));
   const archived = idea.status === "archived";
   const waiting = idea.state === "waiting" || setups.some(needsApproval);
-  const activity = { ...idea, needs_attention: setups.filter((setup) => setup.attention).length };
+  // Each setup shows its own state. The title carries only what applies to the whole page.
+  const problem = setups.some((setup) => setup.attention);
   const sections = MODES.map(({ mode }) => ({
     mode,
     book: idea.books?.find((item) => item.mode === mode),
@@ -242,30 +257,37 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
   const unknown = setups.filter((setup) => setup.mode !== "live" && setup.mode !== "paper");
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-5">
       <div>
-        <Link href="/strategies" className="mb-2 inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
+        <Link href={links.list} className="mb-2 inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
           <ChevronLeftIcon className="size-4" aria-hidden />
           Strategies
         </Link>
         <PageHeader
           title={idea.name}
-          badge={<ActivityStatus activity={activity} />}
+          badge={
+            problem || archived ? (
+              <>
+                {problem ? <StateLabel tone="red">Needs you</StateLabel> : null}
+                {archived ? <StateLabel tone="off">Archived</StateLabel> : null}
+              </>
+            ) : null
+          }
           description={idea.kind === "options" ? "Options strategy" : "Code strategy"}
           actions={
             <>
               {waiting ? (
-                <Button variant="outline" asChild>
+                <Button asChild>
                   <Link href="/strategies/approvals">Review approvals</Link>
                 </Button>
               ) : null}
               {!archived && idea.kind === "code" && setups.length === 1 ? (
-                <Button asChild>
-                  <Link href={`${setupHref(setups[0], ideaId)}&tab=advanced#strategy-code`}>Edit code</Link>
+                <Button variant={waiting ? "outline" : "default"} asChild>
+                  <Link href={`${links.detail(setupHref(setups[0], ideaId))}&tab=advanced#strategy-code`}>Edit code</Link>
                 </Button>
               ) : null}
               {!archived && idea.kind === "options" ? (
-                <Button asChild>
+                <Button variant={waiting ? "outline" : "default"} asChild>
                   <Link href="/options">
                     <PlusIcon className="size-4" aria-hidden />
                     New run
@@ -324,6 +346,9 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
       </div>
 
       {query.isError ? <StaleNotice onRetry={() => void query.refetch()} /> : null}
+      {live.isError ? (
+        <StaleNotice onRetry={() => void live.refetch()}>Could not check for stuck exits or unclear positions. Some may be missing here.</StaleNotice>
+      ) : null}
 
       {sections.map((section) => (
         <BookSection key={section.mode} {...section} compare={compare} ideaId={idea.id} now={now} />

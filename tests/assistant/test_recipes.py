@@ -97,3 +97,55 @@ def test_workflow_editor_round_trip():
     ]:
         parsed = recipes.parse(text)
         assert recipes.parse(parsed["request"]) == parsed
+
+
+def test_public_context_uses_ist_days_and_hides_duplicates(monkeypatch):
+    from backend.assistant import market_context
+    from backend.market.envelope import MarketResult
+
+    now = datetime.fromisoformat("2026-12-31T18:31:00+00:00")
+
+    async def feed(deps, kind):
+        if kind == "india":
+            rows = [dict(day=d, title="GDP", importance="High", url="https://zerodha.com/markets/")
+                    for d in ("2026-12-31", "2027-01-01", "2027-01-01", "2027-01-02", "2027-01-03")]
+        else:
+            rows = [dict(day=d, title="Exchange notice", url="https://zerodha.com/")
+                    for d in ("2026-12-25", "2026-12-26", "2027-01-02")]
+        return MarketResult(rows, "zerodha", now.isoformat(), stale=kind == "bulletin")
+
+    monkeypatch.setattr(market_context.zerodha, "get_feed", feed)
+    card = asyncio.run(market_context.snapshot(None, now))
+    assert [row["day"] for row in card["rows"]] == ["2027-01-01", "2027-01-02", "2026-12-26"]
+    assert "Time unconfirmed" in card["rows"][0]["label"]
+    assert card["rows"][2]["label"] == "Published 26 Dec"
+    assert "stale" in card["warnings"][0]
+
+
+def test_nifty_brief_keeps_precise_times_and_survives_partial_sources(monkeypatch):
+    from backend.assistant import briefs, market_context
+    from backend.market.envelope import MarketResult
+
+    now = datetime(2026, 12, 24, 8, tzinfo=IST)
+    agenda = MarketResult([dict(name="GDP", time="2026-12-24T12:00:00+05:30", time_exact=True, country="IN")],
+                          "biquote", now.isoformat())
+    events = MarketResult([dict(day="2026-12-24", title=name, importance="High", url="https://zerodha.com/markets/")
+                           for name in ("Gdp", "Bank credit")], "zerodha", now.isoformat())
+
+    async def feed(deps, kind):
+        if kind == "bulletin":
+            raise TimeoutError("private upstream details")
+        return events
+
+    monkeypatch.setattr(market_context.zerodha, "get_feed", feed)
+    monkeypatch.setattr(briefs.calendar, "get_calendar", AsyncMock(return_value=agenda))
+    monkeypatch.setattr(briefs.newsy, "member_headlines", AsyncMock(return_value=[]))
+    monkeypatch.setattr(briefs, "intraday", AsyncMock(return_value=[]))
+    report = {"members": [], "breadth": {"qualified": {"known": 0}}}
+    card = asyncio.run(briefs.context(report, None, now))
+    assert {"label": "GDP", "value": "2026-12-24 12:00 IST"} in card["rows"]
+    assert [row["value"] for row in card["rows"] if "Zerodha" in row["label"]] == ["Bank credit"]
+    assert "Zerodha: Broker bulletins unavailable." in card["warnings"]
+    assert "private" not in str(card)
+    after = asyncio.run(briefs.context(report, None, now.replace(hour=13)))
+    assert not any("gdp" in str(row).lower() for row in after["rows"])

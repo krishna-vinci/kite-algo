@@ -10,10 +10,14 @@ export function istTime(value: string): string {
 
 const safeUrl = (url?: string | null) => (url && /^https?:\/\//i.test(url) ? url : null);
 
+/** What a folded table must still say: how old its data is, and that there are notes to read. */
+const tableLine = ({ as_of, warnings: { length } }: Card) =>
+  ["View table", as_of ? `as of ${istTime(as_of)}` : "data time unknown", length ? `${length} ${length === 1 ? "note" : "notes"}` : ""].filter(Boolean).join(" · ");
+
 export function Evidence({ card, compact = false }: Readonly<{ card: Card; compact?: boolean }>) {
   return (
     <details className="rounded-md border bg-card text-[13px]" open={!compact && (card.rows.length <= 6 || card.warnings.length > 0)}>
-      <summary className="cursor-pointer px-3 py-2 font-medium">{card.title}{card.table ? " · View table" : ""}</summary>
+      <summary className="cursor-pointer px-3 py-2 font-medium">{card.title}{card.table ? <span className="block text-xs font-normal text-muted-foreground">{tableLine(card)}</span> : null}</summary>
       {card.table ? <div className="p-2"><AnalysisTable {...card.table} /></div> : null}
       <dl className="divide-y border-t">
         {card.rows.map((row, i) => {

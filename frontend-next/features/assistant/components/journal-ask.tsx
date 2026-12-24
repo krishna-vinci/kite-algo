@@ -7,6 +7,7 @@ import { useAssistant } from "@/features/assistant/components/assistant-provider
 import { Evidence } from "@/features/assistant/components/evidence";
 import { WorkflowComposer } from "@/features/assistant/components/workflows";
 import { askJournal, saveMemory, type JournalAnswer, type JournalAsk, type JournalEvidence, type StrategyResult } from "@/features/assistant/lib/api";
+import { istDate } from "@/features/journal/lib/ranges";
 import { cn } from "@/lib/utils";
 
 const btn = "inline-flex h-8 items-center rounded-md border px-2.5 text-[13px] outline-none hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
@@ -20,6 +21,15 @@ export const safeLocal = (url?: string | null) => (url && /^\/(?:journal|dashboa
 function Metrics({ title, data }: Readonly<{ title: string; data?: Record<string, unknown> | null }>) {
   const rows = Object.entries(data ?? {}).filter(([, v]) => v === null || ["string", "number", "boolean"].includes(typeof v));
   if (!rows.length) return null;
+  // With nothing settled, a zero amount is a missing result, not a break-even one.
+  if (data?.trades === 0) {
+    return (
+      <section aria-label={title} className="text-[13px]">
+        <h4 className="mb-1 text-xs font-medium text-dim">{title}</h4>
+        <p>No settled trades.</p>
+      </section>
+    );
+  }
   return (
     <section aria-label={title}>
       <h4 className="mb-1 text-xs font-medium text-dim">{title}</h4>
@@ -86,7 +96,7 @@ function Support({ data }: Readonly<{ data: JournalEvidence }>) {
       <p className="tabular-nums">
         Sample: {data.settled} settled · {data.wins} won · {data.losses} lost · {data.flat} flat. Excluded: {excluded || "none"}.
       </p>
-      {data.small_sample ? <p className="text-warn">Small sample. Read these as individual outcomes, not a pattern.</p> : null}
+      {data.small_sample && data.settled > 0 ? <p className="text-warn">Small sample. Read these as individual outcomes, not a pattern.</p> : null}
       {other ? (
         <p className="tabular-nums">
           {other.label}: {other.settled} settled, {other.wins} won, net {other.net === null ? "unknown" : rupees(other.net)}, {other.excluded} excluded.
@@ -151,6 +161,172 @@ function SaveLesson({ draft, scope, sourceId }: Readonly<{ draft: string; scope?
   );
 }
 
+/** The choices sent with a question, as chosen. A missing date is named as missing, never guessed. */
+function askedText(q: JournalAsk): string {
+  const date = q.date ?? "no date chosen";
+  return [
+    q.mode === "live" ? "Real money" : "Practice",
+    q.period === "range" ? `${q.from_date} to ${q.date ?? "no last day chosen"}` : q.period === "week" ? `Week, ${date}` : `Day, ${date}`,
+    q.as_of ? `known as of ${q.as_of} IST` : "",
+    q.strategy ?? "",
+    q.trade_id ? "one trade" : "",
+    q.question ? `“${q.question}”` : "",
+  ].filter(Boolean).join(" · ");
+}
+
+// ---- Previous period: the same question, moved back by its own length in calendar days (IST). ----
+
+const isDay = (day?: string): day is string => /^\d{4}-\d{2}-\d{2}$/.test(day ?? "") && !Number.isNaN(Date.parse(day!));
+function shiftDay(day: string, by: number): string {
+  const moved = new Date(`${day}T00:00:00Z`);
+  moved.setUTCDate(moved.getUTCDate() + by);
+  return moved.toISOString().slice(0, 10);
+}
+const daysIn = (from: string, to: string) => (Date.parse(to) - Date.parse(from)) / 86_400_000 + 1;
+const longDay = (day: string) =>
+  new Date(`${day}T00:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short", year: "numeric" });
+
+const spanText = (from: string, to: string) => (from === to ? longDay(to) : `${longDay(from)} to ${longDay(to)} (${daysIn(from, to)} days)`);
+const modeText = (mode: JournalAsk["mode"]) => (mode === "live" ? "Real money" : "Practice");
+
+/** The periods the journal reads from a question. They stay put when the form's dates move, so they cannot be compared. */
+const OWN_DATES = /\b(?:today|yesterday|(?:this|last) (?:week|month)|\d{1,4} days?)\b/i;
+
+/** Journal weeks are rolling seven-day windows ending on the selected IST date. */
+function bounds(q: JournalAsk): [string, string] {
+  const date = q.date!;
+  if (q.period === "range") return [q.from_date!, date];
+  if (q.period === "week") return [shiftDay(date, -6), date];
+  return [date, date];
+}
+
+function hasOtherDates(q: JournalAsk, data: JournalAnswer): boolean {
+  const [from, to] = bounds(q);
+  return [...(data.trades ?? []), ...(data.evidence?.counterexamples ?? [])].some((t) => isDay(t.date) && (t.date < from || t.date > to));
+}
+
+/** Why an answer cannot stand for the period asked for, or null when it can. */
+function periodProblem(q: JournalAsk, data: JournalAnswer): string | null {
+  // A cutoff answer is only decisions and market context, which can be the same record in both periods.
+  if (!data.evidence && !data.analysis?.length) return "it has no trade results";
+  const s = data.period_scope;
+  // An older server does not state its window, so only the trades it lists can be checked.
+  if (!s) return hasOtherDates(q, data) ? "it includes trades from other dates" : null;
+  const [from, to] = bounds(q);
+  if (s.mode !== q.mode) return `it is not for ${modeText(q.mode).toLowerCase()}`;
+  if (s.from_date !== from || s.to_date !== to) return "it covers other dates";
+  if (s.partial) return "its last day is not complete";
+  return Math.floor(Date.parse(s.through) / 1000) * 1000 === Date.parse(`${to}T23:59:59+05:30`) ? null : "it stops at an unexpected time";
+}
+
+/** `on` is the IST day it was asked, for a server that does not say whether the period was over. */
+type Answered = { data: JournalAnswer; asked: JournalAsk; on: string };
+
+/** Why this answer has no like-for-like earlier period, or null when it has one. */
+function whyNoPrevious({ asked: q, data, on }: Answered): string | null {
+  if (q.question && OWN_DATES.test(q.question)) return "No previous-period comparison: the question sets its own dates. Choose them in the form instead.";
+  if (!isDay(q.date) || (q.period === "range" && !isDay(q.from_date))) return "To compare with the previous period, choose the dates and ask again.";
+  const problem = periodProblem(q, data) ?? (!data.period_scope && q.date >= on ? "its last day may not be complete" : null);
+  return problem ? `No previous-period comparison for this answer: ${problem}.` : null;
+}
+
+function previousAsk(q: JournalAsk): JournalAsk {
+  const [from, to] = bounds(q);
+  const back = daysIn(from, to);
+  return { ...q, date: shiftDay(to, -back), ...(q.period === "range" && { from_date: shiftDay(from, -back) }) };
+}
+
+/** Mondays to Fridays. Not trading days: holidays and special sessions are not known here. */
+function weekdays([from, to]: [string, string]): number {
+  const start = Date.parse(from);
+  return Array.from({ length: daysIn(from, to) }, (_, i) => new Date(start + i * 86_400_000).getUTCDay() % 6).filter(Boolean).length;
+}
+
+/** Said only when equal calendar periods hold different numbers of weekdays, such as Monday against Sunday. */
+function weekdayNote(q: JournalAsk): string | null {
+  const [asked, before] = [weekdays(bounds(q)), weekdays(bounds(previousAsk(q)))];
+  return asked === before ? null
+    : `Uneven weekdays: ${asked} in the period you asked about, ${before} in the previous one. Totals are not like for like.`;
+}
+
+/** The dates an answer covers, as the server states them. Without that, the dates asked for, and labelled so. */
+function CoveredPeriod({ asked, data }: Readonly<{ asked: JournalAsk; data: JournalAnswer }>) {
+  const s = data.period_scope;
+  if (s && !(isDay(s.from_date) && isDay(s.to_date) && !Number.isNaN(Date.parse(s.through)))) {
+    return <p className="text-[13px] text-warn">The period of this answer could not be read.</p>;
+  }
+  const mode = s?.mode ?? asked.mode;
+  const [from, to] = s ? [s.from_date, s.to_date] : bounds(asked);
+  const stop = s?.partial ? new Date(s.through) : null;
+  return (
+    <div className="text-[13px] tabular-nums">
+      <p>
+        {s ? "Period covered: " : "Dates asked for: "}
+        <span className={mode === "live" ? "font-medium text-live" : "font-medium"}>{modeText(mode)}</span>
+        {" · "}{spanText(from, to)}
+      </p>
+      {stop ? (
+        <p className="text-xs text-warn">
+          Stops at {stop.toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata" })} IST on {longDay(istDate(stop))}, before that day ended.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** Which period an answer is for and how many trades it states. Shown only when two answers are compared. */
+function PeriodHeading({ title, asked, data }: Readonly<{ title: string; asked: JournalAsk; data: JournalAnswer }>) {
+  const parts: { label: string; settled: number; excluded: Record<string, number> }[] =
+    data.evidence ? [{ label: "", settled: data.evidence.settled, excluded: data.evidence.excluded }] : (data.analysis ?? []);
+  const coverage = parts.map((p) => {
+    const excluded = Object.entries(p.excluded).map(([reason, n]) => `${n} ${reason}`).join(", ");
+    return `${p.label ? `${p.label} ` : ""}${p.settled} settled, excluded ${excluded || "none"}`;
+  });
+  return (
+    <header className="border-b pb-2 text-[13px]">
+      <h4 className="font-medium">{title}</h4>
+      <CoveredPeriod asked={asked} data={data} />
+      <p className="text-xs text-muted-foreground tabular-nums">Coverage: {coverage.join(" · ") || "not stated in this answer"}</p>
+      {parts.length && parts.every((p) => p.settled === 0) ? <p className="text-xs text-warn">No settled trades in this period, so it has no result to compare.</p> : null}
+    </header>
+  );
+}
+
+/** One answer as the journal gave it. Under a period heading, a period with nothing settled does not repeat what the heading says. */
+function AnswerBody({ data, previousTitle = "Previous period", headed = false }: Readonly<{ data: JournalAnswer; previousTitle?: string; headed?: boolean }>) {
+  const empty = headed && data.evidence?.settled === 0;
+  const repeats = empty && /^No settled trades · \d+ excluded$/.test(data.summary);
+  const support = data.evidence && !(empty && !data.evidence.comparison && !data.evidence.counterexamples?.length) ? data.evidence : null;
+  return (
+    <>
+      {repeats ? null : <p className="text-sm whitespace-pre-wrap">{data.summary}</p>}
+      {data.analysis?.length ? <StrategyResults results={data.analysis} /> : null}
+      {support ? <Support data={support} /> : null}
+      <Evidence card={data.card} />
+      {empty && data.metrics?.trades === 0 ? null : <Metrics title="Results" data={data.metrics} />}
+      <Metrics title={previousTitle} data={data.previous} />
+      {data.trades?.length ? (
+        <section aria-label="Trades">
+          <h4 className="mb-1 text-xs font-medium text-dim">Trades behind this answer</h4>
+          <ul className="flex flex-col gap-1 text-[13px]">
+            {data.trades.map((t) => {
+              const url = safeLocal(t.url);
+              const chart = safeLocal(t.chart_url);
+              return (
+                <li key={t.id} className="flex flex-wrap gap-x-3">
+                  {url ? <Link href={url} className="underline underline-offset-2">{t.label}</Link> : <span>{t.label}</span>}
+                  <span className="text-dim">{t.date}</span>
+                  {chart ? <Link href={chart} className="underline underline-offset-2">Current 5m chart</Link> : null}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
+    </>
+  );
+}
+
 type Props = Readonly<{ defaultMode: "live" | "paper"; initial?: Partial<JournalAsk> }>;
 
 /** Questions about your own trades, answered locally from the journal. No model is called. */
@@ -161,17 +337,53 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
     strategy: initial.strategy ?? "", as_of: initial.as_of ?? "", question: initial.question ?? "",
   });
   const [tradeId, setTradeId] = useState(initial.trade_id ?? "");
-  const [answer, setAnswer] = useState<{ data: JournalAnswer; asked: JournalAsk } | null>(null);
+  const [answer, setAnswer] = useState<Answered | null>(null);
+  // The same question for the period before `answer`. Neither data nor error yet means it is being read.
+  const [previous, setPrevious] = useState<{ asked: JournalAsk; data?: JournalAnswer; error?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [flow, setFlow] = useState<number | null>(null);
   const seq = useRef(0);
-  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+  /** A comparison belongs to the choices it was made with. Any change drops it, and a reply still on its way. */
+  function dropPrevious() {
+    if (!previous) return;
+    seq.current += 1;
+    setPrevious(null);
+  }
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => {
+    dropPrevious();
+    // A selected trade belongs to one mode, day and strategy. Only the question and the known-as-of time keep it.
+    if (k !== "question" && k !== "as_of") setTradeId("");
+    setF({ ...f, [k]: e.target.value });
+  };
 
   // An example names its own period, so clear any field that would conflict with it.
   function fillExample(question: string, strategy = "") {
+    dropPrevious();
     setTradeId("");
     setF({ ...f, period: "day", date: "", from_date: "", as_of: "", strategy, question });
+  }
+
+  /** Forget everything but the mode, including an answer still on its way. */
+  function startOver() {
+    seq.current += 1;
+    fillExample("");
+    setAnswer(null);
+    setPrevious(null);
+    setError(null);
+    setBusy(false);
+    setFlow(null);
+  }
+
+  function request(): JournalAsk {
+    const req: JournalAsk = { mode: f.mode, period: f.period as JournalAsk["period"] };
+    if (f.date) req.date = f.date;
+    if (f.period === "range") req.from_date = f.from_date;
+    if (f.strategy.trim()) req.strategy = f.strategy.trim();
+    if (tradeId) req.trade_id = tradeId;
+    if (f.as_of) req.as_of = f.as_of;
+    if (f.question.trim()) req.question = f.question.trim();
+    return req;
   }
 
   async function submit(e: { preventDefault(): void }) {
@@ -180,21 +392,16 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
     if (f.period === "range" && !f.from_date) return setError("Choose the first day of the range.");
     if (f.period === "range" && f.date && f.from_date > f.date) return setError("The range must start on or before its last day.");
     if (f.as_of && !/^([01]\d|2[0-3]):[0-5]\d$/.test(f.as_of)) return setError("Use a time like 10:15.");
-    const req: JournalAsk = { mode: f.mode, period: f.period as JournalAsk["period"] };
-    if (f.date) req.date = f.date;
-    if (f.period === "range") req.from_date = f.from_date;
-    if (f.strategy.trim()) req.strategy = f.strategy.trim();
-    if (tradeId) req.trade_id = tradeId;
-    if (f.as_of) req.as_of = f.as_of;
-    if (f.question.trim()) req.question = f.question.trim();
+    const req = request();
     const id = ++seq.current;
     setAnswer(null);
+    setPrevious(null);
     setBusy(true);
     setError(null);
     setFlow(null);
     try {
       const data = await askJournal(req);
-      if (id === seq.current) setAnswer({ data, asked: req });
+      if (id === seq.current) setAnswer({ data, asked: req, on: istDate(new Date()) });
     } catch (err) {
       if (id === seq.current) setError(msg(err));
     } finally {
@@ -202,7 +409,29 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
     }
   }
 
+  /** Reads the earlier period for the answer on screen, not for later edits to the form. A new question drops the reply. */
+  async function comparePrevious(asked: JournalAsk) {
+    const req = previousAsk(asked);
+    const id = ++seq.current;
+    setPrevious({ asked: req });
+    try {
+      const data = await askJournal(req);
+      if (!data) throw new Error("No answer came back.");
+      if (id === seq.current) setPrevious({ asked: req, data });
+    } catch (err) {
+      if (id === seq.current) setPrevious({ asked: req, error: msg(err) });
+    }
+  }
+
   const status = a?.status;
+  const changed = answer !== null && JSON.stringify(request()) !== JSON.stringify(answer.asked);
+  const noPrevious = answer ? whyNoPrevious(answer) : null;
+  const uneven = answer && !noPrevious ? weekdayNote(answer.asked) : null;
+  const comparing = previous !== null && !previous.data && !previous.error;
+  const mismatch = !answer || !previous?.data ? null
+    : Boolean(answer.data.period_scope) !== Boolean(previous.data.period_scope) ? "only one of the two answers states its period"
+    : periodProblem(previous.asked, previous.data);
+  const compared = previous?.data && !mismatch ? { asked: previous.asked, data: previous.data } : null;
   return (
     <section aria-label="Ask Journal" className="flex flex-col gap-3 rounded-xl border bg-card/60 p-4">
       <div>
@@ -216,7 +445,7 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
           <legend className="mb-1 text-xs text-muted-foreground">Mode (required)</legend>
           {(["live", "paper"] as const).map((m) => (
             <label key={m} className="flex items-center gap-1.5 capitalize">
-              <input type="radio" name="journal-mode" value={m} checked={f.mode === m} onChange={() => setF({ ...f, mode: m })} />
+              <input type="radio" name="journal-mode" value={m} checked={f.mode === m} onChange={set("mode")} />
               {m}
             </label>
           ))}
@@ -249,46 +478,66 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
           <button type="button" onClick={() => fillExample('Compare "first setup" and "second setup" for 30 days')} className={cn(btn, "h-7")}>Two setups</button>
           {f.strategy.trim() ? <button type="button" onClick={() => fillExample("How did this setup do in the last 30 days?", f.strategy)} className={cn(btn, "h-7")}>This setup</button> : null}
         </div>
-        <button type="submit" disabled={busy} className={cn(btn, "col-span-2 sm:col-span-4 sm:justify-self-start")}>{busy ? "Asking…" : "Ask Journal"}</button>
+        <div className="col-span-2 flex gap-2 sm:col-span-4">
+          <button type="submit" disabled={busy} className={btn}>{busy ? "Asking…" : "Ask Journal"}</button>
+          <button type="button" onClick={startOver} className={btn}>Start over</button>
+        </div>
       </form>
       {error ? <p role="alert" className="text-[13px] text-warn">{error}</p> : null}
 
       {answer ? (
         <div className="flex flex-col gap-3 border-t pt-3">
-          <p className="text-sm whitespace-pre-wrap">{answer.data.summary}</p>
-          {answer.data.analysis?.length ? <StrategyResults results={answer.data.analysis} /> : null}
-          {answer.data.evidence ? <Support data={answer.data.evidence} /> : null}
-          <Evidence card={answer.data.card} />
-          <Metrics title="Results" data={answer.data.metrics} />
-          <Metrics title="Previous period" data={answer.data.previous} />
-          {answer.data.trades?.length ? (
-            <section aria-label="Trades">
-              <h4 className="mb-1 text-xs font-medium text-dim">Trades behind this answer</h4>
-              <ul className="flex flex-col gap-1 text-[13px]">
-                {answer.data.trades.map((t) => {
-                  const url = safeLocal(t.url);
-                  const chart = safeLocal(t.chart_url);
-                  return (
-                    <li key={t.id} className="flex flex-wrap gap-x-3">
-                      {url ? <Link href={url} className="underline underline-offset-2">{t.label}</Link> : <span>{t.label}</span>}
-                      <span className="text-dim">{t.date}</span>
-                      {chart ? <Link href={chart} className="underline underline-offset-2">Current 5m chart</Link> : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ) : null}
-          <div className="flex flex-col items-start gap-2">
-            {status?.memory ? <SaveLesson draft={answer.data.summary} scope={answer.asked.strategy} sourceId={answer.asked.trade_id} /> : null}
-            {status?.watches && answer.data.watch_request ? (
-              flow == null ? (
-                <button type="button" onClick={() => setFlow(Date.now())} className={btn}>Watch this next time</button>
+          <p className="text-xs wrap-anywhere text-muted-foreground">
+            Asked: {askedText(answer.asked)}
+            {changed ? <span className="block text-warn">You have changed the form since. Ask again to update this answer.</span> : null}
+          </p>
+          <div className={cn("grid gap-6", compared && "lg:grid-cols-2")}>
+            <section aria-label="Answer" className="flex min-w-0 flex-col gap-3">
+              {compared ? <PeriodHeading title="Period you asked about" asked={answer.asked} data={answer.data} />
+                : answer.data.period_scope ? <CoveredPeriod asked={answer.asked} data={answer.data} /> : null}
+              <AnswerBody data={answer.data} headed={compared !== null} />
+              {answer.asked.trade_id ? null : noPrevious ? (
+                <p className="text-xs text-muted-foreground">{noPrevious}</p>
               ) : (
-                <WorkflowComposer key={flow} initial={answer.data.watch_request} onClose={() => setFlow(null)} />
-              )
+                <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
+                  <button
+                    type="button"
+                    disabled={comparing || changed}
+                    onClick={() => (compared ? setPrevious(null) : void comparePrevious(answer.asked))}
+                    className={cn(btn, "text-foreground")}
+                  >
+                    {compared ? "Hide previous period" : comparing ? "Reading previous period…" : previous?.error ? "Try previous period again" : "Compare with previous period"}
+                  </button>
+                  {changed ? <p>Ask again before comparing.</p> : null}
+                  {compared ? (
+                    <p>Same question and choices, moved back by the same number of calendar days. Market holidays are not checked.</p>
+                  ) : (
+                    <p>Previous: {spanText(...bounds(previousAsk(answer.asked)))}. Equal calendar days, not trading days. Market holidays are not checked.</p>
+                  )}
+                  {uneven ? <p className="text-warn">{uneven}</p> : null}
+                  {previous?.error ? <p role="alert" className="text-warn">Could not read the previous period: {previous.error}</p> : null}
+                  {mismatch ? <p role="alert" className="text-warn">The previous answer is not like for like, so it is not shown: {mismatch}.</p> : null}
+                </div>
+              )}
+              <div className="flex flex-col items-start gap-2">
+                {status?.memory ? <SaveLesson draft={answer.data.summary} scope={answer.asked.strategy} sourceId={answer.asked.trade_id} /> : null}
+                {status?.watches && answer.data.watch_request ? (
+                  flow == null ? (
+                    <button type="button" onClick={() => setFlow(Date.now())} className={btn}>Watch this next time</button>
+                  ) : (
+                    <WorkflowComposer key={flow} initial={answer.data.watch_request} onClose={() => setFlow(null)} />
+                  )
+                ) : null}
+              </div>
+            </section>
+            {compared ? (
+              <section aria-label="Previous period answer" className="flex min-w-0 flex-col gap-3 max-lg:border-t max-lg:pt-4">
+                <PeriodHeading title="Previous period" asked={compared.asked} data={compared.data} />
+                <AnswerBody data={compared.data} previousTitle="Period before that" headed />
+              </section>
             ) : null}
           </div>
+          <p role="status" className="sr-only">{comparing ? "Reading the previous period" : compared ? "Previous period shown" : ""}</p>
         </div>
       ) : null}
     </section>

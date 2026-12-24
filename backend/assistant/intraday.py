@@ -1,7 +1,7 @@
 """Deterministic NIFTY 50 breadth over recent minutes, from completed minute bars."""
 
 from datetime import datetime, timedelta
-from math import isclose, isfinite
+from math import hypot, isfinite, log
 
 from sqlalchemy import text
 
@@ -37,11 +37,98 @@ def _state(now, prior):
         return "started rising" if up else "started falling"
     if up != (prior > 0):
         return "reversed up" if up else "reversed down"
-    if isclose(now, prior, rel_tol=1e-9):
+    # Same direction: compare speed at the decimals the table shows. Direction above uses exact moves.
+    if _round(now) == _round(prior):
         return "rising steadily" if up else "falling steadily"
     if abs(now) > abs(prior):
         return "rising faster" if up else "falling faster"
     return "slowing up" if up else "slowing down"
+
+
+def _path(prices, end, window):
+    """Every minute's price in the window, or None. Gaps are never filled."""
+    path = [prices.get(m) for m in range(end - window, end + 1)]
+    return path if all(_ok(p) and p > 0 for p in path) else None
+
+
+def _volatility(prices, end, window):
+    """Realised volatility: the root of the summed squared one-minute log returns, in percent."""
+    path = _path(prices, end, window)
+    if path is None:
+        return None
+    logs = [log(p) for p in path]
+    return hypot(*(b - a for a, b in zip(logs, logs[1:]))) * 100
+
+
+def _travel(prices, end, window):
+    """Every minute's move added up, as a percent of the window's first price."""
+    path = _path(prices, end, window)
+    if path is None:
+        return None
+    return sum(abs(b - a) for a, b in zip(path, path[1:])) / path[0] * 100
+
+
+def _pace(prices, end, move):
+    """Rounded prior travel, change in travel (percentage points) and efficiency for one window."""
+    window, travel = move["minutes"], move["travel_pct"]
+    prior = _travel(prices, end - window, window)
+    change = efficiency = None
+    if travel is not None and prior is not None:
+        # Adding zero turns a rounded -0.0 into 0.0.
+        change = round(travel - prior, 2) + 0.0
+    if travel:
+        efficiency = min(100.0, abs(move["return_pct"]) / travel * 100)
+    return _round(prior), change, _round(efficiency)
+
+
+def _versus(changes, end, window, more, less):
+    """How many stocks went each way against the preceding window, out of those with both."""
+    known = [c for c in changes if c is not None]
+    if end <= 2 * window:
+        return f"unavailable, two {window}m windows need {2 * window + 1} minutes of this session"
+    if not known:
+        return f"unavailable, 0 of {len(changes)} stocks have every minute of both windows"
+    rose, fell = sum(c > 0 for c in known), sum(c < 0 for c in known)
+    value = (
+        f"{rose} {more}, {fell} {less}, {len(known) - rose - fell} unchanged to 2 decimals "
+        f"({len(known)} of {len(changes)} stocks comparable"
+    )
+    if len(known) < len(changes):
+        value += f", {len(changes) - len(known)} missing minutes"
+    return value + ")"
+
+
+def _volatility_rows(pairs, end, window):
+    """How many stocks were more volatile than in the preceding window, and what the columns mean."""
+    changes = [None if None in pair else pair[0] - pair[1] for pair in pairs]
+    return [
+        dict(
+            label=f"Volatility vs preceding {window}m",
+            value=_versus(changes, end, window, "expanded", "contracted"),
+        ),
+        dict(
+            label="Volatility",
+            value="Square root of the summed squared one-minute log returns, in %, not annualised. "
+            "It shows the size of moves, not their direction. Unlike travel, one large minute "
+            "counts more than several small ones. Blank if any minute is missing. Past prices only.",
+        ),
+    ]
+
+
+def _travel_rows(changes, end, window):
+    """How many stocks travelled more than in the preceding window, and what the columns mean."""
+    return [
+        dict(
+            label=f"Travel vs preceding {window}m",
+            value=_versus(changes, end, window, "rose", "fell"),
+        ),
+        dict(
+            label="Travel and efficiency",
+            value="Travel adds up every minute's move, up or down. Efficiency is the net move "
+            "as a share of travel: 100% went one way, 0% ended where it started, "
+            "blank had no travel or missing minutes. Both describe past prices only.",
+        ),
+    ]
 
 
 def motion(prices: dict[int, float], end: int, windows: list[int]) -> list[dict]:
@@ -56,10 +143,7 @@ def motion(prices: dict[int, float], end: int, windows: list[int]) -> list[dict]
             base = price(end - w)
             ret = _pct(base, price(end))
             prior = _pct(price(end - 2 * w), base)
-            path = [price(m) for m in range(end - w, end + 1)]
-            # Travel needs every minute; gaps are never filled
-            if None not in path:
-                travel = sum(abs(b - a) for a, b in zip(path, path[1:])) / base * 100
+            travel = _travel(prices, end, w)
         out.append({
             "minutes": w,
             "return_pct": ret,
@@ -213,6 +297,18 @@ def _weights(members, previous, prices, minute):
             return {}
         total = 100 * start / base
     return {s: v / total * 100 for s, v in values.items()}
+
+
+def factor_note(members):
+    """The free-float factor dates behind the known weights. A range when they differ."""
+    dates = sorted({
+        m["factor_date"] for m in members
+        if m.get("weight_pct") is not None and m.get("factor_date")
+    })
+    if not dates:
+        return ""
+    span = dates[0] if len(dates) == 1 else f"from {dates[0]} to {dates[-1]}"
+    return f" Free-float factors dated {span}. Later changes may be missing."
 
 
 def _sides(points):
@@ -404,6 +500,15 @@ def _report(recipe, now, data, sectors, windows, last, used_history=False):
                 )
             )
 
+    pace = {s: _pace(prices[s], end, moves[s][0]) for s in symbols}
+    rows.extend(_travel_rows([change for _, change, _ in pace.values()], end, first))
+    # Rounded once, so the table, the cohort and the count always agree.
+    volatility = {
+        s: tuple(_round(_volatility(prices[s], at, first)) for at in (end, end - first))
+        for s in symbols
+    }
+    rows.extend(_volatility_rows(volatility.values(), end, first))
+
     if unweighted:
         warnings.append(
             "Point contributions are omitted where dated weights or prices are incomplete."
@@ -416,7 +521,7 @@ def _report(recipe, now, data, sectors, windows, last, used_history=False):
     if any(p is not None for p in points.values()):
         warnings.append(
             "Point contributions are estimates from previous-close free-float weights, "
-            "repriced to each window's start."
+            "repriced to each window's start." + factor_note(data["members"])
         )
 
     sign = {"gainers": 1, "losers": -1}.get(direction)
@@ -425,6 +530,8 @@ def _report(recipe, now, data, sectors, windows, last, used_history=False):
             symbol=s,
             return_pct=moves[s][0]["return_pct"],
             day_pct=_pct(previous.get(s), prices[s][end]),
+            volatility_pct=volatility[s][0],
+            prior_volatility_pct=volatility[s][1],
         )
         for s in symbols
         if s not in missing
@@ -469,6 +576,11 @@ def _report(recipe, now, data, sectors, windows, last, used_history=False):
                     "Weight %",
                     "Est. points",
                     *(f"{w}m %" for w in windows[1:]),
+                    "Prior travel %",
+                    "Travel change pp",
+                    "Efficiency %",
+                    "Volatility %",
+                    "Prior volatility %",
                 ],
                 rows=[
                     [
@@ -482,6 +594,8 @@ def _report(recipe, now, data, sectors, windows, last, used_history=False):
                         _round(primary_weights.get(m["symbol"])),
                         _round(points[m["symbol"]]),
                         *(_round(x["return_pct"]) for x in move[1:]),
+                        *pace[m["symbol"]],
+                        *volatility[m["symbol"]],
                     ]
                     for m in cohort
                     for move in [moves[m["symbol"]]]

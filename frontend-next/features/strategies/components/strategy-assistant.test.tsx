@@ -8,6 +8,21 @@ import { StrategyAssistant } from "./strategy-assistant";
 const assistant = vi.hoisted(() => ({ value: null as null | { status: object | null } }));
 vi.mock("@/features/assistant/components/assistant-provider", () => ({ useAssistant: () => assistant.value }));
 
+// Stands in for the public companion. Its open state shows whether a new selection starts it afresh.
+vi.mock("@/features/assistant/components/market-context", async () => {
+  const { useState } = await import("react");
+  return {
+    MarketContext: ({ symbols }: { symbols: string[] }) => {
+      const [open, setOpen] = useState(false);
+      return (
+        <button type="button" data-testid="market-context" aria-expanded={open} onClick={() => setOpen(true)}>
+          {JSON.stringify(symbols)}
+        </button>
+      );
+    },
+  };
+});
+
 const NOW = "2026-12-21T04:42:00Z";
 const reply = (body: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(body), { status }));
 
@@ -165,6 +180,222 @@ describe("StrategyAssistant", () => {
         "/api/assistant/strategies/s-1/context?mode=paper&job_id=j-1&evaluation_id=e-1&date=2026-12-21",
       ),
     );
+  });
+
+  describe("what didn’t trade", () => {
+    const at = (minute: number) => `2026-12-21T04:${minute}:00Z`;
+    const request = (status: string, refusal_code: string | null = null) => ({ status, refusal_code, decided_at: NOW });
+    const made = (id: string, minute: number, extra: object) => ({ ...decision(id, `About ${id}`), decided_at: at(minute), ...extra });
+    const step = (symbol: string, status: string, requested: number | null, filled: number | null, pending: number | null) => ({
+      symbol, side: "BUY", requested_quantity: requested, filled_quantity: filled, pending_quantity: pending, status,
+    });
+    const section = () => screen.getByTestId("question-not_traded");
+    const groups = () => [...section().querySelectorAll("li > details > summary")].map((item) => item.textContent);
+    const decisions = [
+      made("p-1", 40, { outcome: "proposed", request: request("awaiting_approval") }),
+      made("r-1", 35, { outcome: "refused", request: request("refused", "margin_short") }),
+      made("r-2", 30, { outcome: "proposed", request: request("refused", "margin_short") }),
+      made("r-3", 25, { outcome: "refused", reason_code: "max_positions" }),
+      made("u-1", 20, { outcome: "undecided" }),
+      made("h-1", 15, { reason_code: "no_signal" }),
+      made("h-2", 10, {}),
+    ];
+
+    it("keeps refusals, unfinished decisions, proposals and holds apart, with the sample they come from", async () => {
+      const f = mockApi(() => reply(context("", { decision: decisions[0], decisions })));
+      view();
+      await open();
+      await screen.findByTestId("question-not_traded");
+      expect(groups()).toEqual([
+        "Refused · Margin short (2)", "Refused · Max positions (1)", "Not finished · No reason code recorded (1)",
+        "Trade proposed · Request awaiting approval (1)", "Chose not to trade · No signal (1)", "Chose not to trade · No reason code recorded (1)",
+      ]);
+      expect(section()).toHaveTextContent("Most common blocker: Margin short (2 of 7 listed).");
+      expect(section()).toHaveTextContent(/7 decisions listed for this run, .* to .*\. Others may not be listed\./);
+      expect(section()).toHaveTextContent("It does not show a missed profit.");
+      expect(section()).toHaveTextContent("This list does not show fills.");
+      expect(f).toHaveBeenCalledTimes(1); // nothing extra is read
+    });
+
+    it("describes each order from its own quantities, never from the request", async () => {
+      const execution = {
+        status: "partial", message: "Some orders filled.", truncated: true,
+        steps: [step("INFY", "filled", 5, 5, 0), step("TCS", "partial", 10, 4, 6), step("SBIN", "pending", 3, 0, 3), step("ITC", "failed", 2, 0, 0), step("LT", "unknown", 1, null, null)],
+      };
+      mockApi(() => reply(context("", { decision: decisions[0], decisions: [decisions[0]], execution })));
+      view();
+      await open();
+      const orders = within(await screen.findByTestId("question-not_traded")).getByLabelText("Orders of the decision shown");
+      expect([...orders.querySelectorAll("li")].map((item) => item.textContent)).toEqual([
+        "BUY TCS · Partial · 4 of 10 filled, 6 still pending", "BUY SBIN · Pending · 0 of 3 filled, 3 still pending",
+        "BUY ITC · Failed · 0 of 2 filled, none pending", "BUY LT · Unknown · fill not confirmed",
+      ]);
+      expect(orders).toHaveTextContent("Only some orders are listed.");
+    });
+
+    it("leaves out a proposal whose orders all filled", async () => {
+      const execution = { status: "filled", message: "Filled.", truncated: false, steps: [step("INFY", "filled", 5, 5, 0)] };
+      mockApi(() => reply(context("", { decision: decisions[0], decisions: decisions.slice(0, 2), execution })));
+      view();
+      await open();
+      await screen.findByTestId("question-not_traded");
+      expect(groups()).toEqual(["Refused · Margin short (1)"]);
+      expect(section()).toHaveTextContent("The listed orders filled in full.");
+    });
+
+    it("lists run records for the day once, without those tied to a listed decision", async () => {
+      const exception = (message: string, extra: object) => ({ code: "x", message, at: NOW, job_id: null, evaluation_id: null, ...extra });
+      mockApi(() => reply(context("", {
+        decision: null, decisions: [decisions[1]],
+        daily: {
+          day: "2026-12-21", status: "missing", message: "One run was due and none is recorded.", truncated: true,
+          exceptions: [exception("The 09:30 run did not start.", {}), exception("Run stopped early.", { job_id: "j-9" }), exception("Refused.", { evaluation_id: "r-1" })],
+        },
+      })));
+      view();
+      await open();
+      const runs = within(within(await screen.findByTestId("question-not_traded")).getByLabelText("Missed or unusual runs"));
+      expect(runs.getByText(/2026-12-21 \(IST\): One run was due/)).toBeInTheDocument();
+      expect(runs.getAllByRole("listitem", { hidden: true })).toHaveLength(2);
+      expect(runs.getByText("Open run")).toHaveAttribute("href", "/strategies/s-1/jobs/j-9");
+      expect(runs.getByText("This day’s list is incomplete.")).toBeInTheDocument();
+    });
+
+    it("opens a listed decision in the same mode and run, with its explanation open and focused", async () => {
+      const duties = { available: true, version_id: "v-2", selected: ["daily_exceptions"], saved_for_other_version: false, updated_at: null };
+      const f = mockApi((url) => reply(context("", { decision: url.includes("evaluation_id=r-1") ? decisions[1] : decisions[0], decisions, duties })));
+      view();
+      const user = await open();
+      await user.click(await screen.findByText("What didn’t trade, and why?"));
+      await user.click(within(section()).getByText(/Margin short \(2\)/));
+      await user.click(within(section()).getAllByRole("button", { name: /^Open decision, / })[0]);
+      expect(await screen.findByText("About r-1")).toBeVisible();
+      expect(f.mock.calls.at(-1)![0]).toBe("/api/assistant/strategies/s-1/context?mode=paper&job_id=j-1&evaluation_id=r-1&date=2026-12-21");
+      expect(screen.getByText("Why did it decide this?")).toHaveFocus();
+      expect(within(section()).getByText(/· Shown now$/)).toBeInTheDocument();
+    });
+  });
+
+  describe("NIFTY 50 after a decision", () => {
+    const point = (minutes: number, status: string, level: number | null, change_pct: number | null) => ({ minutes, status, at: NOW, level, change_pct });
+    const move = (...points: object[]) => ({ benchmark: "NIFTY 50", message: null, start: { at: NOW, level: 25000 }, points });
+    const section = () => screen.getByTestId("question-nifty_after");
+    const cells = () => [...section().querySelectorAll("tbody tr")].map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent));
+
+    it("is read only when asked, for the shown decision, and then opens with focus", async () => {
+      const nifty_after = move(point(15, "ready", 25030.5, 0.12), point(60, "ready", 24900, -0.4));
+      const f = mockApi((url) => reply(context("Held.", { nifty_after: url.includes("evaluation_id") ? nifty_after : null })));
+      view();
+      const user = await open();
+      await user.click(await screen.findByText("What did NIFTY 50 do next?"));
+      expect(f).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("button", { name: "Show NIFTY 50 after this decision" }));
+      expect(await screen.findByRole("table", { name: "NIFTY 50 after this decision" })).toBeVisible();
+      expect(f.mock.calls.at(-1)![0]).toBe("/api/assistant/strategies/s-1/context?mode=paper&job_id=j-1&evaluation_id=e-2&date=2026-12-21");
+      expect(f).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("What did NIFTY 50 do next?")).toHaveFocus();
+      expect(cells()).toEqual([["25,000.00", ""], ["25,030.50", "+0.12%"], ["24,900.00", "-0.40%"]]);
+      expect(section()).toHaveTextContent("This is not what a stock or this strategy would have made.");
+    });
+
+    it("keeps no change apart from a price that is not there, and says why", async () => {
+      const answers = [
+        move(point(15, "ready", 25000, 0), point(60, "pending", null, null)),
+        move(point(15, "missing", null, null), point(60, "after_close", null, null)),
+      ];
+      for (const [i, expected] of [[["25,000.00", "0.00%"], ["Not reached yet"]], [["Price not recorded"], ["After market close"]]].entries()) {
+        mockApi(() => reply(context("Held.", { nifty_after: answers[i] })));
+        view();
+        await open();
+        await screen.findByTestId("question-nifty_after");
+        expect(cells().slice(1)).toEqual(expected);
+        cleanup();
+      }
+    });
+
+    it("shows the backend’s reason when nothing can be measured, and is absent for a proposal", async () => {
+      const message = "The decision was made outside NSE market hours.";
+      mockApi(() => reply(context("Held.", { nifty_after: { benchmark: "NIFTY 50", message, start: null, points: [] } })));
+      view();
+      await open();
+      expect(await screen.findByTestId("question-nifty_after")).toHaveTextContent(message);
+      expect(section().querySelector("table")).toBeNull();
+      cleanup();
+
+      mockApi(() => reply(context("", { decision: { ...decision("e-2", "Proposed."), outcome: "proposed" } })));
+      view();
+      await open();
+      await screen.findByText("Proposed.");
+      expect(screen.queryByTestId("question-nifty_after")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("market context", () => {
+    const execution = (...symbols: (string | null)[]) => ({
+      status: "filled", message: "Orders were sent.", truncated: false,
+      steps: symbols.map((symbol) => ({
+        symbol, side: "BUY", requested_quantity: 1, filled_quantity: 1, pending_quantity: 0, status: "filled",
+      })),
+    });
+    const companion = () => screen.getByTestId("market-context");
+
+    it("gets each order symbol of the shown decision once, and sits outside the answers", async () => {
+      const f = mockApi(() => reply(context("Bought two.", { execution: execution("INFY", null, "", " ", "TCS", "INFY") })));
+      view();
+      await open();
+      const explanation = await screen.findByText("Bought two.");
+      expect(companion()).toHaveTextContent('["INFY","TCS"]');
+      expect(explanation.compareDocumentPosition(companion()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(companion().closest("details")).toBeNull();
+      expect(f).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops the old symbols and starts afresh when another decision is chosen", async () => {
+      let answer!: (response: Response) => void;
+      mockApi((url) =>
+        url.includes("evaluation_id=e-1")
+          ? new Promise<Response>((resolve) => { answer = resolve; })
+          : reply(context("Bought.", { execution: execution("INFY") })),
+      );
+      view();
+      const user = await open();
+      await user.click(await screen.findByTestId("market-context"));
+      expect(companion()).toHaveAttribute("aria-expanded", "true");
+
+      await user.selectOptions(screen.getByRole("combobox", { name: "Decision" }), "e-1");
+      await waitFor(() => expect(screen.queryByTestId("market-context")).not.toBeInTheDocument());
+      await act(async () =>
+        answer(new Response(JSON.stringify(context("Older", { decision: decision("e-1", "Older"), execution: execution("SBIN") })))),
+      );
+      expect(await screen.findByTestId("market-context")).toHaveTextContent('["SBIN"]');
+      expect(companion()).toHaveAttribute("aria-expanded", "false");
+    });
+
+    it("starts afresh when Refresh moves to a newer decision", async () => {
+      let latest = context("Bought.", { execution: execution("INFY") });
+      mockApi(() => reply(latest));
+      view();
+      const user = await open();
+      await user.click(await screen.findByTestId("market-context"));
+      latest = context("Newer.", { decision: decision("e-3", "Newer."), execution: execution("TCS") });
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(companion()).toHaveTextContent('["TCS"]'));
+      expect(companion()).toHaveAttribute("aria-expanded", "false");
+    });
+
+    it("never carries Practice symbols into real money, and has none without a decision", async () => {
+      mockApi((url) =>
+        url.includes("mode=paper")
+          ? reply(context("Bought.", { execution: execution("INFY") }))
+          : reply(context("", { decision: null, decisions: [], execution: execution("TCS") })),
+      );
+      const page = view();
+      await open();
+      expect(await screen.findByTestId("market-context")).toHaveTextContent('["INFY"]');
+      page.switchTo("live");
+      expect(await screen.findByText("No decision is recorded for this run.")).toBeInTheDocument();
+      expect(companion().textContent).toBe("[]");
+    });
   });
 
   it("never shows a late answer from the book left behind", async () => {

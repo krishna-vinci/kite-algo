@@ -342,6 +342,9 @@ def test_hourly_question_refine_save_promote_and_revise(database, monkeypatch):
     client = TestClient(app, headers={"X-Kite-Assistant": "1"})
 
     def ask(question, tid=thread):
+        # History is ordered by request time, with random UUIDs only as a tie-breaker.
+        nonlocal now
+        now += timedelta(microseconds=1)
         reply = client.post(
             api + "/turn",
             json=dict(
@@ -369,13 +372,16 @@ def test_hourly_question_refine_save_promote_and_revise(database, monkeypatch):
         changed["recipe"]["windows"] == [30]
         and changed["recipe"]["direction"] == "gainers"
     )
-    draft = dict(changed["recipe"], schedule="interval", retention=7)
+    assert second["recipe"]["filters"] == ["day_down"] and "filters" not in changed["recipe"]
+    # Save the exact follow-up rule. A fresh set of prices must change the matches.
+    draft = dict(second["recipe"], windows=[30], schedule="interval", retention=7, title="")
     url = api + "/workflows"
     preview = client.post(url + "/preview", json=dict(recipe=draft)).json()
     assert "sample" in preview and not client.get(url).json()["workflows"]
     confirm = dict(preview_id=preview["preview_id"])
     saved = client.post(url + "/confirm", json=confirm).json()
     assert client.post(url + "/confirm", json=confirm).status_code == 409
+    prices["B"][185], prices["A"][185] = 95, 110
     now += timedelta(minutes=5)
     assert asyncio.run(workflows.run_once(database))
     listing = client.get(url).json()
@@ -405,7 +411,10 @@ def test_hourly_question_refine_save_promote_and_revise(database, monkeypatch):
     now += timedelta(minutes=5)
     assert asyncio.run(workflows.run_once(database))
     assert len(client.get(url).json()["workflows"][0]["history"]) == 1
-    assert client.get(url + "/runs/" + run).json()["recipe"]["windows"] == [30]
+    snapshot = client.get(url + "/runs/" + run).json()
+    assert snapshot["recipe"]["windows"] == [30]
+    assert snapshot["recipe"]["filters"] == ["day_down"]
+    assert [row[0] for row in snapshot["result"]["card"]["table"]["rows"]] == ["B"]
     app.dependency_overrides[require_app_user] = lambda: AppUser("bob")
     assert client.get(url + "/runs/" + run).status_code == 404
     workflows.expire_snapshots(database, now + timedelta(days=8))

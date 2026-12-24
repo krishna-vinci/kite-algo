@@ -192,6 +192,7 @@ function Positions({ rows }: Readonly<{ rows: PortfolioPosition[] }>) {
               </>
             }
             right={<span className={gainClass(row.pnl)}>{signedRupees(row.pnl)}</span>}
+            rightNote="Position P&L"
           />
         ))}
       </ul>

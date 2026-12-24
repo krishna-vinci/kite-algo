@@ -8,7 +8,7 @@ import { HostedStrategyDetailPage } from "./hosted-strategy-detail-page";
 import { StrategyOverviewTab } from "./strategy-overview-tab";
 import { useLiveQuotes } from "@/features/live/hooks";
 import { PortfolioDecision } from "./portfolio-decision";
-import { fetchPortfolio, fetchPracticeHoldings } from "@/lib/owner/api";
+import { fetchPortfolio, fetchPracticeHoldings, fetchStrategiesOverview } from "@/lib/owner/api";
 import { strategyOverview } from "@/tests/strategy-overview";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
 import { ideaKeys } from "@/features/ideas/hooks/use-ideas";
@@ -594,7 +594,7 @@ describe("HostedStrategyDetailPage real-order targets and Setup", () => {
       expect(lists).toHaveTextContent("Options list, history, performance and Flatten");
       expect(within(lists).getByRole("button", { name: "Real money" })).toHaveAttribute("aria-pressed", "true");
       await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
-      expect(screen.getByTestId("overview-book-note")).toHaveTextContent("Positions and figures are for Practice. History below is Real money.");
+      expect(screen.getByTestId("overview-book-note")).toHaveTextContent("Positions and figures are for Practice. Performance and strategy reports are for Real money.");
       expect(screen.getByRole("button", { name: "Exit now" })).toBeEnabled();
       // Confirmation names the actual book and sends nothing by itself.
       await userEvent.setup().click(screen.getByRole("button", { name: "Exit now" }));
@@ -632,6 +632,50 @@ describe("HostedStrategyDetailPage real-order targets and Setup", () => {
       await waitFor(() => expect(result).toHaveTextContent("+₹30.25"));
       refresh({ mode: "live" });
       await waitFor(() => expect(result).toHaveTextContent("+₹208"));
+    } finally {
+      searchMock.value = "";
+    }
+  });
+
+  it("keeps history off Overview, with the last event and the closing controls in reach", async () => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
+    vi.mocked(fetchStrategiesOverview).mockResolvedValue({
+      strategies: [{ ...strategyOverview({ fills: 0, holding: [] }), strategy_id: "s-1" }], recent_runs: [],
+    });
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({
+      strategies: [strategyRowV2({ strategy_id: "s-1", mode: "paper", type: "code", holdings: [] })],
+    });
+    try {
+      renderPage();
+      const last = await screen.findByRole("region", { name: "Last event" });
+      expect(within(last).getByRole("link", { name: "Open timeline" })).toHaveAttribute("href", expect.stringContaining("?tab=activity"));
+      const close = await screen.findByRole("region", { name: "Stop or close" });
+      expect(close).toHaveTextContent("for Practice");
+      expect(within(close).getByTestId("option-control-flatten")).toBeInTheDocument();
+      expect(within(close).getByTestId("option-control-cancel-pending")).toBeInTheDocument();
+      for (const name of ["Run history", "Trades", "What happened"]) {
+        expect(screen.queryByRole("region", { name })).not.toBeInTheDocument();
+      }
+      const result = screen.getByLabelText("Result of this setup");
+      expect(result).toHaveTextContent("State");
+      expect(result).toHaveTextContent("Practice P&L before charges");
+    } finally {
+      vi.mocked(fetchStrategiesOverview).mockResolvedValue({ strategies: [], recent_runs: [] });
+      vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("overview unavailable"));
+    }
+  });
+
+  it("has four tabs and lists every setting under Manage", async () => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
+    searchMock.value = "tab=setup";
+    try {
+      renderPage();
+      const manage = await screen.findByRole("navigation", { name: "Manage" });
+      expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Overview", "Timeline", "Performance", "Manage"]);
+      expect(within(manage).getAllByRole("link").map((link) => link.textContent)).toEqual(["Checklist", "Schedule", "Money", "Controls and code"]);
+      expect(screen.queryByRole("region", { name: "Run history" })).not.toBeInTheDocument();
     } finally {
       searchMock.value = "";
     }

@@ -49,7 +49,6 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
   const limit = useInstrumentLimit();
   const keys = Object.keys(details?.marks ?? {}).slice(0, pageBudget(limit));
   const quotes = useLiveQuotes(keys, keys.length > 0);
-  const trades = useStrategyTrades(strategy.strategy_id);
   const limits = useAdmissionPolicy(strategy.strategy_id);
   const prices = new Map(paper ? [] : portfolioPrices(portfolio.data));
   const closes = new Map<string, string>();
@@ -188,46 +187,54 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
           </Surface>
         </Section>
       ) : null}
-
-      <Section title="Trades" note={strategy.mode === "live" ? undefined : "on practice"}>
-        {updating || trades.isLoading ? (
-          <Surface>
-            <LoadingRows rows={2} />
-          </Surface>
-        ) : !trades.data ? (
-          <Surface>
-            <LoadError what="the trades" onRetry={() => void trades.refetch()} />
-          </Surface>
-        ) : trades.data.trades.length === 0 ? (
-          <p className="text-muted-foreground">It has not traded yet.</p>
-        ) : (
-          <Surface>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>When</TableHead>
-                  <TableHead>Trade</TableHead>
-                  <TableHead className="text-right">Price</TableHead>
-                  <TableHead className="hidden text-right sm:table-cell">Amount</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {trades.data.trades.slice(0, 50).map((trade, index) => (
-                  <TableRow key={`${trade.order_id}:${index}`}>
-                    <TableCell className="text-muted-foreground">{sentenceCase(dayAndTime(trade.at, now))}</TableCell>
-                    <TableCell>
-                      {trade.side === "BUY" ? "Bought" : "Sold"} {units(trade.quantity)}{" "}
-                      {trade.symbol ?? "unknown instrument"}
-                    </TableCell>
-                    <TableCell className="text-right">{price(trade.price)}</TableCell>
-                    <TableCell className="hidden text-right sm:table-cell">{rupees(trade.price * trade.quantity)}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </Surface>
-        )}
-      </Section>
     </div>
+  );
+}
+
+/** The trades it made, newest first. Shown on the Timeline. */
+export function StrategyTrades({ strategy }: Readonly<{ strategy: StrategyOverview }>) {
+  const now = useNow();
+  const trades = useStrategyTrades(strategy.strategy_id);
+  const updating = strategy.mode === "paper" && strategy.holdings_updating;
+  return (
+    <Section title="Trades" note={strategy.mode === "live" ? undefined : "on practice"}>
+      {updating || trades.isLoading ? (
+        <Surface>
+          <LoadingRows rows={2} />
+        </Surface>
+      ) : !trades.data ? (
+        <Surface>
+          <LoadError what="the trades" onRetry={() => void trades.refetch()} />
+        </Surface>
+      ) : trades.data.trades.length === 0 ? (
+        <p className="text-muted-foreground">It has not traded yet.</p>
+      ) : (
+        <Surface>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>When</TableHead>
+                <TableHead>Trade</TableHead>
+                <TableHead className="text-right">Price</TableHead>
+                <TableHead className="hidden text-right sm:table-cell">Amount</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {trades.data.trades.slice(0, 50).map((trade, index) => (
+                <TableRow key={`${trade.order_id}:${index}`}>
+                  <TableCell className="text-muted-foreground">{sentenceCase(dayAndTime(trade.at, now))}</TableCell>
+                  <TableCell>
+                    {trade.side === "BUY" ? "Bought" : "Sold"} {units(trade.quantity)}{" "}
+                    {trade.symbol ?? "unknown instrument"}
+                  </TableCell>
+                  <TableCell className="text-right">{price(trade.price)}</TableCell>
+                  <TableCell className="hidden text-right sm:table-cell">{rupees(trade.price * trade.quantity)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Surface>
+      )}
+    </Section>
   );
 }

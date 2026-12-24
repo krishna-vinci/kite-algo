@@ -569,3 +569,61 @@ def test_scheduler_alerts_the_owner_once_a_day_while_the_calendar_is_ending(monk
     asyncio.run(schedulers._alert_calendar_ending(date(2026, 12, 12)))
 
     assert [alert["key"] for alert in alerts] == ["calendar:ends:2026-12-11"]
+
+
+def _rss_2027(*, skip=None, extra=()):
+    days = sorted((nse_module._CM_2027 | nse_module._SETTLEMENT_2027 | {
+        date(2026, 12, 25), date(2027, 3, 6), *extra,
+    }) - {skip})
+    items = "".join(
+        f"<item><pubDate>{day:%a, %d %b %Y} 00:00:25 +0530</pubDate></item>" for day in days
+    )
+    return f"<rss><channel><title>NSE and BSE holidays 2027</title>{items}</channel></rss>".encode()
+
+
+def test_pending_master_uses_checked_rss_for_scheduled_rollover_only():
+    client = _FakeClient(_official_payload_bytes(_payload(*_FULL_YEAR)))
+    client.fetch_zerodha = Mock(return_value=_rss_2027())
+    imported = Mock(return_value={"calendar_version": 3})
+    now = datetime(2026, 12, 23, tzinfo=timezone.utc)
+    with patch_object(nse_module, "import_calendar_csv", imported):
+        assert synchronize_official_calendar(_conn(), [2026, 2027], client, now)["status"] == "awaiting_release"
+        client.fetch_zerodha.assert_not_called()
+        result = synchronize_official_calendar(_conn(), [2026, 2027], client, now, scheduled=True)
+    assert result["refreshed_years"] == [2026, 2027]
+    assert result["session_count"] == 730
+    client.fetch_zerodha.assert_called_once()
+    assert nse_module.ZERODHA_HOLIDAY_RSS in imported.call_args.kwargs["source_reference"]
+    assert "CMTR78111.pdf" in imported.call_args.kwargs["source_reference"]
+    calendar = parse_canonical_csv(imported.call_args.args[1], schema_version="nse_cm_sessions_v1")
+    closed = {r["session_date"] for r in calendar if r["session_type"] == "HOLIDAY" and
+              r["session_date"].year == 2027 and r["session_date"].weekday() < 5}
+    assert sorted(d.strftime("%m-%d") for d in closed) == [
+        "01-26", "03-10", "03-22", "03-26", "04-14", "04-15", "04-19", "05-17", "06-16", "10-29",
+    ]
+
+
+@pytest.mark.parametrize("rss", [
+    _rss_2027(skip=date(2027, 6, 16)), _rss_2027(extra=[date(2027, 1, 1)]), b"<html>", b"<rss/>",
+])
+def test_invalid_rss_cannot_publish_2027_or_block_current_year_update(rss):
+    client = _FakeClient(_official_payload_bytes(_payload(*_FULL_YEAR)))
+    client.fetch_zerodha = Mock(return_value=rss)
+    with patch_object(nse_module, "import_calendar_csv", Mock(return_value={"calendar_version": 3})):
+        result = synchronize_official_calendar(
+            _conn(), [2026, 2027], client, datetime(2026, 12, 30, tzinfo=timezone.utc), scheduled=True,
+        )
+    assert result["refreshed_years"] == [2026]
+    assert result["awaiting_release_years"] == [2027]
+
+
+def test_master_takes_over_without_rss_even_when_weekend_rows_are_omitted():
+    holidays = [_holiday(day.isoformat()) for day in nse_module._CM_2027]
+    client = _FakeClient(_official_payload_bytes(_payload(*holidays)))
+    client.fetch_zerodha = Mock(side_effect=AssertionError("unexpected fallback"))
+    with patch_object(nse_module, "import_calendar_csv", Mock(return_value={"calendar_version": 3})) as imported:
+        result = synchronize_official_calendar(
+            _conn(), [2027, 2028], client, datetime(2027, 1, 1, tzinfo=timezone.utc), scheduled=True,
+        )
+    assert result["refreshed_years"] == [2027]
+    assert imported.call_args.kwargs["source_reference"] == NSE_HOLIDAY_API_URL

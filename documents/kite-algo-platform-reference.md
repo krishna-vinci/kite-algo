@@ -254,6 +254,13 @@ checks the installed kiteconnect 5.2.2 initializer against a known digest. A dif
 - **Calendar: PARTIAL.** Covers NSE CM holidays only (`backend/broker_api/market/nse_calendar_source.py`,
   `exchange_calendar.py`). There are no imported MCX or CDS calendars; MCX is gated on its own clock instead (§5.3,
   `backend/strategies/market_session.py`), and its holidays stay unverified.
+- **2027 rollover · local change.** The 05:45 IST scheduled refresh still reads the NSE holiday master first.
+  From 22 December 2026 through 26 January 2027, if the 2027 list is incomplete, the
+  [synchronizer](../backend/broker_api/market/nse_calendar_source.py) can supplement it from
+  [Zerodha RSS](https://zerodha.com/marketintel/holiday-calendar/?format=xml). Its weekday closures after excluding
+  three settlement dates must match the ten in [NSE CMTR/78111](https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf).
+  A conflicting NSE weekday blocks the supplement. The importer preserves verified special sessions.
+  29 October has no normal session. Muhurat hours still require separate verification. Manual imports keep their existing release check.
 
 ## 3. Broker integration
 
@@ -622,6 +629,7 @@ The [import guide](../frontend-next/features/strategies/components/sdk-draft-gui
 | `options_index_setup_adjustment.py` | An index setup plus premiums and Greeks, with one bounded adjustment |
 | `options_dynamic_straddle.py` | A straddle with wings: entry, delta-threshold resize, days-to-expiry roll, exit. **One decision per run.** |
 | `options_ready_made.py` | One entry per one-off evaluation on a flat setup. Scheduled evaluations manage recurring entries. The server chooses strikes and enforces the attached exits. |
+| `options_intraday_premium.py` | Practice only, not deployed. One hedged NIFTY straddle (500-point wings) or 0.20-delta strangle (300-point wings) a day at 10:20 on a daily schedule. The server owns the ₹3,000 stop, ±250-point index limits and 15:10 exit. Skips expiry day, short sessions, listed dates, RBI rate decision days and high-importance Indian events due before the exit. Saves breadth, top 10 contribution, 60-minute index path, India VIX, IV and estimated Zerodha fees with every decision. These do not filter entries yet. |
 | `run_phase5_acceptance.py` | The acceptance harness (real API, supervisor child, disposable Postgres). Evidence is in `evidence/` (an audit record; never delete). |
 | `simple_entry_exit.py` | Entry and exit in one job, kept alive with a keep-alive loop |
 
@@ -1240,11 +1248,25 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
 
 ## 9. Frontend map (`frontend-next/app/(app)`)
 
+**Navigation and research · local changes, 23 December.** The [walkthrough](plans/2026-12-23-frontend-ux-audit.md)
+covers the single-setup shortcut, IST Journal dates, matching rows in screeners, retrying an unavailable option chain
+and Ask scope. The [idea list](../backend/api/services/strategy_ideas.py) supplies `sole_setup_id` only for an unambiguous setup.
+The list's mode filter is for navigation. The [assistant](../backend/assistant/service.py) discards the previous
+analysis context when the requested symbol changes. A candle interval does not set the analysis window.
+
+
 **AI and chart Ask · DEPLOYED (20 Dec 2026).** The [optional overlay](../compose.assistant.yml) is opt-in. This installation enables research, watches and local memory. External memory sharing is off. The rail and phone More link to `frontend-next/app/(app)/assistant/page.tsx`. Chart Ask shares its conversation. `backend/assistant/threads.py:166` serves stored evidence, visits and owner-only threads. General chat uses the Pi SDK, DeepSeek intent selection and optional Jev headline labels. `backend/assistant/research.py:61` exposes typed local checks. Company research and eligible cached portfolio matches use a public Newsy sample. `derivatives.py:278` compares fixed contracts. `journal_review.py:519` reads Journal v3 separately for paper and live. Use Ask Journal for private questions. No order actions. [Scope, configuration and tests](plans/2026-12-20-market-intelligence.md#i4i7-local-delivery-and-recovery).
 
 **Setup decisions and holdings.** Overview shows the latest decision and collapses earlier decisions. The [read-only journal](../backend/platform/decision_journal.py) selects at most 20 records from recent scoped decisions and plans, with linked strategy summaries when recorded. Compare saved share targets against the published book. An approval, proposed change or target never proves a fill. Check individual order steps for other structures. Unconfirmed holdings and missing evidence stay unknown. [Strategy status](../backend/platform/strategy_overview.py) gives unresolved orders and exits priority over approvals. An autonomous mode label alone does not prove permission to execute.
 
-**Options and Journal questions.** For a single open options run, expand the exposure section for recorded premium, Greeks and recent P&L changes. [Estimated underlying impact](../backend/api/services/option_run_change.py) requires usable observations and stable legs. The remainder cannot identify theta or IV separately. Refresh on demand. In Ask Journal, try “Compare straddle and strangle this month” or “How did this setup do in the last 30 days?” with the Strategy field filled. The [local analyst](../backend/assistant/strategy_analyst.py) separates Practice and Live and uses settled trades, recorded costs and closed-trade drawdown. Analysis covers up to 93 days and 2,000 matching trades. The underlying journal still reads historical fills to reconstruct positions. Missing costs or fewer than ten settled trades per side prevent a ranking.
+**Decision and adjustment review · 24 December.** [Selected decisions](../backend/assistant/strategy_context.py)
+can show NIFTY 50 moves after recorded holds and refusals using three exact minute closes in one verified session.
+A missed run and a missed profit are different claims. [Since entry](../backend/assistant/since_entry.py) compares
+signed holdings across recorded fill groups and estimates decay and IV effects for short, covered sample intervals.
+[New option samples](../backend/assistant/observations.py) include vega where available. The estimates exclude stale
+or pre-fill quotes and have no authority over execution, positions or accounting.
+
+**Options and Journal questions.** For a single open options run, expand the exposure section for recorded premium, Greeks and recent P&L changes. [Estimated underlying impact](../backend/api/services/option_run_change.py) requires usable observations and stable legs. The [exposure view](../frontend-next/features/strategies/components/option-run-insight.tsx) estimates elapsed decay at constant latest theta. The remainder cannot isolate realised IV effects. Refresh on demand. In Ask Journal, try “Compare straddle and strangle this month” or “How did this setup do in the last 30 days?” with the Strategy field filled. The [local analyst](../backend/assistant/strategy_analyst.py) separates Practice and Live and uses settled trades, recorded costs and closed-trade drawdown. Analysis covers up to 93 days and 2,000 matching trades. The underlying journal still reads historical fills to reconstruct positions. Missing costs or fewer than ten settled trades per side prevent a ranking.
 
 **Decision reports and execution.** The hosted [SDK](../sdk/python/kite_algo_worker/hosted.py) accepts an optional display-only report after deciding. The [owner query](../backend/platform/strategy_reports.py) selects one setup, mode and job and returns up to eight recent titles plus independent recorded CNC steps when present. A request alone cannot establish a fill. [Overview](../frontend-next/features/strategies/components/strategy-reports.tsx) labels strategy commentary separately. Older deployed code continues to use its original behavior. The new NIFTY 500 example needs a separately reviewed version change on a hosted setup. See the [author guide](code-strategies.md).
 
@@ -1253,6 +1275,40 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
 **Journal review.** A [daily review](../backend/assistant/journal_review.py) counts saved intentions, recorded fills and exceptions scoped to owner and environment. Missing evidence can include requests waiting for approval. Fees are based on settled trades.
 
 **On-demand movement history · DEPLOYED (23 Dec 2026).** [Chat](../backend/assistant/service.py), manual previews and [interactive refresh](../backend/assistant/workflow_routes.py) can supplement missing minutes with [read-only Kite history](../backend/assistant/minute_history.py). The database session closes before network I/O. Verified membership and session boundaries still come from [intraday analysis](../backend/assistant/intraday.py). The shared history limiter, three workers, a 25-second waiting budget and a 90-second in-memory cache bound the work. No history ingestion or scheduled recording is enabled by a question. The saved chat can contain the resulting analysis. Background checks and scheduled previews remain storage-only.
+
+**Public briefing · local change, 24 December 2026.** [Today](../frontend-next/features/assistant/components/today.tsx)
+and the [strategy assistant](../frontend-next/features/strategies/components/strategy-assistant.tsx) share an
+[on-demand panel](../frontend-next/features/assistant/components/market-context.tsx). The signed-in, assistant-enabled
+[GET /api/assistant/market-context](../backend/assistant/router.py) accepts no strategy inputs.
+[Public context](../backend/assistant/market_context.py) reads two cached Zerodha feeds concurrently. It keeps IST dates,
+publication labels and source failures separate. The browser checks title mentions against the selected decision's steps.
+[Manual and scheduled NIFTY briefs](../backend/assistant/briefs.py) add bounded public evidence alongside the primary
+economic calendar and Newsy. The four public context feeds do not set trading hours or trigger exact-time watches.
+[Walkthrough](operations/2026-12-22-ai-workspace.md).
+
+**Assistant research · 24 December 2026.** On a close-report attempt
+before 22:00 IST, a missing NIFTY close keeps the report pending just like a missing constituent close. A report can
+still have gaps after that cutoff. Prices use the completed session. The latest earnings observation can arrive after
+that close. The [report](../frontend-next/features/assistant/components/report.tsx) separates whole-window point
+contributions, including departed constituents where available, from rankings of current or screened rows.
+
+The [local parser](../backend/assistant/analysis_parser.py) and [turn handler](../backend/assistant/service.py) support
+movement and daily technical questions. [Follow-ups](../backend/assistant/analysis.py) filter stored values in the same
+scope and thread. A period edit can run a fresh base calculation. A [saved screener](../frontend-next/features/assistant/components/analysis-library.tsx)
+can retain up to four validated conditions. Ranking answers remain snapshots. Movement can include explicit daily
+[EMA and RSI columns](../backend/assistant/technicals.py) matched by symbol with a separate cutoff. Intraday volatility
+compares complete adjacent windows using the root sum of squared minute log returns. Unknown values do not qualify.
+Comparison uses compatible definitions and data timestamps, with no directional delta for tied or unknown times.
+[Ask Journal](../frontend-next/features/assistant/components/journal-ask.tsx) checks the server's
+[period scope](../backend/assistant/journal_review.py) before comparing consecutive completed calendar periods.
+It keeps the mode and strategy fixed. Calendar days can cover different numbers of market sessions.
+
+Exact [session questions](../backend/assistant/session_questions.py) read the imported NSE cash calendar locally.
+The next-opening lookup checks at most 14 days, starting today, and stops at the first unverified date. The
+[Market session list](../frontend-next/features/market/components/session-list.tsx) reads a week at a time and offers
+a single-date read when that fails. Schedule previews request only the four dates shown. None of these displays can
+establish live exchange status. The [separate holiday importer](../backend/broker_api/market/nse_calendar_source.py)
+can supplement 2027 only during its bounded scheduled fallback window, with the required weekday match and conflict checks.
 
 **Assistant workspace · DEPLOYED (23 Dec 2026).** [Release checks and data limits](operations/2026-12-23-personal-rollout.md). [Guide, examples and constraints](operations/2026-12-22-ai-workspace.md). [Turn handling](../backend/assistant/service.py) validates bounded market analyses locally and guards Pi responses. [Intraday movement](../backend/assistant/intraday.py) uses common minute endpoints from a verified session. [Daily technicals](../backend/assistant/technicals.py) uses dated observations. Only a confirmed interval definition with recording enabled requests [shared minute capture](../backend/broker_api/market/candle_aggregator.py). [Screeners](../frontend-next/features/assistant/components/analysis-library.tsx) uses the existing research scheduler and versioned previews. [Strategy context](../backend/assistant/strategy_context.py) and [since entry](../backend/assistant/since_entry.py) use local evidence. Preferences and [optional delivery](../backend/assistant/delivery.py) depend on migration `20261222_assistant_workspace`. Delivery requires a separate flag and confirmation. Raw journal and strategy evidence stays local. Approval, risk and exit authority remain unchanged.
 
@@ -1268,22 +1324,22 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
 
 **Menu:** Market, Strategies, Portfolio, Alerts, optional AI, Options, Journal, Safety, Settings. Phones show the first four in a
 bottom bar and the rest under More (`lib/navigation.ts`, `components/left-rail.tsx`). Orange means real money and
-nothing else. The phone header links entry status to Safety independently of real-money permission (`components/top-bar.tsx`). Product rules are in `documents/PRODUCT.md`.
+nothing else. The header links account permission, kill-switch progress and entry checks to Safety (`components/top-bar.tsx`). The [bottom bar](../frontend-next/features/deck/lib/deck-model.ts) separates broker day P&L from strategy results. Only complete daily position marks from a current portfolio can stand in for a missing account figure. Product rules are in `documents/PRODUCT.md`.
 
 | Route | What it shows |
 | --- | --- |
-| `/dashboard` | Market charts and movers, with sigma, options, global markets and events below (`features/market/components/market-page.tsx`) |
-| `/strategies` | [Strategy list](../frontend-next/features/ideas/components/ideas-list-page.tsx) separates Real money and Practice. Each shows today's change and total gross P&L including open trades. Filter with `?mode=paper` or `?mode=live`. One New strategy menu, approvals when pending, archived strategies folded unless open. |
+| `/dashboard` | [Strategy briefing](../frontend-next/features/market/components/market-briefing.tsx) above charts and movers. Real money and Practice have separate daily figures and mark times. On phones open Sigma, Options, Global or Events below Movers. |
+| `/strategies` | [Strategy list](../frontend-next/features/ideas/components/ideas-list-page.tsx) separates Real money and Practice. Each shows today's change and total gross P&L including open trades. Filter with `?mode=paper` or `?mode=live`. Real-money issues from the overview stay visible in Practice. One New strategy menu, approvals when pending, archived strategies folded unless open. |
 | `/strategies/ideas/[ideaId]` | [Strategy detail](../frontend-next/features/ideas/components/idea-page.tsx) shows the same amounts by mode, with the opening balance of cumulative P&L when nonzero. Closed-trade results after charges are under each mode's comparison. See [Ideas API](plans/api/strategy-ideas.md). |
 | `/strategies/new` | Ready-made Nifty trend or own code; paper by default |
-| `/strategies/[id]` | The header shows journal P&L today and total before charges. The [setup query](../frontend-next/features/ideas/hooks/use-ideas.ts) follows its parent strategy and polls the same detail feed. The [header](../frontend-next/features/strategies/components/strategy-detail-header.tsx) uses that setup’s amounts and timestamp together when the ID and mode match and the mark is at least as recent as the overview. Unavailable overview amounts stay unavailable during reconciliation. Individual Practice holdings can use dated closes without recalculating the strategy result. Overview, Setup, Performance, Timeline, Schedule, Money and Advanced. In mixed books the page labels positions and Exit now separately from the selector for the options list, history, performance and Flatten. A live position row also triggers the real-order warning. |
+| `/strategies/[id]` | The header shows journal P&L today and total before charges. The [setup query](../frontend-next/features/ideas/hooks/use-ideas.ts) follows its parent strategy and polls the same detail feed. The [header](../frontend-next/features/strategies/components/strategy-detail-header.tsx) uses that setup’s amounts and timestamp together when the ID and mode match and the mark is at least as recent as the overview. Unavailable overview amounts stay unavailable during reconciliation. Individual Practice holdings can use dated closes without recalculating the strategy result. The [four tabs](../frontend-next/features/strategies/components/strategy-tabs.tsx) are Overview, Timeline, Performance and Manage. Manage groups Checklist, Schedule, Money and Controls and code. Older section links retain their destinations. In mixed books the page labels positions and Exit now separately from the selector for the options list, history, performance and Flatten. A live position row also triggers the real-order warning. |
 | `/strategies/[id]/jobs/[jobId]` | One run: log, stop, clear a held run |
 | `/strategies/approvals` | The request reference expands to the full ID. Approval names the money mode. When available, margin shows the time of the check and the observed shortfall. |
-| `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part. Saved snapshots show the date and IST time when known. |
-| `/alerts`, `/alerts/*` | Alerts, screeners, share lists, delivery and health. Live price refers to the quote. |
+| `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part. Position P&L is labelled separately from the broker day figure. Saved snapshots show the date and IST time when known. |
+| `/alerts`, `/alerts/*` | Alerts, screeners, share lists, delivery and health. A selected screener run shows its creation time when known. Live price refers to the quote. |
 | `/options` | Chain, payoff, exits and governed setup launch from the builder (§6). A completed price tap reveals B and S. Selecting a side edits the draft. |
-| `/journal/*` | Daily, week, month, trades and analytics. Unreconciled trades say Position unverified. Strategy comparison places the net result beside the name. |
-| `/safety` | Entry readiness and active close or kill-switch operations are reported separately. The account-wide preview shows eligible positions, orders and exclusions. Unknown order results have a separate panel. |
+| `/journal/*` | Daily, week, month, trades and analytics. Day groups separate closed results from open marks and label the charge basis. Unreconciled trades say Position unverified and stay outside these subtotals. Strategy comparison places the net result beside the name. |
+| `/safety` | Failed checks show whether they block entries. Entry readiness and active close or kill-switch operations are reported separately. The account-wide preview shows eligible positions, orders and exclusions. Unknown order results have a separate panel. |
 | `/settings` | Real-money lanes and account loss limit, Kite login, options data, index lists, worker tokens, accounts |
 
 - **Read-only owner documents** (`backend/platform/owner_views.py`, routes in `backend/api/routers/platform.py`):
@@ -1571,13 +1627,25 @@ and the [Python walkthroughs](../sdk/python/README.md). These changes require ro
 
 ## Market data API: `/api/market` (read-only, 13 Dec 2026)
 
-- Package `backend/market/`. Eight GET endpoints: `indices`, `candles`, `movers`, `volatility`, `returns`,
+- Package `backend/market/`. Eight shared GET endpoints: `indices`, `candles`, `movers`, `volatility`, `returns`,
   `options-snapshot`, `global`, `calendar`. Owner cookie auth like other `/api/*` UI routes. The same handlers
   are mounted at `/api/algo-workers/worker/market-data/*` with a worker bearer token (`market:read`) for the
   MCP tools `market_indices`, `market_candles`, `market_movers`, `market_volatility`, `market_returns`,
   `market_options_snapshot`, `market_global`, `market_calendar` (`mcp/go/internal/catalog/catalog.json`,
   `dispatch/table.go`). No orders and no writes to trading tables.
-- Every response is `{data, as_of, source: kite|yfinance|biquote|derived, stale, warnings}`. `cache.py` is a Redis
+- **Owner only · local change.** [Market → Events](../frontend-next/features/market/components/events-panel.tsx)
+  keeps the IN/US calendar as default. Selecting a [Zerodha source](../backend/market/sources/zerodha.py) reads
+  `GET /api/market/zerodha/{feed}` on demand with a 15-minute cache. `india` reads high and medium India events
+  from the HTML calendar, dated in IST without a release time. `bulletin`, `circulars` and `disclosures`
+  read RSS publication dates and titles with links to Zerodha or exchange originals. Disclosures cover
+  past broker incidents. Each view shows up to 30 entries. These four sources do not drive execution or session hours.
+  Local changes on 24 December add loaded-title search, a high-impact filter for India and a 30-second retry delay
+  per failed feed per process. A cached response keeps its original time. The app distinguishes stale sources from empty
+  results and a prior-day copy cannot establish today's notices.
+- Local [Market movers](../frontend-next/features/market/components/movers-panel.tsx) show the top three stocks'
+  share of positive and negative points separately, subject to coverage checks. The [live overlay](../frontend-next/features/market/hooks/use-live-movers.ts)
+  waits for the selected index's own daily baseline when changing index or period.
+- Every response is `{data, as_of, source: kite|yfinance|biquote|zerodha|derived, stale, warnings}`. `cache.py` is a Redis
   TTL cache (memory fallback) with one in-flight fetch per key. On upstream failure the last good value is
   served with `stale: true`; with none, HTTP 503 `{"code": "MARKET_SOURCE_UNAVAILABLE", "source": ...}`.
 - Sources: Kite through the system client (`WorkerMarketDataService._get_system_kite_client`, history via

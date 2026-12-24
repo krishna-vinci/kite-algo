@@ -82,16 +82,23 @@ describe("NIFTY brief", () => {
     await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
     await user.click(screen.getByRole("button", { name: "NIFTY brief" }));
 
-    expect(await screen.findByText(/data as of 19 Dec/)).toBeTruthy();
+    expect(await screen.findByText(/^NIFTY 50 · 19 Dec.* close$/)).toBeTruthy();
     expect(body(calls(f, "/turn", "POST")[0][1])).toMatchObject({ skill: "nifty", scope: "NIFTY" });
-    expect(screen.getByText(/1 of Unknown known/)).toBeTruthy();
-    expect(screen.getByText(/Unknown of Unknown known/)).toBeTruthy(); // missing coverage is not zero
-    expect(screen.getByText(/30 of 49 known · weight 60.00% · covered 98.00%/)).toBeTruthy(); // advancing, with units
-    expect(screen.getByText("Weights are estimates. Net profit uses the source’s units.")).toBeTruthy();
+    // Qualified has a count but no total: the count stays, and the gap is named once.
+    expect(screen.getByText("1 stock · 5.00% weight")).toBeTruthy();
+    expect(screen.getByText("Number of stocks checked is unknown: qualified.")).toBeTruthy();
+    expect(screen.getByText("Not in this report: strong.")).toBeTruthy();
+    expect(screen.queryByText(/\b0 of |Unknown of/)).toBeNull(); // missing coverage is not zero
+    expect(screen.getByText("30 of 49 checked · 60.00% of 98.00% weight checked")).toBeTruthy(); // advancing, with units
+    expect(screen.getByText("Weights are estimates. Earnings may be from a later date.")).toBeTruthy();
+    expect(screen.getAllByText("Net profit (source units)")).toHaveLength(2);
     expect(screen.getByText("Missing data (1)")).toBeTruthy();
-    expect(screen.getByText(/Close, Earnings quarter, Qualified/)).toBeTruthy();
+    expect(screen.getByText("Closing price").parentElement!.textContent).toBe("Closing price (1): HDFCBANK");
+    expect(screen.getByText("Earnings quarter").parentElement!.textContent).toBe("Earnings quarter (1): HDFCBANK");
+    expect(screen.getByText("Not available: Closing price, Earnings quarter.")).toBeTruthy();
+    expect(screen.getByText("Not assessed")).toBeTruthy(); // its unknown result, on its own row
     expect(screen.getByText("30 sessions · ok")).toBeTruthy();
-    expect(screen.getByText("40 sessions · Unknown")).toBeTruthy();
+    expect(screen.getByText("40 sessions · not in this report")).toBeTruthy();
     expect(screen.getByText(/Covered 28 of 30 sessions/)).toBeTruthy();
     expect(screen.getByText("Over 1 session")).toBeTruthy();
     expect(screen.getAllByText("10").length).toBeGreaterThan(0);

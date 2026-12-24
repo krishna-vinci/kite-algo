@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { dockRows } from "@/features/strategies/lib/v2-model";
-import { todayPnl, totalDayPnl, isWorkingOrder, readinessProblems, sortOrders, sortPositions, summarize, tabForKey, tabInfo } from "@/features/deck/lib/deck-model";
+import { totalPnl, todayPnl, totalDayPnl, isWorkingOrder, readinessProblems, sortOrders, sortPositions, summarize, tabForKey, tabInfo } from "@/features/deck/lib/deck-model";
 import type { Portfolio, PortfolioOrder, PortfolioPosition } from "@/lib/owner/types";
 import { codeRowV2, strategyRowV2 } from "@/tests/strategy-v2";
 
@@ -26,9 +26,10 @@ describe("deck summary", () => {
     orders: [order("1", "OPEN", "2026-12-14T04:00:00Z"), order("2", "COMPLETE", "2026-12-14T04:01:00Z"), order("3", "REJECTED", "2026-12-14T04:02:00Z"), order("4", "TRIGGER PENDING", "2026-12-14T04:03:00Z")],
   });
 
-  it("adds up P&L and counts open positions and working orders", () => {
+  it("keeps profit since entry separate and counts open positions and working orders", () => {
     const summary = summarize({ portfolio: p, problems: [] });
-    expect(summary.totalPnl).toBeCloseTo(1049.5);
+    expect(summary.totalPnl).toBeNull();
+    expect(totalPnl(p.positions)).toBeCloseTo(1049.5);
     expect(summary.openPositions).toBe(2);
     expect(summary.workingOrders).toBe(2);
   });
@@ -64,18 +65,22 @@ describe("deck summary", () => {
 });
 
 describe("P&L today", () => {
-  const list = [position("A", 5, 900, 400), position("B", 5, -100, -50), position("C", 0, 0, null)];
+  const list = [position("A", 5, 900, 400), position("B", 5, -100, -50), position("C", 0, 0, 0)];
   it("prefers the account figure the loss cap uses", () => {
     expect(todayPnl(-1250.5, list)).toBe(-1250.5);
   });
-  it("falls back to the sum of day P&L, then to P&L", () => {
+  it("uses only complete daily figures as a fallback", () => {
     expect(todayPnl(null, list)).toBe(350);
     expect(totalDayPnl(list)).toBe(350);
-    expect(todayPnl(undefined, [position("A", 5, 900), position("B", 5, -100)])).toBe(800);
+    expect(todayPnl(undefined, [position("A", 5, 900), position("B", 5, -100)])).toBeNull();
+    expect(todayPnl(null, [...list, position("D", 0, 800, null)])).toBeNull();
+    expect(todayPnl(null, [])).toBeNull();
     expect(totalDayPnl([position("A", 5, 900)])).toBeNull();
   });
   it("shows the account figure on the collapsed line", () => {
     const p = portfolio({ positions: list });
+    expect(summarize({ portfolio: undefined, problems: [], accountDayPnl: 0 }).totalPnl).toBe(0);
+    expect(summarize({ portfolio: { ...p, stale: true }, problems: [] }).totalPnl).toBeNull();
     expect(summarize({ portfolio: p, problems: [], accountDayPnl: 77 }).totalPnl).toBe(77);
     expect(summarize({ portfolio: p, problems: [], accountDayPnl: null }).totalPnl).toBe(350);
   });
@@ -92,9 +97,9 @@ describe("P&L today", () => {
         codeRowV2({ strategy_id: "b", needs_action: { code: "APPROVAL_WAITING", text: "x" } }),
       ],
     });
-    expect(summary.activeStrategies).toBe(2);
+    expect((summary.liveRuns ?? 0) + (summary.practiceRuns ?? 0)).toBe(2);
     expect(summary.needsAction).toBe(1);
-    expect(summarize({ portfolio: undefined, problems: [] }).activeStrategies).toBeNull();
+    expect(summarize({ portfolio: undefined, problems: [] }).liveRuns).toBeNull();
   });
 });
 

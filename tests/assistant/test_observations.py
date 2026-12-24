@@ -16,6 +16,7 @@ def chain():
                 "updated_at": NOW.isoformat(),
                 "oi": 200,
                 "ltp": 7.25,
+                "vega": 4.2,
             },
         }
 
@@ -42,6 +43,7 @@ def test_nearest_eleven_strikes_plus_tracked_legs_with_exact_oi_baseline():
     atm = next(leg for leg in result["legs"] if leg["strike"] == 25000)
     assert atm["oi_first_seen"] == 180
     assert atm["oi"] == 200
+    assert atm["vega"] == 4.2 and atm["theta"] is None  # missing stays missing
     assert result["legs"][0]["oi_first_seen"] == 200
 
 

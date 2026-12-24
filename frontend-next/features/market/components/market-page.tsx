@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { EventsPanel } from "@/features/market/components/events-panel";
+import { MarketBriefing } from "@/features/market/components/market-briefing";
 import { MarketCharts } from "@/features/market/components/market-charts";
 import { GlobalPanel } from "@/features/market/components/global-panel";
 import { MoversPanel, type MoversView } from "@/features/market/components/movers-panel";
@@ -21,7 +22,14 @@ import { marketClosed } from "@/features/platform/lib/readiness";
 
 type BottomTab = "sigma" | "options" | "global" | "events";
 
-/** The Market page: chart and movers on top, sigma, options, global and events below. */
+const BOTTOM_TABS: { value: BottomTab; label: string }[] = [
+  { value: "sigma", label: "Sigma" },
+  { value: "options", label: "Options" },
+  { value: "global", label: "Global" },
+  { value: "events", label: "Events" },
+];
+
+/** The Market page: your strategies in one line, chart and movers, then sigma, options, global and events. */
 export function MarketPage() {
   const { view, update } = useMarketView();
   const layout = useLayoutMode(useAssistant()?.open);
@@ -30,6 +38,8 @@ export function MarketPage() {
   const [focus, setFocus] = useState<string | null>(null);
   const [moversView, setMoversView] = useState<MoversView>("treemap");
   const [bottom, setBottom] = useState<BottomTab>("sigma");
+  // Closed until asked for: a panel that is not mounted fetches nothing.
+  const [phonePanel, setPhonePanel] = useState<BottomTab | "">("");
   const option = indexOption(view.index);
 
   function chooseIndex(key: IndexKey) {
@@ -79,23 +89,42 @@ export function MarketPage() {
   );
   const options = <OptionsPanel index={option} />;
 
-  // Taller top row when a straddle chart sits under the index chart.
-  const rows = `minmax(0,${view.straddle ? 3.4 : layout === "tabs" ? 1.5 : 1.25}fr) minmax(0,1fr)`;
+  const panels: Record<BottomTab, React.ReactNode> = { sigma, options, global: <GlobalPanel />, events: <EventsPanel /> };
+
+  // The briefing takes only the height it needs. Taller chart row when a straddle chart sits under the index chart.
+  // Leave room for wrapped controls and both axes when the deck or assistant is open.
+  const charts = view.straddle ? "minmax(500px,3.4fr)" : `minmax(350px,${layout === "tabs" ? 1.5 : 1.25}fr)`;
+  const rows = `auto ${charts} minmax(156px,1fr)`;
 
   if (layout === "phone") {
     return (
       <div className="flex flex-col divide-y">
+        <MarketBriefing readiness={readiness} />
         {chart}
         {movers}
+        <div>
+          <div className="px-4 py-2.5">
+            <Segmented<BottomTab | "">
+              label="More market data"
+              value={phonePanel}
+              onChange={(next) => setPhonePanel((current) => (current === next ? "" : next))}
+              options={BOTTOM_TABS}
+              className="flex w-full [&>button]:h-10 [&>button]:flex-1 [&>button]:justify-center"
+            />
+          </div>
+          {phonePanel ? panels[phonePanel] : null}
+        </div>
       </div>
     );
   }
 
   if (layout === "tabs") {
-    const panels: Record<BottomTab, React.ReactNode> = { sigma, options, global: <GlobalPanel />, events: <EventsPanel /> };
     return (
-      <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]" style={{ gridTemplateRows: rows }}>
-        <div className="flex min-h-0 flex-col border-r border-b">{chart}</div>
+      <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] overflow-y-auto grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]" style={{ gridTemplateRows: rows }}>
+        <div className="col-span-2 min-w-0 border-b">
+          <MarketBriefing readiness={readiness} />
+        </div>
+        <div className="flex min-h-0 flex-col overflow-y-auto border-r border-b">{chart}</div>
         <div className="flex min-h-0 flex-col border-b">{movers}</div>
         <div className="col-span-2 flex min-h-0 flex-col">
           <div className="px-4 pt-2.5">
@@ -103,12 +132,7 @@ export function MarketPage() {
               label="More market data"
               value={bottom}
               onChange={setBottom}
-              options={[
-                { value: "sigma", label: "Sigma" },
-                { value: "options", label: "Options" },
-                { value: "global", label: "Global" },
-                { value: "events", label: "Events" },
-              ]}
+              options={BOTTOM_TABS}
             />
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">{panels[bottom]}</div>
@@ -118,8 +142,11 @@ export function MarketPage() {
   }
 
   return (
-    <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]" style={{ gridTemplateRows: rows }}>
-      <div className="flex min-h-0 flex-col border-r border-b">{chart}</div>
+    <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] overflow-y-auto grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]" style={{ gridTemplateRows: rows }}>
+      <div className="col-span-2 min-w-0 border-b">
+        <MarketBriefing readiness={readiness} />
+      </div>
+      <div className="flex min-h-0 flex-col overflow-y-auto border-r border-b">{chart}</div>
       <div className="flex min-h-0 flex-col border-b">{movers}</div>
       <div className="grid min-h-0 grid-cols-2 border-r">
         <div className="min-h-0 overflow-y-auto border-r">{sigma}</div>

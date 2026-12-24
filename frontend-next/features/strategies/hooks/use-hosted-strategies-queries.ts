@@ -282,7 +282,7 @@ export function useOperatorCalendar(
   params: { exchange: string; segment: string; from: string; to: string } | null,
 ) {
   return useQuery({
-    queryKey: hostedKeys.calendar(params?.exchange ?? "", params?.segment ?? ""),
+    queryKey: [...hostedKeys.calendar(params?.exchange ?? "", params?.segment ?? ""), params?.from ?? "", params?.to ?? ""],
     queryFn: () => fetchOperatorCalendar(params as NonNullable<typeof params>),
     enabled: Boolean(params),
   });

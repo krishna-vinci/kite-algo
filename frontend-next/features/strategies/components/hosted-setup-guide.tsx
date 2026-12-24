@@ -5,6 +5,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useSyncExternalStore, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
+import { StrategySectionLink } from "@/features/strategies/components/strategy-tabs";
 import { OptionBackupStatus } from "@/features/strategies/components/option-backup-status";
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
 import { useOptionExits } from "@/features/strategies/hooks/use-strategies-v2";
@@ -39,14 +40,12 @@ function Step({ title, action, children }: Readonly<{ title: string; action?: Re
   );
 }
 
-export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionRunsScope, history }: Readonly<{
+export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionRunsScope }: Readonly<{
   strategy: HostedStrategy;
   versions: HostedVersion[];
   jobs: HostedJobSummary[];
   /** The book `optionRuns` was read for. Omitted: the strategy default. */
   optionRunsScope?: string;
-  /** The existing run history, shown when the page has one for this setup. */
-  history?: ReactNode;
   optionRuns?: Pick<ReturnType<typeof useOptionRuns>, "data" | "dataUpdatedAt" | "isError" | "isPaused" | "isPending" | "isFetching" | "refetch">;
 }>) {
   const id = strategy.strategy_id;
@@ -102,7 +101,7 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionR
       <h2 id="setup-guide-title" className="text-lg font-semibold">Setup checklist</h2>
       <ol className="divide-y rounded-lg border">
         <Step title="Code and permissions" action={<>
-          <Button variant="outline" size="sm" asChild><Link href="?tab=advanced">Review code</Link></Button>
+          <Button variant="outline" size="sm" asChild><StrategySectionLink section="advanced">Review code</StrategySectionLink></Button>
           {version ? <Button variant="outline" size="sm" disabled={readiness.isPending}
             onClick={() => readiness.mutate(version)}>Check saved code</Button> : null}
         </>}>
@@ -130,7 +129,7 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionR
           ) : null}
         </Step>
         <Step title="Trigger and market inputs" action={
-          <Button variant="outline" size="sm" asChild><Link href="?tab=schedule">Review schedule</Link></Button>
+          <Button variant="outline" size="sm" asChild><StrategySectionLink section="schedule">Review schedule</StrategySectionLink></Button>
         }>
           {scheduleQuery.isError ? <p>Schedule evidence is unavailable.</p> : scheduleQuery.isPending ? <p>Reading the schedule…</p>
             : schedule ? <>
@@ -149,7 +148,7 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionR
         ) : undefined}>
           {practice ? <p>Latest practice run · {jobStatusLabel(practice.status)}. {practiceMatches
             ? "This run uses the reviewed version." : "Check the recorded version before comparing results."}</p>
-            : <p>{live ? "No practice run is recorded. Real-money runs are in Run history below."
+            : <p>{live ? "No practice run is recorded. Real-money runs are under Performance."
               : "No paper run is recorded for this setup."}</p>}
           {strategy.default_execution_mode === "paper" && strategy.default_job_kind === "finite" ? (
             <RunNow strategy={strategy} versions={versions} jobs={jobs} paperPractice />
@@ -169,7 +168,7 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionR
           </details>
         </Step>
         <Step title="Money and permission" action={
-          <Button variant="outline" size="sm" asChild><Link href="?tab=limits">Review permission</Link></Button>
+          <Button variant="outline" size="sm" asChild><StrategySectionLink section="limits">Review permission</StrategySectionLink></Button>
         }>
           {authorization.isError || authorization.isPending ? <p>{authorization.isError ? "Authorization evidence is unavailable." : "Reading authorization…"}</p>
             : authorization.data?.authorization_mode === "approval_based" ? <p>Trades require approval under the current setup mode.</p>
@@ -186,13 +185,12 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionR
                   <li key={rule.rule}>{rule.label}{rule.level !== null ? ` · ${rule.level}` : ""}</li>)}</ul>}
           </Step>
         ) : null}
-        {history ? <Step title="Runs and history">{history}</Step> : null}
         {optionRuns ? (
           <Step title="Backup protection" action={<>
             <Button variant="outline" size="sm" disabled={backupPaused || optionRuns.isFetching}
               onClick={() => void optionRuns.refetch()}>Refresh coverage</Button>
             {runsWithBackupStatus.length ? (
-              <Button variant="outline" size="sm" asChild><Link href="?tab=advanced">Review option positions</Link></Button>
+              <Button variant="outline" size="sm" asChild><StrategySectionLink section="advanced">Review option positions</StrategySectionLink></Button>
             ) : null}
           </>}>
             <p>{optionRunsScope ? "Showing" : "Default mode"} · {executionModeLabel(optionRunsScope ?? strategy.default_execution_mode)}{backupAge !== null ? ` · Inventory read ${age(backupAge)} ago` : ""}</p>

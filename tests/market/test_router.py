@@ -230,3 +230,70 @@ def test_closed_market_snapshot_uses_one_batched_quote_of_last_traded_prices(dep
 
 def test_calendar_route_without_dates_returns_200(client) -> None:
     assert client.get("/api/market/calendar").status_code == 200
+
+
+def test_zerodha_notices_are_cached_read_only_and_restricted(client, monkeypatch):
+    calls = []
+
+    async def download(feed):
+        calls.append(feed)
+        return b"""<rss><channel>
+        <item><title>Expiry update</title><link>https://nsearchives.nseindia.in/a.pdf</link>
+          <pubDate>Wed, 23 Dec 2026 20:30:00 +0000</pubDate><description>ignored</description></item>
+        <item><title>Unknown</title><link>https://zerodha.com@example.com/</link>
+          <pubDate>Wed, 23 Dec 2026 19:30:00 +0000</pubDate></item>
+        </channel></rss>"""
+
+    monkeypatch.setattr("backend.market.sources.zerodha._download", download)
+    url = "/api/market/zerodha/circulars"
+    for _ in range(2):
+        result = client.get(url).json()
+        assert result["source"] == "zerodha"
+        assert result["data"] == [{"day": "2026-12-24", "title": "Expiry update", "url": "https://nsearchives.nseindia.in/a.pdf"}]
+    assert client.get("/api/market/zerodha/unknown").status_code == 422
+    client.cookies.clear()
+    assert client.get(url).status_code == 401
+    assert calls == ["circulars"]
+
+
+def test_a_failed_zerodha_feed_is_not_downloaded_again_at_once(client, monkeypatch):
+    calls = []
+
+    async def download(feed):
+        calls.append(feed)
+        raise TimeoutError("down")
+
+    monkeypatch.setattr("backend.market.sources.zerodha._download", download)
+    for feed in ("bulletin", "bulletin", "circulars"):
+        assert client.get(f"/api/market/zerodha/{feed}").status_code == 503
+    assert calls == ["bulletin", "circulars"]
+
+
+def test_zerodha_india_preserves_date_only_and_rejects_layout_drift(client, monkeypatch):
+    async def download(feed):
+        return b"""<table><tr data-country="IN" data-date="Fri, 01 Jan 2100">
+          <td class="event-name">GDP<button>Remind me</button></td><td><span class="importance h">High</span></td>
+          <td class="prev">0</td><td class="actual ">-</td><td class="unit">%</td></tr>
+          <tr data-country="US"><td class="event-name">Other</td></tr></table>"""
+
+    monkeypatch.setattr("backend.market.sources.zerodha._download", download)
+    result = client.get("/api/market/zerodha/india").json()
+    assert result["data"] == [{"day": "2100-01-01", "title": "GDP", "importance": "High", "prev": "0",
+                               "unit": "%", "url": "https://zerodha.com/markets/"}]
+    assert client.get("/api/market/zerodha/bulletin").status_code == 503
+
+
+def test_zerodha_low_only_calendar_is_empty_but_missing_importance_is_an_error(client, monkeypatch):
+    from backend.market.sources import zerodha
+
+    page = b"""<table><tr data-country="IN" data-date="Fri, 01 Jan 2100">
+        <td class="event-name">Survey</td><td><span class="importance l">Low</span></td></tr></table>"""
+
+    async def download(feed):
+        return page
+
+    monkeypatch.setattr(zerodha, "_download", download)
+    result = client.get("/api/market/zerodha/india")
+    assert result.status_code == 200 and result.json()["data"] == []
+    with pytest.raises(ValueError, match="missing event importance"):
+        zerodha._india(page.replace(b"Low", b""))

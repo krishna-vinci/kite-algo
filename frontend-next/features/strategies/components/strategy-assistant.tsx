@@ -6,12 +6,13 @@
  */
 
 import Link from "next/link";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Sparkles } from "lucide-react";
 
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { Evidence, istTime } from "@/features/assistant/components/evidence";
+import { MarketContext } from "@/features/assistant/components/market-context";
 import type { Card } from "@/features/assistant/lib/api";
 import { jobStatusLabel } from "@/features/strategies/lib/format";
 import { executionModeLabel, type HostedScope } from "@/features/strategies/lib/modes";
@@ -74,7 +75,16 @@ type Context = {
   };
   /** Filled only when asked with include_entry=true: it reads the fill history. */
   since_entry: object | null;
+  /** Filled only when the request names one held or refused decision. */
+  nifty_after?: NiftyMove | null;
   duties: Duties;
+};
+
+type NiftyMove = {
+  benchmark: string;
+  message: string | null;
+  start: { at: string; level: number } | null;
+  points: { minutes: number; status: "ready" | "pending" | "after_close" | "missing"; at: string; level: number | null; change_pct: number | null }[];
 };
 
 type Side = {
@@ -158,6 +168,12 @@ function asCard(value: object | null | undefined): EntryCard | null {
   return card && typeof card.title === "string" && typeof card.as_of === "string" && Array.isArray(card.rows) && Array.isArray(card.warnings)
     ? (card as EntryCard)
     : null;
+}
+
+/** Symbols in the orders of the decision on screen, each once. None without a decision. */
+function decisionSymbols(data: Context | undefined): string[] {
+  if (!data?.decision) return [];
+  return [...new Set(data.execution.steps.map((step) => step.symbol?.trim() ?? "").filter(Boolean))];
 }
 
 function Notes({ notes, hasDecision }: Readonly<{ notes: Context["notes"]; hasDecision: boolean }>) {
@@ -256,6 +272,127 @@ function Daily({ strategyId, data }: Readonly<{ strategyId: string; data: Contex
   );
 }
 
+type Kind = "refused" | "undecided" | "proposed" | "hold";
+/** In the order shown: what stopped a trade first, the strategy's own choice last. */
+const KINDS: Record<Kind, { label: string; note: string }> = {
+  refused: { label: "Refused", note: "" },
+  undecided: { label: "Not finished", note: "No final decision is recorded. That does not mean a trade was missed." },
+  proposed: { label: "Trade proposed", note: "This list does not show fills. Open a decision to check its orders." },
+  hold: { label: "Chose not to trade", note: "The strategy’s own choice. It does not show a missed profit." },
+};
+
+function kindOf({ outcome, request }: Decision): Kind {
+  return request && (request.refusal_code || request.status === "refused" || request.status === "rejected") ? "refused" : outcome;
+}
+
+function reasonOf(decision: Decision, kind: Kind): { text: string; coded: boolean } {
+  const { request, reason_code: own } = decision;
+  if (kind === "proposed") return { text: request ? `Request ${plainWord(request.status).toLowerCase()}` : "No trade request recorded", coded: false };
+  const code = (kind === "refused" && request?.refusal_code) || own || (request?.status === "rejected" ? "rejected" : null);
+  return { text: code ? plainWord(code) : "No reason code recorded", coded: Boolean(code) };
+}
+
+/** What an order lacks, from its own quantities, or null when it filled in full. A request alone is never a fill. */
+function shortfall({ requested_quantity: asked, filled_quantity: filled, pending_quantity: pending, status }: Context["execution"]["steps"][number]): string | null {
+  if (asked === null || filled === null || status === "unknown") return "fill not confirmed";
+  if (filled >= asked) return null;
+  return `${filled} of ${asked} filled, ${pending === null ? "pending quantity not recorded" : pending > 0 ? `${pending} still pending` : "none pending"}`;
+}
+
+/** Why listed decisions have no confirmed trade. Uses only the records already read for this mode and run. */
+function NotTraded({ strategyId, data, onOpen }: Readonly<{ strategyId: string; data: Context; onOpen: (evaluationId: string) => void }>) {
+  const { decision: shown, execution, daily } = data;
+  const listed = shown && !data.decisions.some((d) => d.evaluation_id === shown.evaluation_id) ? [...data.decisions, shown] : data.decisions;
+  const short = execution.steps.flatMap((step) => {
+    const gap = shortfall(step);
+    return gap ? [{ step, gap }] : [];
+  });
+  const filled = execution.steps.length > 0 && !short.length && !execution.truncated;
+
+  const groups = new Map<string, { kind: Kind; reason: string; coded: boolean; decisions: Decision[] }>();
+  for (const decision of listed) {
+    const kind = kindOf(decision);
+    if (kind === "proposed" && filled && decision.evaluation_id === shown?.evaluation_id) continue;
+    const { text, coded } = reasonOf(decision, kind);
+    const group = groups.get(`${kind}|${text}`) ?? { kind, reason: text, coded, decisions: [] };
+    group.decisions.push(decision);
+    groups.set(`${kind}|${text}`, group);
+  }
+  const order = Object.keys(KINDS);
+  const sorted = [...groups.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || b.decisions.length - a.decisions.length);
+  const blockers = sorted.filter((group) => group.kind === "refused" && group.coded);
+  const most = blockers[0]?.decisions.length;
+  const top = blockers.filter((group) => group.decisions.length === most).map((group) => group.reason);
+
+  const times = listed.flatMap((d) => (d.decided_at ? [d.decided_at] : [])).sort((a, b) => Date.parse(a) - Date.parse(b));
+  const ids = new Set(listed.map((d) => d.evaluation_id));
+  const runs = daily.exceptions.filter((item) => !item.evaluation_id || !ids.has(item.evaluation_id));
+  const heading = "text-xs font-medium text-dim";
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">
+        {listed.length
+          ? `${listed.length} ${listed.length === 1 ? "decision" : "decisions"} listed for this run${times.length ? `, ${when(times[0])} to ${when(times.at(-1))}` : ""}. Others may not be listed.`
+          : "No decision is listed for this run."}
+      </p>
+      {top.length ? <p>Most common blocker: {top.join(", ")} ({most} of {listed.length} listed{top.length > 1 ? " each" : ""}).</p> : null}
+      {sorted.length ? (
+        <ul aria-label="Decisions without a confirmed trade" className="divide-y border-y">
+          {sorted.map(({ kind, reason, decisions }) => (
+            <li key={`${kind}|${reason}`}>
+              <details>
+                <summary className="cursor-pointer py-1.5 wrap-anywhere">
+                  <span className="font-medium">{KINDS[kind].label}</span> · {reason} ({decisions.length})
+                </summary>
+                {KINDS[kind].note ? <p className="text-xs text-muted-foreground">{KINDS[kind].note}</p> : null}
+                <div className="flex max-h-48 flex-wrap items-center gap-1.5 overflow-y-auto py-1.5">
+                  {decisions.map((d) => d.evaluation_id === shown?.evaluation_id ? (
+                    <span key={d.evaluation_id} className="text-xs text-muted-foreground">{when(d.decided_at)} · Shown now</span>
+                  ) : (
+                    <button key={d.evaluation_id} type="button" className={btn} aria-label={`Open decision, ${when(d.decided_at)}`} onClick={() => onOpen(d.evaluation_id)}>
+                      {when(d.decided_at)}
+                    </button>
+                  ))}
+                </div>
+              </details>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {shown && execution.steps.length ? (
+        <section aria-label="Orders of the decision shown">
+          <h4 className={heading}>Orders of the decision shown</h4>
+          {short.length ? (
+            <ul>
+              {short.map(({ step, gap }, i) => (
+                <li key={i} className="tabular-nums wrap-anywhere">
+                  {step.side ?? "Side not recorded"} {step.symbol ?? "Symbol not recorded"} · {plainWord(step.status)} · {gap}
+                </li>
+              ))}
+            </ul>
+          ) : <p>The listed orders filled in full.</p>}
+          {execution.truncated ? <p className="text-xs text-warn">Only some orders are listed.</p> : null}
+        </section>
+      ) : null}
+      <section aria-label="Missed or unusual runs">
+        <h4 className={heading}>Missed or unusual runs</h4>
+        <p>{daily.day} (IST): {daily.message}</p>
+        {runs.length ? (
+          <ul>
+            {runs.map((item, i) => (
+              <li key={i} className="wrap-anywhere">
+                {item.message} <span className="text-xs text-muted-foreground">{when(item.at)}</span>{" "}
+                {item.job_id ? <Link href={`/strategies/${strategyId}/jobs/${item.job_id}`} className="text-xs underline underline-offset-2">Open run</Link> : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {daily.truncated ? <p className="text-xs text-warn">This day’s list is incomplete.</p> : null}
+      </section>
+    </>
+  );
+}
+
 type Entry = { asked: boolean; result: UseQueryResult<Context>; ask: () => void };
 
 function SinceEntry({ hasRun, entry }: Readonly<{ hasRun: boolean; entry: Entry }>) {
@@ -293,7 +430,58 @@ function SinceEntry({ hasRun, entry }: Readonly<{ hasRun: boolean; entry: Entry 
   );
 }
 
-function Questions({ strategyId, data, entry }: Readonly<{ strategyId: string; data: Context; entry: Entry }>) {
+const NO_LEVEL: Record<string, string> = { pending: "Not reached yet", after_close: "After market close" };
+const indexLevel = (value: number) => value.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/** The index's own move after a decision without a trade. Never a stock move or a strategy result. */
+function NiftyAfter({ move, onShow }: Readonly<{ move: NiftyMove | null | undefined; onShow: () => void }>) {
+  if (!move) return <button type="button" className={`${btn} self-start`} onClick={onShow}>Show NIFTY 50 after this decision</button>;
+  if (!move.start) return <p>{move.message ?? "No NIFTY 50 price is recorded."}</p>;
+  const rows = [{ minutes: 0, status: "ready", change_pct: null, ...move.start }, ...move.points];
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">Index only. This is not what a stock or this strategy would have made.</p>
+      <table className="w-full max-w-md tabular-nums">
+        <caption className="sr-only">{move.benchmark} after this decision</caption>
+        <thead className="text-xs text-muted-foreground">
+          <tr>
+            <th scope="col" className="py-1 text-left font-normal">Minute close (IST)</th>
+            <th scope="col" className="py-1 text-right font-normal">{move.benchmark}</th>
+            <th scope="col" className="py-1 text-right font-normal">Change</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y border-y">
+          {rows.map(({ minutes, status, at, level, change_pct: change }) => (
+            <tr key={minutes}>
+              <th scope="row" className="py-1.5 text-left font-normal">
+                {minutes ? `${minutes} min later` : "First close"}
+                <span className="block text-xs text-muted-foreground">{when(at)}</span>
+              </th>
+              {level === null ? (
+                <td colSpan={2} className="text-right text-muted-foreground">{NO_LEVEL[status] ?? "Price not recorded"}</td>
+              ) : (
+                <>
+                  <td className="text-right">{indexLevel(level)}</td>
+                  <td className="text-right">{change === null ? "" : `${change > 0 ? "+" : ""}${change.toFixed(2)}%`}</td>
+                </>
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+type Opened = "decision" | "nifty";
+
+/** One function for every render, so React calls it only when the element appears. */
+const focusOnMount = (element: HTMLElement | null) => element?.focus();
+
+/** `opened`: a button below chose this decision, so the answer it asked for opens and takes focus. */
+function Questions({ strategyId, data, entry, opened, onOpen }: Readonly<{ strategyId: string; data: Context; entry: Entry; opened?: Opened; onOpen: (evaluationId: string, opened: Opened) => void }>) {
+  const { decision } = data;
+  const drilled = opened === "decision";
   const chosen = data.duties.selected.filter((d) => d in DUTIES);
   const order = [...chosen, ...ALL_DUTIES.filter((d) => !chosen.includes(d))];
   const status = DAY_STATUS[data.daily.status];
@@ -314,8 +502,8 @@ function Questions({ strategyId, data, entry }: Readonly<{ strategyId: string; d
   return (
     <div className="divide-y rounded-md border">
       {order.map((duty, i) => (
-        <details key={duty} open={i === 0} data-testid={`question-${duty}`}>
-          <summary className="cursor-pointer px-3 py-2 font-medium">
+        <details key={duty} open={i === 0 || (drilled && duty === "explain_decisions")} data-testid={`question-${duty}`}>
+          <summary tabIndex={0} ref={drilled && duty === "explain_decisions" ? focusOnMount : undefined} className="cursor-pointer px-3 py-2 font-medium">
             {DUTIES[duty].question}
             {duty === "daily_exceptions" ? (
               <span className={`ml-2 inline-block rounded-sm border px-1.5 text-xs ${status.tone}`}>{status.label}</span>
@@ -324,6 +512,16 @@ function Questions({ strategyId, data, entry }: Readonly<{ strategyId: string; d
           <div className="flex flex-col gap-2 px-3 pb-3">{answers[duty]}</div>
         </details>
       ))}
+      <details data-testid="question-not_traded">
+        <summary className="cursor-pointer px-3 py-2 font-medium">What didn’t trade, and why?</summary>
+        <div className="flex flex-col gap-2 px-3 pb-3"><NotTraded strategyId={strategyId} data={data} onOpen={(id) => onOpen(id, "decision")} /></div>
+      </details>
+      {decision?.outcome === "hold" || decision?.outcome === "refused" ? (
+        <details open={opened === "nifty"} data-testid="question-nifty_after">
+          <summary tabIndex={0} ref={opened === "nifty" ? focusOnMount : undefined} className="cursor-pointer px-3 py-2 font-medium">What did NIFTY 50 do next?</summary>
+          <div className="flex flex-col gap-2 px-3 pb-3"><NiftyAfter move={data.nifty_after} onShow={() => onOpen(decision.evaluation_id, "nifty")} /></div>
+        </details>
+      ) : null}
     </div>
   );
 }
@@ -497,7 +695,7 @@ function DutiesEditor({ strategyId, mode, duties }: Readonly<{ strategyId: strin
 /** Keyed by strategy and the page's book, so a change there drops every choice and pending answer. */
 function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pageMode: Mode; jobs: HostedJobSummary[] }>) {
   const [mode, setMode] = useState<Mode>(pageMode);
-  const [pick, setPick] = useState({ jobId: "", evaluationId: "", date: "" });
+  const [pick, setPick] = useState<{ jobId: string; evaluationId: string; date: string; opened?: Opened }>({ jobId: "", evaluationId: "", date: "" });
   const context = useQuery({
     queryKey: ["strategy-assistant", strategyId, mode, pick.jobId, pick.evaluationId, pick.date],
     queryFn: ({ signal }) => {
@@ -511,6 +709,7 @@ function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pa
     gcTime: 0, // private records are not kept once out of view
   });
   const data = context.isError ? undefined : context.data;
+  const symbols = useMemo(() => decisionSymbols(data), [data]);
   // The run the owner asked about. Held here so another decision or day does not read the fills again.
   const [asked, setAsked] = useState<{ mode: Mode; jobId: string } | null>(null);
   const sinceEntry = useQuery({
@@ -598,7 +797,7 @@ function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pa
             type="date"
             className={control}
             value={pick.date || data?.scope.day || ""}
-            onChange={(event) => setPick({ ...pick, date: event.target.value })}
+            onChange={(event) => setPick({ ...pick, date: event.target.value, opened: undefined })}
           />
         </label>
       </div>
@@ -638,7 +837,18 @@ function Panel({ strategyId, pageMode, jobs }: Readonly<{ strategyId: string; pa
               Refresh
             </button>
           </p>
-          <Questions strategyId={strategyId} data={data} entry={entry} />
+          <Questions
+            strategyId={strategyId}
+            data={data}
+            entry={entry}
+            opened={pick.opened}
+            onOpen={(evaluationId, opened) => setPick({ jobId: data.scope.job_id ?? "", evaluationId, date: data.scope.day, opened })}
+          />
+          {/* Public information as of now. Kept outside the answers, so it does not read as a reason for the decision. */}
+          <MarketContext
+            key={[strategyId, data.scope.mode, data.scope.job_id, data.decision?.evaluation_id, data.scope.day].join("|")}
+            symbols={symbols}
+          />
           {duties?.available && duties.version_id ? (
             <DutiesEditor
               key={`${mode}:${duties.version_id}`}

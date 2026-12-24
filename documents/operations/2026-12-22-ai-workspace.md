@@ -1,6 +1,6 @@
 # Asking a market question and keeping the result
 
-Deployed for the signed-in app on 23 December. The examples use synthetic prices. No trading permission is needed to ask questions. The assistant cannot place orders, change a setup, acknowledge a risk warning or approve a trade.
+The signed-in workspace launched on 23 December. The 24 December changes are described below. Check the master log for deployment status. The examples use synthetic prices. No trading permission is needed to ask questions. The assistant cannot place orders, change a setup, acknowledge a risk warning or approve a trade.
 
 ## Start with a question
 
@@ -15,6 +15,46 @@ Open **AI** and ask “In last one hour how much stocks gained in Nifty 50?” R
 
 - Ask “NIFTY 50 movement in 15 minutes, 1 hour, 2 hours and 5 hours”. The first interval defines the group. Net return shows direction. Travel adds absolute changes along the path, so a round trip can have high travel and little net movement. Expanding the evidence shows estimated upside, downside and net index points. Where the full basket is priced, compare them with the observed index change and the residual. Estimates use dated weights repriced to the start of each window. Gaps, stale weights and corporate actions can affect them.
 - Ask “Show Nifty 50 IT stocks EMA 8, 16, 50, RSI 14 and contribution over 30 days”. This uses completed daily closes and trading sessions. Try banks as a second group. The advanced editor accepts bounded formulas over columns, such as `spread = ema8 - ema50`. Changing lookback changes the comparison close. Missing values stay unknown. This is a limited set of supported analyses. It cannot run arbitrary programs, reconstruct every historical weight or combine independent saved workflows.
+
+## Explore the same stocks · 24 December
+
+In an empty NIFTY chat open **Try a question**. Selecting a question fills the box. Edit it or press **Send**. The examples work without model access when the assistant and the required data are available.
+
+| To find out | First ask | Then ask in the same conversation |
+| --- | --- | --- |
+| Which recent gainers are still below the previous close? | How many NIFTY 50 stocks gained in the last hour? | Which of those are still down today? |
+| Is a rise speeding up? | NIFTY 50 price velocity over 15 minutes, 1 hour, 2 hours, 5 hours | Which of those are rising faster? |
+| Which technology stocks meet a momentum check? | NIFTY 50 IT stocks EMA 8, 16, 50 and RSI 14 | Which of those have RSI above 60? |
+| Which of that smaller group added the most index points? | Start with the technology question and the RSI follow-up above. | Which of those contributed the most points? |
+
+**Explore this result** offers questions supported by the latest original table. Type another follow-up to narrow an answer again when it still has the columns you need. Check the data time in the answer. Reopening a conversation preserves the original observation, even after the day changes. A request such as “Make that 30 minutes” directly after filtering reruns the base screen at a fresh cutoff and drops the extra follow-up filters.
+
+**Read the movement table.** Choose **Movement** for the preceding interval, travel and efficiency, or **Index impact** for estimated points. A move from 100 to 104 and back to 100 travelled 8% with zero net return and zero efficiency. A move from 100 to 104 and then 108 also travelled 8%, with an 8% net return and 100% efficiency. Missing minutes can leave path metrics unavailable even when both endpoints exist. The first interval controls the motion and point rankings.
+
+**Combine timeframes.** Try “NIFTY 50 gainers in the last hour with daily EMA 8, 16, 50 bullish stack and RSI above 55”. Use **Daily technicals** in the table to inspect the completed close, then **Movement** for intraday prices. Read both timestamps. The RSI and EMAs use daily closes. If the daily indicator is unavailable, a stock cannot pass that condition.
+
+**Measure a sudden change.** Ask “Which of those have rising volatility?” on an intraday table with enough history. The app compares the first requested window to the preceding window of equal length. It takes the square root of the sum of squared one-minute log returns and shows a percentage without annualising. Both windows need every minute. A rising price and rising volatility are different checks.
+
+**Save a reusable check.** When **Save to Screeners** appears under a filtered answer, it carries up to four supported conditions. Every new run tests the conditions again. A ranking is a snapshot and cannot be saved as a filter. **Screeners → New screener** also offers editable examples. Check the sample and schedule before choosing **Confirm and save**. Opening another chat draft while a form is open keeps the edits in that form. Save or close it to open the waiting draft. Reloading can still lose unsaved edits.
+
+When comparing two samples, check their data times. Different dates can mean different previous closes. A stock can disappear because its data went missing or it no longer passes a filter. The comparison requires compatible definitions and uses unsigned differences if it cannot establish time order.
+
+**Read the brief.** Use **Points window** for 30, 40 or 50 sessions. A whole-index window can include stocks that left during that period. The member list ranks current constituents. Filtered reports label their narrower scope. Unknown contributions stay unranked. Prices use the dated close, while earnings can include observations available by the later report run.
+
+**Compare Journal periods.** Open **AI → Tools → Ask Journal**, select the mode and a completed day, week or range, and ask. Choose **Compare with previous period** for a second local read with the same mode, question and strategy. The prior period immediately precedes the first and contains the same number of calendar days. Check the weekday counts and holidays before comparing totals. A missing result cannot establish break-even. A single trade or a context-only cutoff cannot stand for a completed period.
+
+## India events and broker notices · 24 December
+
+- In **AI → Today**, open **India events and broker notices** to see high and medium impact India events today and tomorrow in IST and notices published over the last seven days. **Refresh** asks for the latest cached copy. Compare the source time with the date of your saved brief.
+- In **Strategies → setup → Ask about this strategy**, pick a mode and decision. Open the same section to find recent bulletins that mention its recorded order symbols. The browser checks the title only. A mention cannot establish why a strategy acted. Read the original for effective dates and eligibility. No symbol is sent to Zerodha. Check the general notices for derivatives, ambiguous abbreviations, and companies named differently from their ticker.
+- Ask for a **NIFTY 50 brief** or use an existing morning workflow. The sources section can include up to three additional date-only India events today and three recent bulletins. The primary calendar retains precise release times. A matching timed event that has already passed stays out of the upcoming list. The app does not infer an announcement time from midnight or the publication date.
+- The public card can show cached information during an outage. If one source fails, read the warning before treating an empty result as meaningful. Broker incident history and selected exchange circulars are available separately under **Market → Events**.
+
+In **Market → Events**, choose **NSE cash sessions** to read seven scheduled dates, including weekends and verified special sessions. A failed week offers a single-date check. Import time identifies the stored calendar version. Read time shows when the app retrieved it. Neither establishes current exchange status. Try “Is tomorrow a trading day?” or “When is the next NSE session?” in Ask. The lookup stops at a gap in verified dates.
+
+Try “Show Zerodha bulletins”, “Show exchange circulars for F&O” or “Zerodha disclosures”. Search matches loaded titles only. Use **High only** in the India events view to narrow its impact levels. Check the source link for details and effective dates. The disclosure feed covers past broker incidents.
+
+Reading public context does not create schedules, change event alerts, approve trades or alter strategy decisions.
 
 ## Asking without recording
 
@@ -33,6 +73,10 @@ Optional Updates require the delivery feature and a separate owner confirmation.
 ## Study one strategy
 
 Open **Ask about this strategy** on the setup. Check mode, version, job and run. Decision evidence, daily exceptions and missing data are local. Saved priorities affect display for that version only. **Since entry** uses the recorded option contracts and available samples. A quote is not a fill. Practice versus live comparison checks compatibility before interpreting results. Journal and the run drawer distinguish estimated, recorded and unknown charges. A missing charge schedule cannot establish final broker costs.
+
+Open **What didn’t trade, and why?** to separate holds, refusals and unfinished work. Pick a recorded hold or refusal to check NIFTY 50 at the first minute close at or after that decision and 15 and 60 minutes later. The comparison needs exact local bars in one verified session. It gives market context only. It cannot establish an order price or missed profit.
+
+In **Since entry**, read contract changes before comparing premiums. The quantity changes come from fills. For stable legs the app estimates time decay and the effect of IV changes over short intervals with complete quotes. It uses average endpoint Greeks, actual elapsed time and signed quantity. Earlier samples can lack vega. The displayed coverage excludes gaps. **Recent change** uses a separate approximation with the latest theta held constant. Neither view changes the trade ledger.
 
 Use **Download for research** on a portfolio decision and take the file to the separate research computer. The allowed numeric fields and version fingerprint are defined in [the exporter](../../frontend-next/features/strategies/components/research-export.tsx). Use the SDK research environment with the original bars and backtest output.
 

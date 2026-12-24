@@ -1,13 +1,13 @@
 """One NIFTY calculation for Ask, scheduled reports and close observations."""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import logging
 
 from sqlalchemy import text
 
-from backend.assistant import evidence, market_history, newsy, store, watches
+from backend.assistant import evidence, market_context, market_history, newsy, store, watches
 from backend.assistant.nifty_report import build_nifty_report
 from backend.market import calendar, movers
 from backend.market.market_hours import IST
@@ -42,7 +42,10 @@ def calculate(factory, now):
         observed_at=now.isoformat(),
         calculation_version=VERSION,
         pending_close=session == day
-        and sum(r["close"] is not None for r in report["members"]) < 50
+        and (
+            report["index_close"] is None
+            or sum(r["close"] is not None for r in report["members"]) < 50
+        )
         and now.astimezone(IST).hour < 22,
     )
     return report
@@ -59,11 +62,16 @@ def summary(report):
         lead += f" · {breadth['count']}/{breadth['known']} advancing"
     if not known["known"]:
         return lead + ". Checklist unavailable for all 50 stocks."
-    return (
+    result = (
         lead
         + f". {known['count']} meet the checklist among {known['known']} assessed. "
         f"{50 - known['known']} unknown."
     )
+    # The checklist uses earnings recorded up to the run, which can be days after the close.
+    if report.get("observed_at"):
+        read = datetime.fromisoformat(report["observed_at"]).astimezone(IST)
+        result += f" Prices are from that close. Earnings are as recorded by {read:%d %b %Y %H:%M} IST."
+    return result
 
 
 def capture_close(factory, now):
@@ -210,7 +218,17 @@ async def context(report, deps, now):
 
     async def events():
         result = await calendar.get_calendar(deps, start=day, end=day, countries="IN")
-        return evidence.events_card(result.to_envelope(), now)
+        card = evidence.events_card(result.to_envelope(), now)
+        # The card hides past releases. Keep timed names for deduplication so a
+        # just-released event never returns as a date-only preview.
+        card["timed_names"] = {
+            " ".join(event["name"].casefold().split())
+            for event in result.data
+            if event.get("country") == "IN" and event.get("name") and event.get("time_exact")
+            and (stamp := evidence._parse_exact(event.get("time")))
+            and stamp.astimezone(IST).date().isoformat() == day
+        }
+        return card
 
     async def bounded(coro):
         try:
@@ -219,10 +237,11 @@ async def context(report, deps, now):
         except Exception:
             return None
 
-    agenda, headlines, live = await asyncio.gather(
+    agenda, headlines, live, public = await asyncio.gather(
         bounded(events()),
         bounded(newsy.member_headlines([r["symbol"] for r in report["members"]], now)),
         bounded(intraday(deps)),
+        bounded(market_context.snapshot(deps, now)),
     )
     if live is None:
         warnings.append("Current-session estimate unavailable.")
@@ -236,6 +255,12 @@ async def context(report, deps, now):
             dict(label="India events · " + agenda["as_of"], value=agenda["summary"])
         )
         rows.extend(agenda["rows"][:8])
+    if public is None:
+        warnings.append("Zerodha calendar and broker notices unavailable.")
+    else:
+        # This card also shows another India calendar, so say whose warning it is.
+        warnings.extend(f"Zerodha: {warning}" for warning in public["warnings"])
+        rows.extend(market_context.brief_rows(public, day, agenda))
     if headlines is None:
         warnings.append("Newsy unavailable.")
     else:
@@ -251,7 +276,7 @@ async def context(report, deps, now):
     return dict(
         title="NIFTY 50 · sources and events",
         as_of=now.isoformat(),
-        source="Kite · NSE · Screener · Newsy · Biquote",
+        source="Kite · NSE · Screener · Newsy · Biquote · Zerodha",
         rows=rows,
         warnings=warnings,
     )

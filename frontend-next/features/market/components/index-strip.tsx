@@ -23,7 +23,7 @@ function Tile({ quote: baseline, stale, onRemove, className }: Readonly<{ quote:
   const label = indexLabel(quote.symbol);
   const spoken = `${label} ${price(quote.ltp)}, ${quote.change == null ? "change not known" : `${quote.change >= 0 ? "up" : "down"} ${Math.abs(quote.change).toFixed(2)} points, ${Math.abs(quote.change_pct ?? 0).toFixed(2)} percent`}`;
   return (
-    <div role="group" aria-label={spoken} className={cn("flex shrink-0 items-baseline gap-1.5 whitespace-nowrap min-[1600px]:gap-2", stale && "opacity-60", className)}>
+    <div role="group" aria-label={spoken} className={cn("flex shrink-0 items-baseline gap-1.5 whitespace-nowrap max-[400px]:gap-1 max-[400px]:[&>span]:text-xs min-[1600px]:gap-2", stale && "opacity-60", className)}>
       <span className="text-[13px] font-semibold">{label}</span>
       <span className={cn("rounded-sm px-0.5 text-[15px] tabular-nums transition-colors", flashClass(flash))}>{price(quote.ltp)}</span>
       <span className={cn("text-[13px] tabular-nums", moveClass(quote.change))}>

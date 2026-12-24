@@ -13,6 +13,7 @@ from backend.app.auth import require_app_user
 from backend.assistant import (
     delivery,
     delivery_routes,
+    market_context,
     memory_routes,
     pi,
     preferences,
@@ -105,6 +106,11 @@ def history(user=Depends(active), db=Depends(factory)):
 def clear(user=Depends(active), db=Depends(factory)):
     store.clear(db, user)
     return Response(status_code=204)
+
+
+@router.get("/market-context")
+async def public_context(user=Depends(active), deps=Depends(get_market_deps)):
+    return await market_context.snapshot(deps, store.now())
 
 
 @router.post("/turn")

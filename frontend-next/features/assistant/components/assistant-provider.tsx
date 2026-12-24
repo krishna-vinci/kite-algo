@@ -19,7 +19,7 @@ type Assistant = {
   turns: Turn[];
   outgoing: Outgoing | null;
   loadError: boolean;
-  /** Open the conversation; a given scope starts the next message on that subject. */
+  /** Open the conversation. The same scope follows up in the current chat; another one starts a new chat. */
   ask: (scope?: string) => void;
   close: () => void;
   setScope: (scope: string) => void;
@@ -64,6 +64,7 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
   const abort = useRef<AbortController | null>(null); // set only while a request is in flight
   const epoch = useRef(0); // bumped by clear so a late history reply cannot resurrect it
   const touched = useRef(false); // the user already sent or started over: keep their thread
+  const chosen = useRef("NIFTY"); // the scope the user picked last; an answer may move `scope`, a new chat returns here
   const live = useRef(true);
   const [prefs, setPrefs] = useState<string[]>([]);
   const prefSeq = useRef(0); // the newest preference request wins
@@ -125,6 +126,7 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
     touched.current = true;
     setOutgoing(null);
     setThreadId(randomId());
+    setScope(chosen.current);
   }, []);
 
   const post = useCallback((message: Outgoing, thread: string) => {
@@ -159,12 +161,20 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
       ask: (next) => {
         if (next) {
           touched.current = true;
+          chosen.current = next;
+          // The server reads a thread's previous topic, so another instrument must not inherit it.
+          const subject = outgoing?.scope ?? turns.filter((t) => t.thread_id === threadId).at(-1)?.scope;
+          if (subject && subject !== next) drop();
           setScope(next);
         }
         setOpen(true);
       },
       close: () => setOpen(false),
-      setScope,
+      setScope: (next) => {
+        touched.current = true; // a late history reply must not move the choice back
+        chosen.current = next;
+        setScope(next);
+      },
       send: (text, skill, as) => {
         if (abort.current) return; // one turn at a time, even on a double Enter
         touched.current = true;
@@ -198,6 +208,7 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
           return false;
         }
         epoch.current += 1;
+        chosen.current = "NIFTY";
         drop();
         setTurns([]);
         return true;

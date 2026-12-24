@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { QuestionBox } from "@/features/assistant/components/chat";
 import { Evidence, istTime } from "@/features/assistant/components/evidence";
+import { MarketContext } from "@/features/assistant/components/market-context";
 import { NiftyReport } from "@/features/assistant/components/report";
 import { ResultView } from "@/features/assistant/components/workflows";
 import { getToday, getWorkflowRun, markSeen, type Today, type TodayNotice, type WorkflowRun } from "@/features/assistant/lib/api";
@@ -110,7 +111,7 @@ export function TodayView() {
   const answering = Boolean(a?.outgoing && !a.outgoing.failure);
   const ask = a?.status?.enabled ? (
     <section aria-label="Ask a question" className={cn(card, "flex flex-col gap-2")}>
-      <QuestionBox text={question} onText={setQuestion} onSent={() => router.push("/assistant?tab=chat")} />
+      <QuestionBox showFollow text={question} onText={setQuestion} onSent={() => router.push("/assistant?tab=chat")} />
       {answering ? <p className="text-[13px] text-muted-foreground">An answer is in progress. <Link href="/assistant?tab=chat" className={link}>Open Chat</Link></p> : null}
     </section>
   ) : (
@@ -207,6 +208,8 @@ export function TodayView() {
           </div>
         </details>
       ) : null}
+
+      <MarketContext />
 
       <div className="flex flex-col gap-1 text-[13px] text-muted-foreground">
         <p>

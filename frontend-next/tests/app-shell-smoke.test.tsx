@@ -65,8 +65,6 @@ describe("AppShell", () => {
     // The words stay visible on a phone when entries are blocked, and link to Safety.
     expect(state).not.toHaveClass("max-sm:sr-only");
     expect(state.closest("a")).toHaveAttribute("href", "/safety");
-    expect(
-      await screen.findByText((_, element) => element?.tagName === "SPAN" && element.textContent === "Real money: delivery"),
-    ).toBeInTheDocument();
+    expect(state.closest("a")).toHaveAccessibleName(/Real money allowed for delivery, account-wide.*Entries blocked/);
   });
 });

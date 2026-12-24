@@ -105,7 +105,8 @@ describe("BottomDeck", () => {
     // The account day P&L from /api/platform/status wins over the sum of positions.
     expect(await screen.findByText("−₹820")).toBeInTheDocument();
     const bar = screen.getByRole("button", { name: "Open the deck" });
-    expect(bar).toHaveTextContent(/2\s*open runs/);
+    expect(bar).toHaveTextContent("Broker P&L today");
+    expect(bar).toHaveTextContent("Runs · 1 real · 1 practice");
     expect(bar).toHaveTextContent(/1\s*working order/);
     // The same two failed checks the top bar counts.
     expect(await screen.findByLabelText(/2 problems: Live prices have stopped, An order has been open for too long/)).toBeInTheDocument();

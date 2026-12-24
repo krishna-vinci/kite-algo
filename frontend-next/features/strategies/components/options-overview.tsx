@@ -1,16 +1,12 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { Button } from "@/components/ui/button";
 import { ExitRulesCard } from "@/features/strategies/components/exit-rules-card";
 import { OptionRunInsight } from "@/features/strategies/components/option-run-insight";
 import { PayoffChart } from "@/features/strategies/components/payoff-chart";
 import { Pnl } from "@/features/strategies/components/strategy-parts";
-import { TimelineFeed } from "@/features/strategies/components/timeline-feed";
 import { useOptionExits } from "@/features/strategies/hooks/use-strategies-v2";
-import { useStrategyTimeline } from "@/features/strategies/hooks/use-strategy-timeline";
 import { spotFromRules } from "@/features/strategies/lib/exits";
 import { buildPayoff } from "@/features/strategies/lib/payoff";
 import { legName, signedQuantity } from "@/features/strategies/lib/v2-model";
@@ -145,11 +141,10 @@ function lotsText(row: StrategyRowV2): string | null {
   return `${lots} ${lots === 1 ? "lot" : "lots"}, ${size} per leg`;
 }
 
-/** An open options trade: legs with live prices, the payoff, every exit rule with its distance, and the latest events. */
+/** An open options trade: legs with live prices, the payoff, and every exit rule with its distance. */
 export function OptionsOverview({ row, onEdit }: Readonly<{ row: StrategyRowV2; onEdit: () => void }>) {
   const runId = row.option_run_id;
   const exits = useOptionExits(row.strategy_id, runId, { enabled: row.holdings.length > 0 });
-  const timeline = useStrategyTimeline(row.strategy_id);
   const rules = exits.data?.rules;
   const spot = rules ? spotFromRules(rules) : null;
   const payoff = useMemo(() => buildPayoff(row.holdings, spot), [row.holdings, spot]);
@@ -192,19 +187,6 @@ export function OptionsOverview({ row, onEdit }: Readonly<{ row: StrategyRowV2; 
         )}
       </div>
       <OptionRunInsight row={row} />
-
-      <section aria-label="Latest" className="px-4 py-3.5">
-        <header className="mb-1 flex min-h-8 items-center">
-          <h2 className="text-[15px] font-semibold">Latest</h2>
-          <span className="flex-1" />
-          <Button size="sm" variant="ghost" asChild>
-            <Link href="?tab=activity" replace scroll={false}>
-              All events
-            </Link>
-          </Button>
-        </header>
-        <TimelineFeed events={timeline.events} loading={timeline.isLoading} error={timeline.isError} onRetry={timeline.refetch} limit={3} />
-      </section>
     </>
   );
 }

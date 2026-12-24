@@ -31,12 +31,15 @@ export type Member = {
 type Coverage = { count: number | null; known: number | null; weight_pct: number | null; covered_weight_pct: number | null };
 type Mover = { symbol: string; points: number | null };
 export type Report = {
-  as_of: string;
+  /** The session the prices closed on. Earnings are as recorded by `observed_at`, when the report was calculated. */
+  as_of: string; observed_at?: string | null; pending_close?: boolean | null;
   members?: Member[] | null;
   breadth?: Partial<Record<"advancing" | "profitable" | "strong" | "qualified", Coverage | null>> | null;
-  attribution?: Record<string, { status: string | null; covered_sessions: number | null; index_move: number | null; residual: number | null; leaders: Mover[] | null; laggards: Mover[] | null } | null> | null;
-  changes?: Record<string, { added: string[] | null; removed: string[] | null; newly_qualified: string[] | null; dropped: string[] | null } | null> | null;
-  sectors?: { sector: string; count: number | null; weight_pct: number | null; qualified: number | null }[] | null;
+  /** `status` is complete, partial or unavailable. `points` covers every stock that was a member in the window. Older reports may lack it. */
+  attribution?: Record<string, { status: string | null; covered_sessions: number | null; index_move: number | null; residual: number | null; leaders: Mover[] | null; laggards: Mover[] | null; points?: Record<string, number | null> | null } | null> | null;
+  /** `compared` counts the stocks whose checklist was known on both days. */
+  changes?: Record<string, { added: string[] | null; removed: string[] | null; compared?: number | null; newly_qualified: string[] | null; dropped: string[] | null } | null> | null;
+  sectors?: { sector: string; count: number | null; weight_pct: number | null; qualified: number | null; known?: number | null }[] | null;
 };
 
 /** `request` is the user's canonical wording including the schedule; prefer it over `title` when editing or cloning. */
@@ -131,6 +134,10 @@ export type Today = {
   changes: string[]; warnings: string[]; notices: TodayNotice[]; next_runs: { id: string; title: string; next_run: string | null }[];
 };
 export const getToday = () => call<Today>("today");
+/** India events for today and tomorrow, plus recent broker notices (IST). Takes no parameters, so nothing private is ever sent. */
+export type MarketContextRow = Card["rows"][number] & { kind: "event" | "bulletin"; day: string };
+export type MarketContextCard = Omit<Card, "rows" | "as_of"> & { as_of: string | null; rows: MarketContextRow[] };
+export const getMarketContext = () => call<MarketContextCard>("market-context");
 export const markSeen = (as_of: string) => call<unknown>("today/seen", post({ as_of }));
 
 export type ResearchRequest =
@@ -162,6 +169,8 @@ export type StrategyResult = {
 };
 
 export type JournalAnswer = {
+  /** The window the answer really used: IST days, and the instant it stops. Absent for one trade and on older servers. */
+  period_scope?: { mode: "paper" | "live"; from_date: string; to_date: string; through: string; partial: boolean } | null;
   analysis?: StrategyResult[] | null;
   evidence?: JournalEvidence | null;
   summary: string; card: Card; trades: { id: string; label: string; date: string; url: string; chart_url?: string | null }[];

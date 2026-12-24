@@ -25,6 +25,7 @@ import {
   StrategySummaryTable,
 } from "@/components/journal/period-kpi-grid";
 import { CalendarHeatmap } from "@/components/journal/calendar-heatmap";
+import { istDate } from "@/features/journal/lib/ranges";
 import type { JournalV2PeriodBucket } from "@/lib/journal/types-v2";
 
 // ---------------------------------------------------------------------------
@@ -41,10 +42,6 @@ function toIso(d: Date): string {
   const m = String(d.getUTCMonth() + 1).padStart(2, "0");
   const day = String(d.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
-}
-
-function todayIso(): string {
-  return toIso(new Date());
 }
 
 /**
@@ -196,7 +193,7 @@ export default function JournalMonthPage() {
   const { selectedEnvironmentId, selectedMode } = useWorkspace();
 
   const environmentId = searchParams?.get("env") ?? selectedEnvironmentId ?? "";
-  const anchorDate = searchParams?.get("date") ?? todayIso();
+  const anchorDate = searchParams?.get("date") ?? istDate(new Date());
   const [from, to] = monthRange(anchorDate);
 
   const queryEnabled = Boolean(environmentId);

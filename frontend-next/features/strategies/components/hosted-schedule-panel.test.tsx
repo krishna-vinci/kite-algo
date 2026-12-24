@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostedSchedulePanel } from "./hosted-schedule-panel";
 import type {
@@ -278,5 +278,90 @@ describe("hosted schedule panel", () => {
     renderPanel();
     const message = await screen.findByTestId("calendar-unavailable");
     expect(message).toHaveTextContent(/calendar does not cover these dates/);
+    expect(message).toHaveAttribute("role", "alert");
+    expect(message).toHaveTextContent(/could not be checked/);
+    expect(screen.queryByText(/From the exchange calendar/)).not.toBeInTheDocument();
+  });
+
+  describe("market days", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    const range = (from: string, to: string) => ({ exchange: "NSE", segment: "CM", from, to });
+
+    it.each([
+      ["23:59 IST", "2026-12-31T18:29:00Z", "2026-12-31", "2027-01-03"],
+      ["00:00 IST", "2026-12-31T18:30:00Z", "2027-01-01", "2027-01-04"],
+      ["05:29 IST", "2026-12-31T23:59:00Z", "2027-01-01", "2027-01-04"],
+      // Never into next year for days it does not show: that calendar may not be imported yet.
+      ["10:00 IST on 28 December", "2026-12-28T04:30:00Z", "2026-12-28", "2026-12-31"],
+    ])("asks for the four days shown, from the day in India, at %s", async (_, instant, from, to) => {
+      vi.setSystemTime(new Date(instant));
+      renderPanel();
+      await pass(50);
+      expect(vi.mocked(fetchOperatorCalendar).mock.calls).toEqual([[range(from, to)]]);
+    });
+
+    it("moves to the new day at midnight with one read, and leaves the form alone", async () => {
+      vi.setSystemTime(new Date("2026-12-31T18:29:45Z")); // 23:59:45 IST
+      renderPanel();
+      await pass(50);
+      fireEvent.change(screen.getByLabelText(/^time \(24-hour/i), { target: { value: "10:45" } });
+      await pass(30_000);
+      await pass(30_000);
+      expect(vi.mocked(fetchOperatorCalendar).mock.calls).toEqual([
+        [range("2026-12-31", "2027-01-03")],
+        [range("2027-01-01", "2027-01-04")],
+      ]);
+      expect(screen.getByLabelText(/^time \(24-hour/i)).toHaveValue("10:45");
+      expect(saveHostedSchedule).not.toHaveBeenCalled();
+    });
+
+    it("names special sessions and days without one, withholds unverified hours, and reads both time forms as IST", async () => {
+      vi.setSystemTime(new Date("2026-11-08T04:00:00Z"));
+      const day = (session_date: string, session_type: string, opens_at: string | null, closes_at: string | null, verified = true) => ({
+        session_date, session_type, opens_at, closes_at, verified, source_reference: "NSE",
+      });
+      const calendar = await fetchOperatorCalendar(range("", ""));
+      vi.mocked(fetchOperatorCalendar).mockResolvedValue({
+        ...calendar,
+        sessions: [
+          day("2026-11-08", "SPECIAL", "18:00:00", "19:00:00"),
+          day("2026-11-09", "REGULAR", "2026-11-09T03:45:00+00:00", "2026-11-09T10:00:00+00:00"),
+          day("2026-11-10", "HOLIDAY", null, null),
+          day("2026-11-11", "REGULAR", "09:15:00", "15:30:00", false),
+        ],
+      });
+      renderPanel();
+      await pass(50);
+      const rows = [...screen.getByTestId("calendar-sessions").children].map((row) => row.textContent);
+      expect(rows).toEqual([
+        "Today: special session, 18:00 to 19:00",
+        "Tomorrow: 09:15 to 15:30",
+        "Tue 10 Nov: no session",
+        "Wed 11 Nov: not verified, no hours shown",
+      ]);
+    });
+
+    it("says when the calendar has no days or no hours, and does not fill them in", async () => {
+      vi.setSystemTime(new Date("2026-11-08T04:00:00Z"));
+      const calendar = await fetchOperatorCalendar(range("", ""));
+      vi.mocked(fetchOperatorCalendar).mockResolvedValue({ ...calendar, sessions: [] });
+      const first = renderPanel();
+      await pass(50);
+      expect(screen.getByText(/lists no days for this exchange and segment/)).toBeInTheDocument();
+      first.unmount();
+
+      vi.mocked(fetchOperatorCalendar).mockResolvedValue({
+        ...calendar, sessions: [{ ...calendar.sessions[0], session_date: "2026-11-08", session_type: "SPECIAL", opens_at: null, closes_at: null }],
+      });
+      renderPanel();
+      await pass(50);
+      expect(screen.getByTestId("calendar-sessions")).toHaveTextContent("Today: special session, hours not given");
+    });
   });
 });

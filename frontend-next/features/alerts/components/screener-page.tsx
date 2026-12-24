@@ -3,13 +3,13 @@
 import { plainWord } from "@/lib/format";
 import Link from "next/link";
 import { AlertCircleIcon, PlayIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState, type Ref } from "react";
+import { flushSync } from "react-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Panel } from "@/components/operator/panel";
-import { SectionLabel } from "@/components/operator/section-label";
 import { StatusBadge } from "@/components/operator/status-badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -34,6 +34,7 @@ import {
 import { alertsErrorMessage, isNotFound } from "@/features/alerts/lib/errors";
 import { formatTimestamp } from "@/features/alerts/lib/format";
 import { readScreenerRun } from "@/features/alerts/lib/run-summary";
+import type { AlertsScreenerRun, AlertsScreenerRunMember } from "@/features/alerts/types";
 import { newIdempotencyKey } from "@/lib/ids";
 
 function runStatusTone(status: string): "positive" | "warning" | "danger" | "neutral" {
@@ -43,113 +44,282 @@ function runStatusTone(status: string): "positive" | "warning" | "danger" | "neu
   return "neutral";
 }
 
-/** Compact rendering of a member's computed values (score inputs / outputs). */
-function summarizeValues(values: Record<string, unknown>): string {
-  const entries = Object.entries(values);
-  if (entries.length === 0) return "—";
-  return entries
-    .map(([key, value]) =>
-      typeof value === "number" ? `${key}=${Number(value).toFixed(2)}` : `${key}=${String(value)}`,
-    )
-    .join(" · ");
+const KNOWN_STATUS = new Set(["running", "complete", "partial", "failed"]);
+const hasMatches = (run: AlertsScreenerRun) => run.status === "complete" || run.status === "partial";
+
+function coverageNumber(run: AlertsScreenerRun, key: string): number | null {
+  const value = run.coverage?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-/** Coverage / data-freshness maps returned per run, rendered readably. */
+/** What happened, in words. A run with an unknown state or no counts is never read as "nothing matched". */
+function runSummary(run: AlertsScreenerRun): string {
+  if (!KNOWN_STATUS.has(run.status)) return `This run is marked “${plainWord(run.status)}”. Its results may not be complete.`;
+  if (hasMatches(run) && coverageNumber(run, "evaluated") == null) return "This run did not say how many symbols it checked.";
+  return readScreenerRun(run).summary;
+}
+
+function emptyText(run: AlertsScreenerRun): string {
+  const evaluated = coverageNumber(run, "evaluated");
+  if (evaluated === 0) return "No symbols were checked, so this is not a market result.";
+  if (run.status === "partial") return "No matches among the symbols that could be checked.";
+  return evaluated == null ? "No matches are listed." : "No symbols matched.";
+}
+
+/** Newest by creation time. The server's order decides when the times cannot be read. */
+function newestFirst(runs: AlertsScreenerRun[]): AlertsScreenerRun[] {
+  const time = (run: AlertsScreenerRun) => Date.parse(run.created_at ?? "") || 0;
+  return [...runs].sort((a, b) => time(b) - time(a));
+}
+
+function plainValue(value: unknown): string {
+  if (value === null || value === undefined) return "not available";
+  if (typeof value === "number") {
+    return value.toLocaleString("en-IN", { maximumFractionDigits: Math.abs(value) < 1 ? 4 : 2 });
+  }
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value)) return formatTimestamp(value) ?? value;
+  return String(value);
+}
+
+/** Computed values, coverage and data times as "name value" pairs. Nested blocks have no short reading. */
 function summarizeRecord(record: Record<string, unknown> | null | undefined): string | null {
-  if (!record) return null;
-  const entries = Object.entries(record).filter(([, value]) => value !== null && value !== undefined);
+  const entries = Object.entries(record ?? {}).filter(([, value]) => value === null || typeof value !== "object");
   if (entries.length === 0) return null;
-  return entries.map(([key, value]) => `${key}: ${String(value)}`).join(" · ");
+  return entries.map(([key, value]) => `${key.replaceAll("_", " ")} ${plainValue(value)}`).join(" · ");
 }
 
-function RunMembers({ runId, scope }: Readonly<{ runId: string; scope: string | null }>) {
-  const runQuery = useAlertsScreenerRun(runId, scope);
-  if (runQuery.isLoading) return <Skeleton className="h-32 w-full rounded-xl" />;
-  if (runQuery.error || !runQuery.data) {
-    // Previously returned null on any non-data state, so a failed member fetch
-    // rendered as nothing at all instead of as an error.
+function MatchTable({ matches }: Readonly<{ matches: AlertsScreenerRunMember[] }>) {
+  return (
+    <Table aria-label="Matches">
+      <TableHeader>
+        <TableRow>
+          <TableHead className="w-14">Rank</TableHead>
+          <TableHead>Symbol</TableHead>
+          <TableHead className="text-right">Score</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {matches.map((member) => (
+          <TableRow key={member.instrument_key}>
+            <TableCell className="align-top tabular-nums">{member.rank ?? "–"}</TableCell>
+            {/* The values sit under the symbol, so a phone never scrolls sideways to read them. */}
+            <TableCell className="break-words whitespace-normal">
+              <span className="font-medium">{member.instrument_key}</span>
+              <span className="block text-xs text-muted-foreground tabular-nums">{summarizeRecord(member.values)}</span>
+            </TableCell>
+            <TableCell className="text-right align-top tabular-nums">
+              {member.score === null ? "–" : member.score.toFixed(4)}
+            </TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}
+
+function RunMembers({ run: row, scope }: Readonly<{ run: AlertsScreenerRun; scope: string | null }>) {
+  const runQuery = useAlertsScreenerRun(row.run_id, scope);
+  if (runQuery.isLoading) return <Skeleton className="h-32 w-full rounded-md" />;
+  const retry = (
+    <Button size="xs" variant="outline" disabled={runQuery.isFetching} onClick={() => void runQuery.refetch()}>
+      Try again
+    </Button>
+  );
+  if (!runQuery.data) {
+    // A failed read is not an empty result.
     return (
       <Alert variant="destructive">
         <AlertCircleIcon />
-        <AlertTitle>Could not load run members</AlertTitle>
+        <AlertTitle>Could not load the matches</AlertTitle>
         <AlertDescription>
           {alertsErrorMessage(runQuery.error, "The run detail request failed.")}
+          {retry}
         </AlertDescription>
       </Alert>
     );
   }
 
-  const { members, member_count, run } = runQuery.data;
+  const { members, member_count: total, run } = runQuery.data;
+  const usable = hasMatches(run);
+  const matches = usable
+    ? members.filter((member) => member.passed).sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || 0)
+    : [];
+  const others = usable ? members.filter((member) => !member.passed) : members;
+  const qualifying = coverageNumber(run, "qualifying");
+  const unlisted = usable && qualifying != null && qualifying > matches.length;
   const coverage = summarizeRecord(run.coverage);
-  const freshness = summarizeRecord(run.data_freshness);
 
   return (
-    <Panel tone="subtle">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium">Latest run</span>
-        <StatusBadge tone={runStatusTone(run.status)}>{plainWord(run.status)}</StatusBadge>
-        <span className="text-xs text-muted-foreground">{member_count} member rows</span>
-      </div>
-
-      <p className="mt-2 text-xs text-muted-foreground">{readScreenerRun(run).summary}</p>
-
-      {/* A partial run is NOT a complete membership replacement. */}
-      {run.status === "partial" ? (
-        <p className="mt-2 text-xs text-amber-300">
-          This run is PARTIAL: it is not a complete membership replacement, and a downstream
-          universe keeps the last complete revision until a complete run supersedes it.
+    <div className="flex flex-col gap-3">
+      {runQuery.error ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-warn">
+          Could not refresh these matches. They may be old.
+          {retry}
+        </div>
+      ) : null}
+      {matches.length > 0 ? (
+        <div className="border-y">
+          <MatchTable matches={matches} />
+        </div>
+      ) : usable && !unlisted ? (
+        <p className="border-y py-4 text-sm">{emptyText(run)}</p>
+      ) : null}
+      {unlisted ? (
+        <p className="text-sm text-warn">
+          The run found {qualifying} matches, but only {matches.length} {matches.length === 1 ? "is" : "are"} listed here.
         </p>
       ) : null}
-
-      {run.failure_reason ? (
-        <p className="mt-2 text-xs text-rose-300">Failure reason: {run.failure_reason}</p>
+      {others.length > 0 || coverage || total > members.length ? (
+        <details className="text-sm">
+          <summary className="w-fit cursor-pointer py-1 text-muted-foreground hover:text-foreground">
+            {usable ? "Not matched" : "Symbols in this run"} ({others.length}) and coverage
+          </summary>
+          {coverage ? <p className="mt-1 text-xs break-words text-muted-foreground">Coverage: {coverage}</p> : null}
+          {total > members.length ? (
+            <p className="mt-1 text-xs text-muted-foreground">
+              Showing {members.length} of {total} symbols in this run.
+            </p>
+          ) : null}
+          <ul className="mt-2 divide-y border-y">
+            {others.map((member) => (
+              <li key={member.instrument_key} className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 py-2">
+                <span className="min-w-0 break-words">{member.instrument_key}</span>
+                {/* Carried through so the owner sees why, not just that it is missing. */}
+                <span className="min-w-0 text-xs break-words text-muted-foreground">
+                  {member.exclusion_reason
+                    ? /^\w+$/.test(member.exclusion_reason) ? plainWord(member.exclusion_reason) : member.exclusion_reason
+                    : member.passed ? "Passed" : "No reason given"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
       ) : null}
+    </div>
+  );
+}
 
-      {/* Coverage and data freshness are what make "complete" verifiable rather
-          than asserted. */}
-      {coverage ? (
-        <p className="mt-2 text-xs text-muted-foreground">Coverage: {coverage}</p>
-      ) : null}
-      {freshness ? (
-        <p className="mt-1 text-xs text-muted-foreground">Data freshness: {freshness}</p>
-      ) : null}
+function resultTitle(run: AlertsScreenerRun, latest: boolean): string {
+  if (!latest) return hasMatches(run) ? "Matches from an earlier run" : "Earlier run";
+  if (hasMatches(run)) return "Latest matches";
+  if (run.status === "running") return "Scan in progress";
+  return run.status === "failed" ? "Latest run failed" : "Latest run";
+}
 
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Rank</TableHead>
-            <TableHead>Instrument</TableHead>
-            <TableHead>Score</TableHead>
-            <TableHead>Values</TableHead>
-            <TableHead>Passed</TableHead>
-            <TableHead>Exclusion reason</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {members.map((member) => (
-            <TableRow key={member.instrument_key}>
-              <TableCell className="font-mono text-sm">{member.rank ?? "—"}</TableCell>
-              <TableCell className="font-mono text-sm">{member.instrument_key}</TableCell>
-              <TableCell className="text-sm">
-                {member.score === null ? "—" : member.score.toFixed(4)}
-              </TableCell>
-              <TableCell className="max-w-[22rem] truncate text-xs text-muted-foreground">
-                {summarizeValues(member.values)}
-              </TableCell>
-              <TableCell>
-                <Badge variant={member.passed ? "secondary" : "outline"}>
-                  {member.passed ? "passed" : "excluded"}
-                </Badge>
-              </TableCell>
-              {/* Carried through so the operator sees WHY, not just absence. */}
-              <TableCell className="text-xs text-muted-foreground">
-                {member.exclusion_reason ?? "—"}
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    </Panel>
+/** One run's result. Its state comes from the run list, so a problem shows even when the matches cannot be read. */
+function RunResult({
+  run,
+  latest,
+  lastComplete,
+  scope,
+  headingRef,
+  onShow,
+}: Readonly<{
+  run: AlertsScreenerRun;
+  latest: AlertsScreenerRun;
+  /** An older complete run, offered when the one shown is the latest and has no complete result. */
+  lastComplete: AlertsScreenerRun | undefined;
+  scope: string | null;
+  headingRef: Ref<HTMLHeadingElement>;
+  onShow: (run: AlertsScreenerRun) => void;
+}>) {
+  const isLatest = run.run_id === latest.run_id;
+  const running = run.status === "running";
+  const summary = runSummary(run);
+  const finished = formatTimestamp(run.completed_at);
+  const created = formatTimestamp(run.created_at);
+  const asOf = formatTimestamp(run.as_of);
+  const freshness = summarizeRecord(run.data_freshness);
+  const time = finished && !running ? `Finished ${finished}` : created ? `Started ${created}` : "Time not reported";
+
+  return (
+    <section aria-labelledby="screener-result" className="flex flex-col gap-3">
+      {!isLatest ? (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-y py-2 text-sm">
+          <p>
+            <span className="font-medium text-warn">You are looking at an earlier run.</span>{" "}
+            <span className="text-muted-foreground">
+              Latest: {formatTimestamp(latest.created_at) ?? "time not reported"}, {plainWord(latest.status).toLowerCase()}.
+            </span>
+          </p>
+          <Button size="sm" variant="outline" onClick={() => onShow(latest)}>
+            Back to latest
+          </Button>
+        </div>
+      ) : null}
+      <div>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <h2 id="screener-result" ref={headingRef} tabIndex={-1} className="scroll-mt-20 text-base font-semibold outline-none">
+            {resultTitle(run, isLatest)}
+          </h2>
+          <StatusBadge tone={runStatusTone(run.status)}>{plainWord(run.status)}</StatusBadge>
+        </div>
+        <p className="mt-1 text-xs break-words text-muted-foreground">
+          {time} · {asOf ? `Data as of ${asOf}` : freshness || running ? null : "Data time not reported"}
+          {freshness ? `${asOf ? " · " : ""}Data freshness: ${freshness}` : null}
+          {running && !asOf && !freshness ? "Data time follows when it finishes" : null}
+        </p>
+        <p
+          role="status"
+          className={`mt-2 text-sm ${run.status === "failed" ? "text-loss" : run.status === "partial" ? "text-warn" : "text-muted-foreground"}`}
+        >
+          {summary}
+          {/* A partial run is NOT a complete membership replacement. */}
+          {run.status === "partial" ? " A universe built from this screener keeps its last complete list." : null}
+          {run.failure_reason && !summary.includes(run.failure_reason) ? ` Reason: ${run.failure_reason}` : null}
+        </p>
+        {isLatest && lastComplete ? (
+          <Button size="sm" variant="outline" className="mt-2" onClick={() => onShow(lastComplete)}>
+            See last complete run{formatTimestamp(lastComplete.created_at) ? `, ${formatTimestamp(lastComplete.created_at)}` : ""}
+          </Button>
+        ) : null}
+      </div>
+      {/* The run list already refreshes while a scan is going, so its detail is read once, after it ends. */}
+      {running ? null : <RunMembers key={run.run_id} run={run} scope={scope} />}
+    </section>
+  );
+}
+
+function RunHistory({
+  runs,
+  latestId,
+  shownId,
+  onShow,
+}: Readonly<{ runs: AlertsScreenerRun[]; latestId: string; shownId: string; onShow: (run: AlertsScreenerRun) => void }>) {
+  return (
+    <ul aria-label="Run history" className="divide-y border-y">
+      {runs.map((run) => {
+        const created = formatTimestamp(run.created_at) ?? "Time not reported";
+        const finished = formatTimestamp(run.completed_at);
+        const shown = run.run_id === shownId;
+        return (
+          <li key={run.run_id} className="flex items-start justify-between gap-4 py-3">
+            <div className="min-w-0 text-sm">
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="font-medium">{created}</span>
+                <StatusBadge tone={runStatusTone(run.status)}>{plainWord(run.status)}</StatusBadge>
+                {run.run_id === latestId ? <span className="text-xs text-muted-foreground">Latest</span> : null}
+              </p>
+              <p className="mt-1 text-xs break-words text-muted-foreground">{runSummary(run)}</p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {run.status === "running" ? "Still running" : finished ? `Finished ${finished}` : "Finish time not reported"}
+                {run.triggered_by ? ` · Started by ${plainWord(run.triggered_by).toLowerCase()}` : ""}
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="shrink-0"
+              aria-pressed={shown}
+              aria-label={`${shown ? "Showing" : "Show"} run from ${created}`}
+              onClick={() => onShow(run)}
+            >
+              {shown ? "Showing" : "Show"}
+            </Button>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -250,6 +420,80 @@ function AttachmentBaselines({
   );
 }
 
+/** Whether the symbols have the history a scan needs: "no candles yet" must not be mistaken for "no matches". */
+function CandleData({
+  dataStatus,
+  warm,
+  notice,
+  onNotice,
+}: Readonly<{
+  dataStatus: ReturnType<typeof useAlertsScreenerDataStatus>;
+  warm: ReturnType<typeof useAlertsScreenerWarm>;
+  notice: string | null;
+  onNotice: (text: string) => void;
+}>) {
+  const data = dataStatus.data;
+  const failed = dataStatus.error ? (
+    <p role="alert" className="text-sm text-warn">
+      Could not check the candle data. {alertsErrorMessage(dataStatus.error, "The request failed.")}
+    </p>
+  ) : null;
+  if (!data?.warming_supported) return failed;
+  const missing = data.members_needing_candles ?? 0;
+
+  return (
+    <section aria-label="Candle data" className="border-y py-3">
+      {failed}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <span className="text-sm font-medium">Candle data</span>
+        <StatusBadge tone={data.status === "complete" ? "positive" : data.status === "warming" ? "warning" : "neutral"}>
+          {data.status === "complete" ? "ready" : data.status === "warming" ? "warming" : "unavailable"}
+        </StatusBadge>
+        {/* Zero members is NOT "ready": the universe has not been resolved
+            (or resolved to nothing), and a scan over it cannot rank. */}
+        <span className="text-xs text-muted-foreground">
+          {!data.member_count
+            ? "This universe has no resolved members yet"
+            : missing > 0
+              ? `${missing} of ${data.member_count} symbols still need ${data.required_bars} final daily candles`
+              : `All ${data.member_count} symbols have the history this scan needs`}
+        </span>
+        {data.status === "unavailable" ? (
+          <Button asChild size="xs" variant="outline">
+            <Link href="/alerts/universes">Open universes</Link>
+          </Button>
+        ) : null}
+        {missing > 0 ? (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={warm.isPending}
+            onClick={() =>
+              warm.mutate(undefined, {
+                onSuccess: (result) =>
+                  onNotice(
+                    `Fetched ${result.warmed} symbol(s); ${result.fresh} already had history` +
+                      (result.unavailable ? `, ${result.unavailable} unavailable` : "") +
+                      (result.skipped ? `, ${result.skipped} left for a follow-up call` : "") +
+                      ` (${result.duration_s.toFixed(1)}s).`,
+                  ),
+              })
+            }
+          >
+            {warm.isPending ? "Fetching…" : "Fetch candle history"}
+          </Button>
+        ) : null}
+      </div>
+      {warm.error ? (
+        <p role="alert" className="mt-2 text-xs text-loss">{alertsErrorMessage(warm.error, "Candle fetching failed")}</p>
+      ) : null}
+      {notice ? <p role="status" className="mt-2 text-xs text-muted-foreground">{notice}</p> : null}
+      {data.note ? <p className="mt-1 text-xs text-muted-foreground">{data.note}</p> : null}
+    </section>
+  );
+}
+
+/** A saved screener: the latest matches first, then candle data, earlier runs and what its alerts remember. */
 export function ScreenerPage({
   workflowId,
   scope,
@@ -264,7 +508,12 @@ export function ScreenerPage({
   // returns the original run); the key is replaced only after a run is accepted,
   // so the NEXT deliberate run is a new intent.
   const [runKey, setRunKey] = useState(() => newIdempotencyKey("screener-run"));
+  // Kept here because the candle section moves below the matches once its data is ready.
   const [candleNotice, setCandleNotice] = useState<string | null>(null);
+  // The earlier run being looked at. Null follows the latest run as new ones arrive.
+  const [earlier, setEarlier] = useState<AlertsScreenerRun | null>(null);
+  const [tab, setTab] = useState<"runs" | "baselines">("runs");
+  const resultHeading = useRef<HTMLHeadingElement>(null);
 
   const startRun = () => {
     if (trigger.isPending) return;
@@ -274,13 +523,12 @@ export function ScreenerPage({
         // intent, so the key is replaced only once this one is settled.
         setRunKey(newIdempotencyKey("screener-run"));
         if (result?.status !== "already_finalized") {
+          setEarlier(null);
           void dataStatus.refetch();
         }
       },
     });
   };
-  const [selectedRun, setSelectedRun] = useState<string | null>(null);
-  const [tab, setTab] = useState<"runs" | "baselines">("runs");
 
   if (workflowQuery.isLoading) return <Skeleton className="h-96 w-full rounded-xl" />;
 
@@ -300,11 +548,30 @@ export function ScreenerPage({
   }
 
   const workflow = workflowQuery.data;
-  const runs = runsQuery.data?.runs ?? [];
+  const runs = newestFirst(runsQuery.data?.runs ?? []);
   const runsNote = runsQuery.data?.note;
+  const latest = runs[0];
+  // The list holds recent runs only, so a run being looked at stays open even after it drops off.
+  const shown = earlier ? (runs.find((run) => run.run_id === earlier.run_id) ?? earlier) : latest;
+  const lastComplete = latest && latest.status !== "complete" ? runs.find((run) => run.status === "complete") : undefined;
+
+  function show(run: AlertsScreenerRun) {
+    // Render first, so the heading that takes focus already names the chosen run.
+    flushSync(() => setEarlier(run.run_id === latest?.run_id ? null : run));
+    resultHeading.current?.focus();
+  }
+
+  const retryRuns = (
+    <Button size="xs" variant="outline" disabled={runsQuery.isFetching} onClick={() => void runsQuery.refetch()}>
+      Try again
+    </Button>
+  );
+  const candles = <CandleData dataStatus={dataStatus} warm={warm} notice={candleNotice} onNotice={setCandleNotice} />;
+  // Missing candles limit the next scan, so they show before a list that can be long.
+  const candlesFirst = Boolean(dataStatus.error) || (dataStatus.data != null && dataStatus.data.status !== "complete");
 
   return (
-    <div className="flex flex-col gap-6 pb-8">
+    <div className="flex flex-col gap-5 pb-8">
       <div>
         <AlertsPageHeader
           backHref="/alerts"
@@ -314,116 +581,85 @@ export function ScreenerPage({
             { label: workflow.name },
           ]}
         />
-        <SectionLabel eyebrow="Screener" />
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">screener</Badge>
-          <span className="text-xs text-muted-foreground">
-            {workflow.instrument_summary ?? "no coverage"}
-          </span>
-          <Button asChild size="xs" variant="outline">
-            <Link href={`/alerts/${workflowId}`}>Open definition</Link>
-          </Button>
-          <Button asChild size="xs" variant="outline">
-            <Link href={`/alerts/screeners/${workflowId}/edit`}>Edit screener</Link>
-          </Button>
+        <div className="mt-3 flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-xl font-semibold tracking-tight break-words">{workflow.name}</h1>
+            <p className="mt-0.5 text-xs text-muted-foreground">{workflow.instrument_summary ?? "no coverage"}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" disabled={trigger.isPending} onClick={startRun}>
+              <PlayIcon className="size-4" aria-hidden />
+              {trigger.isPending ? "Starting…" : "Run now"}
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link href={`/alerts/screeners/${workflowId}/edit`}>Edit screener</Link>
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link href={`/alerts/${workflowId}`}>Open definition</Link>
+            </Button>
+          </div>
         </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-3">
-        <Button
-          size="sm"
-          disabled={trigger.isPending}
-          onClick={startRun}
-        >
-          <PlayIcon className="size-4" aria-hidden />
-          {trigger.isPending ? "Starting…" : "Run now"}
-        </Button>
         {trigger.error ? (
-          <span className="text-xs text-rose-300">
-            {alertsErrorMessage(trigger.error, "Manual run failed")}
-          </span>
+          <p role="alert" className="mt-2 text-sm text-loss">{alertsErrorMessage(trigger.error, "Manual run failed")}</p>
         ) : null}
         {/* A repeated idempotency key returns the existing run instead of
             executing a second scan; say so rather than looking like nothing
             happened. */}
         {trigger.data?.status === "already_finalized" ? (
-          <span className="text-xs text-amber-300">
+          <p role="status" className="mt-2 text-sm text-warn">
             This run already exists for that request; no second scan was started.
-          </span>
+          </p>
         ) : null}
         {trigger.data?.status && trigger.data.status !== "already_finalized" ? (
-          <span className="text-xs text-muted-foreground">
+          <p role="status" className="mt-2 text-xs text-muted-foreground">
             Run {trigger.data.run_id ? trigger.data.run_id.slice(0, 8) : ""} accepted (
             {plainWord(trigger.data.status)}).
-          </span>
+          </p>
         ) : null}
       </div>
 
-      {/* Candle availability: the difference between "no candles yet" and "no
-          matches" has to be visible BEFORE a run, not inferred from an empty
-          result. */}
-      {dataStatus.data?.warming_supported ? (
-        <Panel tone={dataStatus.data.status === "complete" ? "subtle" : "default"}>
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="text-sm font-medium">Candle data</span>
-            <StatusBadge
-              tone={
-                dataStatus.data.status === "complete"
-                  ? "positive"
-                  : dataStatus.data.status === "warming"
-                    ? "warning"
-                    : "neutral"
-              }
-            >
-              {dataStatus.data.status === "complete"
-                ? "ready"
-                : dataStatus.data.status === "warming"
-                  ? "warming"
-                  : "unavailable"}
-            </StatusBadge>
-            {/* Zero members is NOT "ready": the universe has not been resolved
-                (or resolved to nothing), and a scan over it cannot rank. */}
-            <span className="text-xs text-muted-foreground">
-              {!dataStatus.data.member_count
-                ? "This universe has no resolved members yet"
-                : (dataStatus.data.members_needing_candles ?? 0) > 0
-                  ? `${dataStatus.data.members_needing_candles} of ${dataStatus.data.member_count} symbols still need ${dataStatus.data.required_bars} final daily candles`
-                  : `All ${dataStatus.data.member_count} symbols have the history this scan needs`}
-            </span>
-            {dataStatus.data.status === "unavailable" ? (
-              <Button asChild size="xs" variant="outline">
-                <Link href="/alerts/universes">Open universes</Link>
-              </Button>
-            ) : null}
-            {(dataStatus.data.members_needing_candles ?? 0) > 0 ? (
-              <Button size="xs" variant="outline" disabled={warm.isPending} onClick={() => warm.mutate(undefined, {
-                onSuccess: (result: { warmed: number; fresh: number; unavailable: number; skipped: number; duration_s: number }) =>
-                  setCandleNotice(
-                    `Fetched ${result.warmed} symbol(s); ${result.fresh} already had history` +
-                      (result.unavailable ? `, ${result.unavailable} unavailable` : "") +
-                      (result.skipped ? `, ${result.skipped} left for a follow-up call` : "") +
-                      ` (${result.duration_s.toFixed(1)}s).`,
-                  ),
-              })}>
-                {warm.isPending ? "Fetching…" : "Fetch candle history"}
-              </Button>
-            ) : null}
-          </div>
-          {warm.error ? (
-            <p className="mt-2 text-xs text-rose-300">
-              {alertsErrorMessage(warm.error, "Candle fetching failed")}
-            </p>
+      {candlesFirst ? candles : null}
+
+      {runsQuery.isLoading ? (
+        <Skeleton className="h-40 w-full rounded-md" />
+      ) : !runsQuery.data ? (
+        // A failed run fetch is not "no runs". Show the failure.
+        <Alert variant="destructive">
+          <AlertCircleIcon />
+          <AlertTitle>Could not load runs</AlertTitle>
+          <AlertDescription>
+            {alertsErrorMessage(runsQuery.error, "The run history request failed.")}
+            {retryRuns}
+          </AlertDescription>
+        </Alert>
+      ) : (
+        <>
+          {runsQuery.error ? (
+            <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-warn">
+              Could not check for newer runs. This may not be the latest result.
+              {retryRuns}
+            </div>
           ) : null}
-          {candleNotice ? <p className="mt-2 text-xs text-muted-foreground">{candleNotice}</p> : null}
-          {dataStatus.data.note ? (
-            <p className="mt-1 text-xs text-muted-foreground">{dataStatus.data.note}</p>
-          ) : null}
-        </Panel>
-      ) : null}
+          {latest && shown ? (
+            <RunResult
+              run={shown}
+              latest={latest}
+              lastComplete={lastComplete}
+              scope={scope}
+              headingRef={resultHeading}
+              onShow={show}
+            />
+          ) : (
+            <p className="border-y py-4 text-sm">This screener has not run yet. Use Run now to look for matches.</p>
+          )}
+        </>
+      )}
+
+      {candlesFirst ? null : candles}
 
       <div role="tablist" aria-label="Screener sections" className="flex flex-wrap gap-2">
         {([
-          ["runs", "Runs"],
+          ["runs", "Run history"],
           ["baselines", "Attachment baselines"],
         ] as const).map(([value, label]) => (
           <button
@@ -444,81 +680,14 @@ export function ScreenerPage({
       </div>
 
       {tab === "runs" ? (
-        <div className="flex flex-col gap-4">
-          {runsQuery.isLoading ? (
-            <Skeleton className="h-40 w-full rounded-xl" />
-          ) : runsQuery.error ? (
-            // A failed run fetch is not "no runs". Show the failure.
-            <Alert variant="destructive">
-              <AlertCircleIcon />
-              <AlertTitle>Could not load runs</AlertTitle>
-              <AlertDescription>
-                {alertsErrorMessage(runsQuery.error, "The run history request failed.")}
-              </AlertDescription>
-            </Alert>
-          ) : runs.length === 0 ? (
+        <div className="flex flex-col gap-3">
+          {latest && shown ? (
+            <RunHistory runs={runs} latestId={latest.run_id} shownId={shown.run_id} onShow={show} />
+          ) : runsQuery.data ? (
             <p className="text-sm text-muted-foreground">No runs recorded yet.</p>
-          ) : (
-            <div className="rounded-xl border border-border/70 bg-card/60">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Status</TableHead>
-                    <TableHead>Created</TableHead>
-                    <TableHead>Completed</TableHead>
-                    <TableHead>Triggered by</TableHead>
-                    <TableHead>What happened</TableHead>
-                    <TableHead />
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {runs.map((run) => {
-                    const id = run.run_id;
-                    return (
-                      <TableRow key={id}>
-                        <TableCell>
-                          <StatusBadge tone={runStatusTone(run.status)}>{plainWord(run.status)}</StatusBadge>
-                        </TableCell>
-                        <TableCell className="text-sm text-muted-foreground">
-                          {formatTimestamp(run.created_at ?? null) ?? "—"}
-                        </TableCell>
-                        <TableCell className="text-sm text-muted-foreground">
-                          {run.status === "running"
-                            ? "running…"
-                            : formatTimestamp(run.completed_at ?? null) ?? "—"}
-                        </TableCell>
-                        <TableCell className="text-sm text-muted-foreground">
-                          {run.triggered_by ?? "—"}
-                        </TableCell>
-                        <TableCell className="max-w-[26rem] text-xs text-muted-foreground">
-                          {/* What happened, in words: a zero-evaluated run caused by
-                              missing candle data must not read like "no matches". */}
-                          {readScreenerRun(run).summary}
-                        </TableCell>
-                        <TableCell>
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            aria-expanded={selectedRun === id}
-                            onClick={() => setSelectedRun(selectedRun === id ? null : id)}
-                          >
-                            {selectedRun === id ? "Hide" : "Members"}
-                          </Button>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </div>
-          )}
-
-          {/* The runs-level caveat the server sends, shown on the list rather
-              than only inside an expanded member panel. */}
+          ) : null}
+          {/* The runs-level caveat the server sends. */}
           {runsNote ? <p className="text-xs text-muted-foreground">{runsNote}</p> : null}
-
-          {selectedRun ? <RunMembers runId={selectedRun} scope={scope} /> : null}
-
           {/* Read from capabilities, not hard-coded: ties are broken by the
               server's ranker, so the UI must report what it actually does. */}
           <p className="text-xs text-muted-foreground">

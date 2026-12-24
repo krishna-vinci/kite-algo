@@ -1,6 +1,7 @@
 """Opt in with SESSION_DECISION_PG_TEST=1. Uses a unique disposable database."""
 
 import os
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -92,6 +93,7 @@ async def test_exact_run_never_inherits_or_guesses(client, monkeypatch):
             decide(db, 1003, "noop")
         body = (await http.get(READ)).json()
         assert body["decision"]["outcome"] == body["daily"]["status"] == "hold"
+        assert body["nifty_after"] is None  # Only a picked decision reads prices.
         assert body["execution"]["status"] == "not_applicable"
 
         with factory.begin() as db:
@@ -166,6 +168,9 @@ async def test_exact_run_never_inherits_or_guesses(client, monkeypatch):
         older = (await http.get(READ + "&evaluation_id=e1003")).json()
         assert older["decision"]["outcome"] == "hold"
         assert older["execution"]["steps"] == []
+        assert older["nifty_after"]["benchmark"] == "NIFTY 50"
+        proposed = (await http.get(READ + "&evaluation_id=e1004")).json()
+        assert proposed["nifty_after"] is None
 
         for query in ("&job_id=missing", "&job_id=job&version_id=v2", "&evaluation_id=x"):
             assert (await http.get(READ + query)).status_code == 404
@@ -204,6 +209,50 @@ async def test_exact_run_never_inherits_or_guesses(client, monkeypatch):
         app.dependency_overrides[router.active] = lambda: "owner"
         monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:other")
         assert (await http.get(READ)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_nifty_after_reads_only_finished_index_minutes(client):
+    from backend.assistant import strategy_context
+
+    _, factory, _ = client
+    decided = datetime.fromisoformat("2026-12-21T10:00:20+05:30")
+    with factory() as db:
+        # Temporary tables hide any real ones here and vanish with the transaction.
+        db.execute(
+            text("""
+            CREATE TEMP TABLE exchange_calendar_sessions (exchange text, segment text,
+                session_date date, calendar_version text, verified boolean,
+                opens_at time, closes_at time) ON COMMIT DROP;
+            CREATE TEMP TABLE exchange_calendar_source_documents (exchange text, segment text,
+                calendar_version text, imported_at timestamptz) ON COMMIT DROP;
+            CREATE TEMP TABLE kite_indices (instrument_token bigint, exchange text,
+                tradingsymbol text) ON COMMIT DROP;
+            CREATE TEMP TABLE historical_candles (instrument_token bigint, interval text,
+                ts timestamptz, close numeric, updated_at timestamptz) ON COMMIT DROP;
+            INSERT INTO exchange_calendar_source_documents
+                VALUES ('NSE','CM','v1','2026-12-01 00:00+05:30');
+            INSERT INTO exchange_calendar_sessions
+                VALUES ('NSE','CM','2026-12-21','v1',true,'09:15','15:30');
+            INSERT INTO kite_indices VALUES (1,'NSE','NIFTY 50'),(2,'NSE','NIFTY BANK');
+            INSERT INTO historical_candles VALUES
+                (1,'minute','2026-12-21 09:59+05:30',1,'2026-12-21 10:00:02+05:30'),
+                (1,'minute','2026-12-21 10:00+05:30',25000,'2026-12-21 10:01:02+05:30'),
+                (2,'minute','2026-12-21 10:00+05:30',2,'2026-12-21 10:01:02+05:30'),
+                (1,'day','2026-12-21 10:15+05:30',3,'2026-12-21 15:31:00+05:30'),
+                (1,'minute','2026-12-21 10:15+05:30',25050,'2026-12-21 10:16:02+05:30'),
+                (1,'minute','2026-12-21 11:00+05:30',25100,'2026-12-21 11:00:30+05:30')
+        """)
+        )
+        move = strategy_context._nifty_after(db, decided, decided + timedelta(hours=2))
+    assert move["message"] is None
+    assert move["start"]["level"] == 25000
+    assert move["start"]["at"] == decided + timedelta(seconds=40)
+    # The 11:00 bar was last written before its minute ended, so it does not count.
+    assert [(p["status"], p["level"], p["change_pct"]) for p in move["points"]] == [
+        ("ready", 25050, 0.2),
+        ("missing", None, None),
+    ]
 
 
 @pytest.mark.asyncio

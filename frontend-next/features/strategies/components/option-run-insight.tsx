@@ -49,9 +49,45 @@ function premiumText(holdings: StrategyHolding[]): string {
   return `${opened}; ${closing}. That is ${signedRupees(kept)}${share}, at the live prices above.`;
 }
 
-function ChangeText({ change, now }: Readonly<{ change: OptionRunChange; now: Date }>) {
+/** The latest theta (rupees per calendar day) held constant over the recorded time. Null when any part of that is not known. */
+function timeDecay(change: OptionRunChange, greeks: OptionRunGreeks): { amount: number; span: string } | null {
+  const days = (Date.parse(change.to_at ?? "") - Date.parse(change.from_at ?? "")) / 86_400_000;
+  if (!greeks.available || greeks.theta == null || !Number.isFinite(greeks.theta) || !(days > 0)) return null;
+  const minutes = Math.round(days * 1440);
+  const hours = Math.floor(minutes / 60);
+  return { amount: greeks.theta * days, span: [hours ? `${hours} hr` : "", minutes % 60 || !hours ? `${minutes % 60} min` : ""].filter(Boolean).join(" ") };
+}
+
+/** The recorded change in up to three estimated parts that add up to it. Only for an estimate the server vouches for. */
+function Split({ estimate, decay, vega }: Readonly<{ estimate: NonNullable<OptionRunChange["estimate"]>; decay: { amount: number; span: string }; vega: number | null }>) {
+  const parts: [string, number][] = [
+    ["Underlying's move, estimated", estimate.underlying],
+    [`Time decay over ${decay.span}, estimated`, decay.amount],
+    ["Not explained", estimate.remainder - decay.amount],
+  ];
+  return (
+    <>
+      <dl className="divide-y border-y">
+        {parts.map(([name, value]) => (
+          <div key={name} className="flex justify-between gap-3 py-1">
+            <dt className="text-muted-foreground">{name}</dt>
+            <dd className="shrink-0 tabular-nums">{rate(value)}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="text-xs text-muted-foreground">
+        Time decay assumes the latest theta stayed constant. It is not theta actually earned. The part not explained can be volatility, spreads, changing Greeks and estimate error together.
+        {vega != null && Number.isFinite(vega) ? ` For scale, volatility up 1 point would be about ${rate(vega)} at the latest vega. How far volatility moved was not recorded, so its share is not known.` : ""}
+      </p>
+    </>
+  );
+}
+
+function ChangeText({ change, greeks, now }: Readonly<{ change: OptionRunChange; greeks: OptionRunGreeks; now: Date }>) {
   if (!change.available) return <p>{NO_CHANGE[change.reason] ?? "The recorded P&L could not be read."}</p>;
-  const { estimate, index_change: move } = change;
+  const { index_change: move } = change;
+  const estimate = change.stale ? null : change.estimate;
+  const decay = estimate ? timeDecay(change, greeks) : null;
   return (
     <>
       <p>
@@ -59,11 +95,13 @@ function ChangeText({ change, now }: Readonly<{ change: OptionRunChange; now: Da
         {move == null ? "." : `, while the underlying moved ${move > 0 ? "+" : move < 0 ? "−" : ""}${Math.abs(move).toLocaleString("en-IN")} points.`}
       </p>
       {change.stale ? <p className="text-xs font-medium text-warn">Not current · this is the last recorded P&amp;L</p> : null}
-      <p className="text-muted-foreground">
-        {estimate
-          ? `The underlying's move explains about ${signedRupees(estimate.underlying)}. The other ${signedRupees(estimate.remainder)} is time decay, volatility, spreads and estimate error together. The records cannot split them.`
-          : `The cause cannot be estimated: ${NO_ESTIMATE[change.estimate_reason] ?? "the records are incomplete"}.`}
-      </p>
+      {estimate && decay ? <Split estimate={estimate} decay={decay} vega={greeks.vega} /> : (
+        <p className="text-muted-foreground">
+          {estimate
+            ? `The underlying's move explains about ${signedRupees(estimate.underlying)}. The other ${signedRupees(estimate.remainder)} is time decay, volatility, spreads and estimate error together. The records cannot split them.`
+            : `The cause cannot be estimated: ${NO_ESTIMATE[change.estimate_reason || (change.stale ? "mark_stale" : "")] ?? "the records are incomplete"}.`}
+        </p>
+      )}
     </>
   );
 }
@@ -125,7 +163,7 @@ function InsightBody({ row, runId, scope }: Readonly<{ row: StrategyRowV2; runId
           <>
             <section aria-label="Recent change" className="flex flex-col gap-1">
               <h3 className="font-medium">Recent change</h3>
-              <ChangeText change={data.change} now={readAt} />
+              <ChangeText change={data.change} greeks={data.greeks} now={readAt} />
             </section>
             <section aria-label="Exposure" className="flex flex-col gap-2">
               <h3 className="font-medium">Exposure when read</h3>

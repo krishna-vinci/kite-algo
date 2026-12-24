@@ -10,7 +10,6 @@ import { RunHistory } from "@/features/ideas/components/setup-runs";
 import { useSetup } from "@/features/ideas/hooks/use-ideas";
 import { ModeChip } from "@/components/shared/mode-chip";
 import { LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
-import { UrlTabs, type UrlTab } from "@/components/shared/url-tabs";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -41,9 +40,10 @@ import { StrategyAssistant } from "@/features/strategies/components/strategy-ass
 import { OptionsOverview } from "@/features/strategies/components/options-overview";
 import { DecisionJournal } from "@/features/strategies/components/decision-journal";
 import { StrategyDetailHeader } from "@/features/strategies/components/strategy-detail-header";
-import { StrategyOverviewTab } from "@/features/strategies/components/strategy-overview-tab";
+import { StrategyOverviewTab, StrategyTrades } from "@/features/strategies/components/strategy-overview-tab";
 import { StatusLabel } from "@/features/strategies/components/strategy-row";
 import { StrategyReports } from "@/features/strategies/components/strategy-reports";
+import { StrategySectionLink, StrategyTabs, type StrategyTab } from "@/features/strategies/components/strategy-tabs";
 import { TimelineFeed } from "@/features/strategies/components/timeline-feed";
 import { PerformancePanel } from "@/features/journal/components/performance-panel";
 import {
@@ -62,6 +62,7 @@ import { useStrategyTimeline } from "@/features/strategies/hooks/use-strategy-ti
 import { hostedErrorMessage, jobStatusLabel, jobStatusTone } from "@/features/strategies/lib/format";
 import { executionModeLabel, hostedScopeOf, hostedTargets, LIVE_MODE, type HostedScope } from "@/features/strategies/lib/modes";
 import { ACTIVE_RUN, needsStatus, strategyStatus } from "@/features/strategies/lib/overview";
+import { eventTimeLabel } from "@/features/strategies/lib/timeline";
 import { dayAndTime, sentenceCase } from "@/lib/format";
 import type { HostedJobSummary, HostedStrategy, HostedVersion } from "@/lib/hosted-strategies/types";
 import { useNow, useStrategiesOverview } from "@/lib/owner/queries";
@@ -287,6 +288,28 @@ function OnOff({ strategy }: Readonly<{ strategy: HostedStrategy }>) {
   );
 }
 
+/** The newest event in one line. The full feed is the Timeline. */
+function LastEvent({ timeline }: Readonly<{ timeline: ReturnType<typeof useStrategyTimeline> }>) {
+  const now = useNow();
+  const event = timeline.events[0];
+  return (
+    <section aria-label="Last event" className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-y py-3">
+      <h2 className="text-muted-foreground">Last event</h2>
+      {event ? (
+        <p className="min-w-0 break-words">
+          <time dateTime={event.at} className="mr-2 text-muted-foreground tabular-nums">{eventTimeLabel(event.at, now)}</time>
+          <span className={event.tone === "warn" ? "font-medium text-warn" : undefined}>{event.text}</span>
+        </p>
+      ) : (
+        <p>{timeline.isLoading ? "Loading" : timeline.isError ? "Could not be loaded" : "Nothing has happened yet"}</p>
+      )}
+      <StrategySectionLink section="activity" replace className="underline underline-offset-4 sm:ml-auto">
+        Open timeline
+      </StrategySectionLink>
+    </section>
+  );
+}
+
 export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: string }>) {
   const now = useNow();
   const search = useSearchParams();
@@ -326,7 +349,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const rowBook = rowMode ? executionModeLabel(rowMode) : null;
   const overviewNote = rowElsewhere ? (
     <p role="status" className="text-sm text-muted-foreground" data-testid="overview-book-note">
-      Positions and figures are for <span className="font-medium text-foreground">{rowBook}</span>. History below is {executionModeLabel(scope)}.
+      Positions and figures are for <span className="font-medium text-foreground">{rowBook}</span>. Performance and strategy reports are for {executionModeLabel(scope)}.
     </p>
   ) : null;
   const realOrders = targets.realOrders || hostedScopeOf(rowMode) === "live";
@@ -361,31 +384,40 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     <RunNow strategy={strategy} versions={versions} jobs={jobs} />
   );
 
-  const history = (
-    <RunHistory strategyId={strategyId} environment={scope} />
-  );
-  const tabs: UrlTab[] = [
-    {
+  const position =
+    live && live.type === "options_trade" && live.holdings.length > 0 ? (
+      <>
+        <OptionsOverview row={live} onEdit={() => setEditing(true)} />
+        <DecisionJournal strategyId={strategyId} mode={live.mode} revision={live.option_run_id ?? ""} />
+      </>
+    ) : row ? (
+      <StrategyOverviewTab strategy={row} />
+    ) : null;
+  const overviewTab: StrategyTab = {
+    label: "Overview",
+    sections: [{
       value: "overview",
       label: "Overview",
       content:
-        live && live.type === "options_trade" && live.holdings.length > 0 ? (
+        position ? (
           <div className="flex flex-col gap-6">
             {overviewNote}
-            <OptionsOverview row={live} onEdit={() => setEditing(true)} />
-            <DecisionJournal strategyId={strategyId} mode={live.mode} revision={live.option_run_id ?? ""} />
-            <StrategyReports strategyId={strategyId} mode={scope} />
-            {history}
-          </div>
-        ) : row ? (
-          <div className="flex flex-col gap-8">
-            {overviewNote}
-            <StrategyOverviewTab strategy={row} />
-            <StrategyReports strategyId={strategyId} mode={scope} />
-            <Section title="Latest" action={<Link href="?tab=activity" replace scroll={false} className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">All events</Link>}>
-              <TimelineFeed events={timeline.events} loading={timeline.isLoading} error={timeline.isError} onRetry={timeline.refetch} limit={3} />
-            </Section>
-            {history}
+            {position}
+            <LastEvent timeline={timeline} />
+            {/* Without live figures the header already offers these controls. */}
+            {live ? (
+              <Section title="Stop or close" note={`for ${executionModeLabel(scope)}`}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <FlattenControl strategyId={strategyId} strategyName={strategy.name} environment={scope} />
+                  <CancelPendingWorkControl strategyId={strategyId} environment={scope} />
+                  {usesOptions ? (
+                    <Button size="sm" variant="ghost" asChild>
+                      <StrategySectionLink section="advanced" replace>Option positions and repairs</StrategySectionLink>
+                    </Button>
+                  ) : null}
+                </div>
+              </Section>
+            ) : null}
           </div>
         ) : overview.isLoading ? (
           <Surface>
@@ -396,19 +428,11 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
             <LoadError what="what it holds" onRetry={() => void overview.refetch()} />
           </Surface>
         ),
-    },
-    {
-      value: "setup",
-      label: "Setup",
-      content: <HostedSetupGuide strategy={strategy} versions={versions} jobs={jobs}
-        optionRuns={setupOptionRuns} optionRunsScope={scope} history={history} />,
-    },
-    {
-      value: "performance",
-      label: "Performance",
-      content: <PerformancePanel key={scope} strategyId={strategyId} mode={scope} />,
-    },
-    {
+    }],
+  };
+  const timelineTab: StrategyTab = {
+    label: "Timeline",
+    sections: [{
       value: "activity",
       label: "Timeline",
       content: (
@@ -438,8 +462,32 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           <Section title="Trades it asked for" action={<CancelPendingWorkControl strategyId={strategyId} environment={scope} />}>
             <HostedExecutionRequestsPanel strategyId={strategyId} />
           </Section>
+          {row ? <StrategyTrades strategy={row} /> : null}
+          <StrategyReports strategyId={strategyId} mode={scope} />
         </div>
       ),
+    }],
+  };
+  const performanceTab: StrategyTab = {
+    label: "Performance",
+    sections: [{
+      value: "performance",
+      label: "Performance",
+      content: (
+        <div className="flex flex-col gap-8">
+          <PerformancePanel key={scope} strategyId={strategyId} mode={scope} />
+          <RunHistory strategyId={strategyId} environment={scope} />
+        </div>
+      ),
+    }],
+  };
+  const manageTab: StrategyTab = {
+    label: "Manage",
+    sections: [{
+      value: "setup",
+      label: "Checklist",
+      content: <HostedSetupGuide strategy={strategy} versions={versions} jobs={jobs}
+        optionRuns={setupOptionRuns} optionRunsScope={scope} />,
     },
     {
       value: "schedule",
@@ -460,7 +508,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     },
     {
       value: "advanced",
-      label: "Advanced",
+      label: "Controls and code",
       content: (
         <div className="flex flex-col gap-8">
           <Section title="Close everything it holds" note="step by step, with progress">
@@ -481,8 +529,8 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           )}
         </div>
       ),
-    },
-  ];
+    }],
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -562,7 +610,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
         <ManualInterventionPanel key={interventionRunId} strategyId={strategyId} optionRunId={interventionRunId} deepLink />
       ) : null}
       <StrategyAssistant initiallyOpen={search.get("ask") === "1"} strategyId={strategyId} mode={scope} jobs={jobs} />
-      <UrlTabs tabs={tabs} label="Strategy" />
+      <StrategyTabs tabs={[overviewTab, timelineTab, performanceTab, manageTab]} />
       <ExitNowDialog
         row={exiting && live ? live : null}
         book={rowElsewhere ? (rowBook ?? undefined) : undefined}

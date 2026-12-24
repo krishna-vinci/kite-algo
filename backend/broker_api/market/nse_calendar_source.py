@@ -11,11 +11,14 @@ import csv
 import hashlib
 import io
 import json
+import logging
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 from zoneinfo import ZoneInfo
 
 import requests
+from lxml import etree
 
 from backend.broker_api.market.exchange_calendar import (
     CSV_SCHEMA_VERSION,
@@ -32,6 +35,16 @@ NSE_CALENDAR_ACTOR = "system:calendar_refresh"
 NSE_HOLIDAY_WARMUP_URL = "https://www.nseindia.com/resources/exchange-communication-holidays"
 NSE_HOLIDAY_API_URL = "https://www.nseindia.com/api/holiday-master?type=trading"
 NSE_TIMEOUT_SECONDS = 20
+ZERODHA_HOLIDAY_RSS = "https://zerodha.com/marketintel/holiday-calendar/?format=xml"
+NSE_CM_2027_CIRCULAR = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf"
+
+# CMTR/78111 (22 Dec 2026), weekdays only. Muhurat hours require a verified SPECIAL row.
+_CM_2027 = {date(2027, month, day) for month, day in (
+    (1, 26), (3, 10), (3, 22), (3, 26), (4, 14), (4, 15), (4, 19), (5, 17), (6, 16), (10, 29),
+)}
+# The RSS has no exchange or settlement tags. These three are settlement-only
+# on Zerodha's holiday page. Any other weekday difference needs review.
+_SETTLEMENT_2027 = {date(2027, 2, 19), date(2027, 4, 1), date(2027, 4, 7)}
 
 ACCEPTED_TRADING_DATE_FORMATS = ("%d-%b-%Y", "%d-%b-%y", "%d %B, %Y", "%Y-%m-%d")
 
@@ -68,6 +81,38 @@ class NseCalendarSourceClient:
         if not raw:
             raise NseCalendarSourceError("official NSE holiday endpoint returned an empty response")
         return raw
+
+    def fetch_zerodha(self) -> bytes:
+        """Use only the public holiday feed, without the NSE session or any broker credentials."""
+        with requests.get(ZERODHA_HOLIDAY_RSS, timeout=self.timeout, stream=True) as response:
+            response.raise_for_status()
+            raw = bytearray()
+            for chunk in response.iter_content(16384):
+                raw.extend(chunk)
+                if len(raw) > 256_000:
+                    raise NseCalendarSourceError("oversized Zerodha holiday feed")
+            return bytes(raw)
+
+
+def parse_zerodha_2027(raw: bytes) -> List[date]:
+    """Cross-check the entire RSS weekday set before expanding any 2027 sessions."""
+    root = etree.fromstring(raw, parser=etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True))
+    if root.tag != "rss" or root.getroottree().docinfo.doctype or "2027" not in (root.findtext("channel/title") or ""):
+        raise NseCalendarSourceError("expected Zerodha's 2027 holiday RSS")
+    days = set()
+    for item in root.findall("channel/item"):
+        stamp = parsedate_to_datetime(item.findtext("pubDate") or "")
+        if stamp.utcoffset() != timedelta(hours=5, minutes=30):
+            raise NseCalendarSourceError("expected IST holiday dates")
+        day = stamp.date()
+        if day.year == 2027 and day.weekday() < 5:
+            if day in days:
+                raise NseCalendarSourceError(f"duplicate Zerodha holiday {day}")
+            days.add(day)
+    trading = days - _SETTLEMENT_2027
+    if trading != _CM_2027:
+        raise NseCalendarSourceError("Zerodha weekdays disagree with NSE CMTR/78111")
+    return sorted(trading)
 
 
 def _parse_trading_date(value: Any) -> date:
@@ -267,6 +312,9 @@ def _record_refresh_success(
 
 
 def _plausible_year(holidays: List[date]) -> bool:
+    # All the 2027 Q3 holidays fall on weekends. Some releases omit those.
+    if _CM_2027.issubset(holidays):
+        return True
     # The holiday master has no release-complete flag. Reject sparse or
     # truncated lists before expanding weekdays into verified open sessions.
     return (
@@ -301,9 +349,27 @@ def synchronize_official_calendar(
         return {"status": "failure", "released": False, "changed": False, "error": message}
 
     official_sha = hashlib.sha256(raw).hexdigest()
-    current = now.astimezone(ZoneInfo("Asia/Kolkata")).year
+    source_reference = NSE_HOLIDAY_API_URL
+    today = now.astimezone(ZoneInfo("Asia/Kolkata")).date()
+    current = today.year
     try:
         published = {year: parse_cm_holidays(payload, year) for year in years}
+        # The NSE API may still serve only this year after the next circular
+        # has been published. RSS rolls forward, so never use a partial past year.
+        if (scheduled and 2027 in published and not _plausible_year(published[2027])
+                and date(2026, 12, 22) <= today <= min(_CM_2027)):
+            try:
+                feed = client.fetch_zerodha()
+                days = parse_zerodha_2027(feed)
+                if any(day.weekday() < 5 and day not in days for day in published[2027]):
+                    raise NseCalendarSourceError("NSE has an additional 2027 weekday closure")
+            except (requests.RequestException, ValueError, OverflowError, NseCalendarSourceError, etree.XMLSyntaxError) as exc:
+                # A rejected future supplement must not stop this year's NSE updates.
+                logging.warning("2027 holiday supplement unavailable: %s", exc)
+            else:
+                published[2027] = days
+                source_reference = f"{NSE_HOLIDAY_API_URL} + {ZERODHA_HOLIDAY_RSS} + {NSE_CM_2027_CIRCULAR}"
+                official_sha = hashlib.sha256(raw + b"\0" + feed).hexdigest()
         if current in published and not published[current]:
             raise NseCalendarSourceError(f"missing current year {current} CM holidays")
         missing = [year for year, days in published.items() if not days]
@@ -376,7 +442,7 @@ def synchronize_official_calendar(
         canonical_csv,
         exchange=EXCHANGE,
         segment=SEGMENT,
-        source_reference=NSE_HOLIDAY_API_URL,
+        source_reference=source_reference,
         official_source_document_sha256=official_sha,
         parser_version=CSV_SCHEMA_VERSION,
         actor=NSE_CALENDAR_ACTOR,

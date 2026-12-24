@@ -354,6 +354,7 @@ def read_ideas(db, owner, ideas, *, detail=False, now=None):
         performance = performance_metrics(trades) if scoped or not setups else None
         row = {
             **idea_view(idea), **_activity(idea, setups), "books": books,
+            "sole_setup_id": setups[0][0]["id"] if scoped and len(setups) == 1 else None,
             "pnl_today": books[0]["pnl_today"] if scoped else None,
             "pnl_total": books[0]["pnl_total"] if scoped else None,
             "win_rate": performance["win_rate"] if scoped else None,

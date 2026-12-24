@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -171,6 +172,103 @@ def test_comparison_flags_every_kind_of_difference():
     )
     assert fields["params.api_key"]["paper"] == "[hidden]"
     assert fields["params.nested.x"]["live"] is None
+
+
+OPEN = datetime(2026, 12, 21, 3, 45, tzinfo=timezone.utc)  # 09:15 IST
+CLOSE = OPEN + timedelta(minutes=375)
+
+
+class Market:
+    """Answers the three reads. `closes` maps minutes after the open to a closing level."""
+
+    def __init__(self, closes=None, tokens=(256265,), session=True):
+        self.closes, self.tokens = closes or {}, tokens
+        self.session = SimpleNamespace(opens_at=OPEN, closes_at=CLOSE) if session else None
+        self.bars = []
+
+    def begin_nested(self):
+        return nullcontext()
+
+    def scalars(self, _):
+        return SimpleNamespace(all=lambda: list(self.tokens))
+
+    def execute(self, query, args):
+        if "exchange_calendar_sessions" in str(query):
+            return SimpleNamespace(first=lambda: self.session)
+        self.bars = args["bars"]
+        stored = {OPEN + timedelta(minutes=m - 1): x for m, x in self.closes.items()}
+        return [(ts, stored[ts]) for ts in self.bars if ts in stored]
+
+
+def after(minutes, seconds=0):
+    return OPEN + timedelta(minutes=minutes, seconds=seconds)
+
+
+@pytest.mark.parametrize(
+    "decided,first",
+    [(after(0), 1), (after(0, 20), 1), (after(45), 45), (after(45, 1), 46)],
+)
+def test_nifty_move_starts_at_the_first_close_not_before_the_decision(decided, first):
+    market = Market({first: 25000, first + 15: 25100, first + 60: 24900})
+    move = sc._nifty_after(market, decided, CLOSE)
+    assert move["start"] == dict(at=after(first), level=25000)
+    assert [(p["at"], p["level"], p["change_pct"]) for p in move["points"]] == [
+        (after(first + 15), 25100, 0.4),
+        (after(first + 60), 24900, -0.4),
+    ]
+    assert market.bars == [after(first + m - 1) for m in (0, 15, 60)]
+
+
+def test_nifty_points_that_cannot_be_measured_say_why():
+    def statuses(market, decided, now):
+        points = sc._nifty_after(market, decided, now)["points"]
+        assert all((p["level"] is None) == (p["status"] != "ready") for p in points)
+        return [p["status"] for p in points]
+
+    full = {m: 25000 for m in range(1, 376)}
+    market = Market(full)
+    assert statuses(market, after(45), after(60)) == ["ready", "pending"]
+    assert market.bars == [after(44), after(59)]  # Nothing unfinished is read.
+    assert statuses(Market(full), after(45), after(59, 59)) == ["pending"] * 2
+    assert statuses(Market(full), after(360), CLOSE) == ["ready", "after_close"]
+    assert statuses(Market(full), after(361), CLOSE) == ["after_close"] * 2
+    assert statuses(Market({45: 25000, 105: 25000}), after(45), CLOSE) == [
+        "missing",
+        "ready",
+    ]
+    flat = sc._nifty_after(Market(full), after(45), CLOSE)["points"]
+    assert [p["change_pct"] for p in flat] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "market,decided,now,message",
+    [
+        (Market(), None, CLOSE, "time is not recorded"),
+        (Market(session=False), after(45), CLOSE, "No verified NSE session"),
+        (Market(), after(-1), CLOSE, "outside NSE market hours"),
+        (Market(), CLOSE, CLOSE, "outside NSE market hours"),
+        (Market(), after(45, 1), after(45, 30), "has not finished"),
+        (Market(tokens=()), after(45), CLOSE, "could not be identified"),
+        (Market(tokens=(1, 2)), after(45), CLOSE, "could not be identified"),
+        # A later price never stands in for the missing first one.
+        (Market({46: 25000, 60: 25100}), after(45), CLOSE, "No NIFTY 50 price"),
+        (Market({45: float("nan"), 60: 25100}), after(45), CLOSE, "No NIFTY 50 price"),
+    ],
+)
+def test_nifty_move_is_refused_without_a_sound_start(market, decided, now, message):
+    move = sc._nifty_after(market, decided, now)
+    assert message in move["message"]
+    assert move["start"] is None and move["points"] == []
+
+
+def test_a_failed_nifty_read_becomes_a_message(monkeypatch):
+    def fail(*_):
+        raise RuntimeError("no table")
+
+    monkeypatch.setattr(sc, "_nifty_after", fail)
+    move = sc._optional_nifty_after(Market(), after(45), CLOSE)
+    assert move["message"] == "NIFTY 50 prices could not be read."
+    assert move["start"] is None and move["points"] == []
 
 
 def test_duties_reject_repeats_and_permissions():

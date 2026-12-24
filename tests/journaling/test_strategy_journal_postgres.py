@@ -661,6 +661,7 @@ def test_idea_rollup_preserves_trade_identity_and_pnl(disposable_db):
         listing = read_ideas(db, OWNER, ideas, now=NOW)[0]
         mixed = read_ideas(db, OWNER, ideas, detail=True, now=NOW)[0]
     assert listing == mixed["idea"]
+    assert listing["sole_setup_id"] is None
     assert listing["pnl_today"] is listing["pnl_total"] is listing["win_rate"] is None
     assert mixed["performance"] is None
     real, practice = listing["books"]
@@ -699,6 +700,9 @@ def test_strategy_idea_routes_merge_and_archive_with_owner_scope(disposable_db):
     assert client.post(path, json={"name": "One", "kind": "code"}).status_code == 409
     seed_strategy(sf, sid="identity", account="kite:A")
     _exec(sf, "UPDATE public.strategies SET idea_id = :idea WHERE id = 'identity'", {"idea": two})
+    by_id = {row["id"]: row for row in client.get(path).json()["items"]}
+    assert by_id[one]["sole_setup_id"] is None
+    assert by_id[two]["sole_setup_id"] == "identity"
     merged = client.post(f"{path}/{one}/merge", json={"source_idea_id": two})
     assert merged.status_code == 200 and merged.json()["setup_count"] == 1
     assert client.get(f"{path}/{two}").json()["idea"]["status"] == "archived"

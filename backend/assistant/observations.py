@@ -81,6 +81,7 @@ def sample(now, snapshot, tokens, symbols, baseline):
                     "iv",
                     "iv_source",
                     "theta",
+                    "vega",
                     "updated_at",
                     "source",
                 )

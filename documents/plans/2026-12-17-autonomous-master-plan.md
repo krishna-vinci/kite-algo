@@ -2388,3 +2388,43 @@ Compared the daily portfolio check with quant-ml-india at 5f1ed7f. Its monthly m
 The earlier unfilled Practice request was rejected and its timed-out job reconciled. Version 2 of the existing NIFTY 500 Momentum & Mean Reversion setup is pinned for 15:01 IST with a verified paper-only grant. The 15 holdings and 94 shares remained intact. Only the exact reviewed Practice sources can transfer the last settled checkpoint. The next scheduled occurrence must confirm the handoff and a later genuine change must confirm automatic execution. No live permissions changed.
 
 The six read-only improvements cover recent decisions, targets versus actual holdings, approval and recovery status, single-run option exposure, local Journal analysis and setup comparisons. They add no service or database migration. See the local release receipt in `_local/fast2312/invest/receipt.md` for verification and limitations.
+
+### 5.86 Strategies and Market usability · 23 December 2026 IST
+
+[Walkthrough, findings and remaining work](2026-12-23-frontend-ux-audit.md). Local frontend changes separate strategy results by mode, show the age of open marks and keep broker daily P&L distinct. The four setup tabs are Overview, Timeline, Performance and Manage. Safety lists failed checks. Journal separates closed results and open marks. Screeners identify the selected run and Portfolio labels position P&L.
+
+204 tests across 19 files, scoped lint, TypeScript and the production build passed. Local browser checks covered 360px and 1366px, with extra dashboard checks at 1600px. The local file list and commands are in `_local/ux2312/receipt.md`. The build still warns about the middleware convention. No release, live orders, grants or schedules changed. This does not advance live qualification.
+
+The schedule preview crosses an uncovered year boundary. NSE/CM returned nine calendar dates for 23–31 December and HTTP 503 with CALENDAR_RANGE_UNCOVERED for 1–6 January 2027. Verify official 2027 coverage before relying on January schedules. Do not infer market sessions from weekdays.
+
+### 5.87 Year-end coverage, Zerodha sources and frontend follow-up · 23 December 2026 IST
+
+[Second pass](2026-12-23-frontend-ux-audit.md). Local changes cover option chain recovery, IST Journal navigation, single-setup links, screener matches, Ask scope and four on-demand Zerodha views. The 2027 NSE cash fallback checks holiday RSS against CMTR/78111. Disposable PostgreSQL covered all 730 dates in 2026–27, the year-end preview, repeated refresh, malformed input and preservation of a special session. Settlement-only dates remain regular trading days.
+
+127 backend and 209 frontend tests passed, plus types, scoped lint with five existing warnings, a production build, four public feed reads and two browser widths. No release or production writes. After a separately approved deployment, check the scheduled refresh and 1–6 January coverage before relying on the preview. Future Muhurat times still need exchange confirmation.
+
+### 5.88 Public evidence in Today and strategy review · 24 December 2026 IST
+
+[Walkthrough](../operations/2026-12-22-ai-workspace.md). Local implementation. Today and Strategy share one optional public card. The setup view matches names in broker notice titles to recorded step symbols locally. Public context stays separate from decision evidence. NIFTY reports supplement the timed calendar with dated events and recent notices. Low-impact-only calendars count as an empty selection. Missing and stale sources are explicitly labelled.
+
+Four existing Pi Opus 5.6 High sessions resumed for implementation and independent review. Initial checks passed 63 Python and 91 frontend tests, lint, TypeScript, an isolated production build, and simulated navigation at 360 and 1366 pixels across modes. Overnight freshness and cache checks continue. No release, operational schedule changes or trading actions.
+
+### 5.89 Local research, Market and Journal follow-through · 24 December 2026 IST
+
+Implementation resumed around 05:04 IST with the four existing Pi Opus 5.6 High sessions. The earlier overnight check sampled feeds only. [User walkthrough](../operations/2026-12-22-ai-workspace.md) and [platform reference](../kite-algo-platform-reference.md) cover the local changes.
+
+- Ask distinguishes elapsed minutes, daily prices and the previous close. A follow-up filters its saved table at the original cutoff. A fresh period runs the base screen and identifies the reset. Screeners compare compatible samples by data time and preserve edits across tabs or incoming drafts.
+- NIFTY reporting distinguishes partial coverage, current constituents and historical contributors. A missing index close keeps the close report pending before 22:00 IST. Market switches no longer mix a new live quote with another index or period. Public notice and session questions are read-only. The verified schedule preview now requests just the four displayed dates.
+- Journal can compare consecutive completed calendar periods with the same mode and strategy. An empty period has no result to compare. The screen highlights unequal weekday counts.
+
+Focused verification passed 439 Python, 324 frontend and 8 PostgreSQL tests, scoped lint, type checking and an isolated Next production build. Browser checks with synthetic prices and a temporary database verified three turns, review before saving, manual confirmation, promotion, reload and separate Practice Journal periods at 360 and 1366 px. Calendar and outage checks used public data or isolated fixtures. The 05:45 public probe still had no parsed 2027 NSE cash dates, while the separate holiday RSS passed the ten-date check. No production coverage was inferred.
+
+Local only. The earlier changes and this pass still require release review and approval. Live execution, permissions, production data and schedules were untouched. No trading qualification follows from research or UI tests.
+
+### 5.90 Combined screens and evidence review · 24 December 2026 IST
+
+The release candidate includes §§5.86–5.89. Supported chat conditions persist into previews, saved screeners and scheduled checks. Up to four filters are applied together to each fresh result. Movement tables can include explicitly requested daily EMA and RSI columns, joined on stock and labelled with their own close. Volatility compares squared one-minute log returns in adjacent windows. A ranking stays a snapshot.
+
+The [walkthrough](../operations/2026-12-22-ai-workspace.md) explains how to inspect refusals and holds with the subsequent NIFTY 50 move. This is a benchmark only. Options review shows changes to signed holdings and estimated time and volatility effects from recorded quotes. Coverage excludes missing evidence. These estimates do not change execution or accounting.
+
+Four existing Opus 5.6 High sessions contributed isolated implementation and review passes. Focused checks passed 615 Python, 594 frontend, 41 option and Journal checks, 3 strategy-context integrations, 5 history/workflow/thread integrations and 2 setup identity integrations. A simulated browser at 360 and 1366 px verified the original cutoff, filtered draft, confirmation, promotion and reload. A scheduled database test changed the prices and proved that a different stock matched on the next run. No live qualification follows. Production before release returned 503 for the NSE cash preview for 1–6 January. See the release verification entry for deployed status.

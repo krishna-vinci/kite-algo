@@ -57,13 +57,59 @@ describe("option run insight", () => {
     cleanup();
 
     open();
-    expect(await screen.findByText(/explains about \+₹300\. The other \+₹550 is time decay, volatility, spreads and estimate error together/)).toBeTruthy();
+    expect(await screen.findByText("Underlying's move, estimated")).toBeTruthy();
     expect(fetchOptionRunInsight).toHaveBeenCalledWith("s1", "r1", "paper", expect.any(AbortSignal));
     expect(screen.getByText(/took in ₹6,500.*20% of the credit captured/)).toBeTruthy();
     expect(screen.getByText(/underlying moved −20 points/)).toBeTruthy();
     expect(screen.getByText("+₹900")).toBeTruthy();
     expect(screen.getByText("Under ₹0.01")).toBeTruthy();
     expect(screen.getByText(/not money earned/)).toBeTruthy();
+  });
+
+  const parts = async () => {
+    const list = (await screen.findByText("Not explained")).closest("dl")!;
+    return [...list.children].map((part) => part.textContent);
+  };
+
+  it("splits the change with constant theta over the recorded time, and blames nothing on volatility alone", async () => {
+    open();
+    // 900 a day for 1 of 24 hours. The three parts add up to the recorded 850.
+    expect(await parts()).toEqual(["Underlying's move, estimated+₹300", "Time decay over 1 hr, estimated+₹37.50", "Not explained+₹512.50"]);
+    expect(screen.getByText(/latest theta stayed constant\. It is not theta actually earned/)).toBeTruthy();
+    expect(screen.getByText(/volatility, spreads, changing Greeks and estimate error together/)).toBeTruthy();
+    expect(screen.getByText(/volatility up 1 point would be about −₹450 .* its share is not known/)).toBeTruthy();
+  });
+
+  it("counts calendar time overnight, keeps a loss from decay and needs no vega", async () => {
+    vi.mocked(fetchOptionRunInsight).mockResolvedValue(insight({
+      change: change({ from_at: "2026-12-20T03:30:00Z" }),
+      greeks: { ...insight().greeks, theta: -960, vega: null },
+    }));
+    open();
+    expect(await parts()).toEqual(["Underlying's move, estimated+₹300", "Time decay over 25 hr 30 min, estimated−₹1,020", "Not explained+₹1,570"]);
+    expect(screen.queryByText(/For scale/)).toBeNull();
+  });
+
+  it.each<[string, Partial<Insight>]>([
+    ["theta is missing", { greeks: { ...insight().greeks, theta: null } }],
+    ["Greeks are too old", { greeks: { ...insight().greeks, available: false, reason: "option_greeks_stale" } }],
+    ["the start time is unknown", { change: change({ from_at: null }) }],
+    ["the times are out of order", { change: change({ from_at: "2026-12-21T06:00:00Z" }) }],
+  ])("keeps the underlying's estimate but no time decay when %s", async (_, over) => {
+    vi.mocked(fetchOptionRunInsight).mockResolvedValue(insight(over));
+    open();
+    expect(await screen.findByText(/explains about \+₹300\. The other \+₹550 is time decay, volatility, spreads and estimate error together/)).toBeTruthy();
+    expect(screen.queryByText(/Time decay over/)).toBeNull();
+  });
+
+  it.each<[string, Partial<OptionRunChange>, string]>([
+    ["the record is old", { stale: true }, "the last recorded P&L is over a minute old"],
+    ["orders filled", { estimate: null, estimate_reason: "fills_in_window" }, "orders filled during this time"],
+  ])("gives no estimate at all when %s", async (_, over, reason) => {
+    vi.mocked(fetchOptionRunInsight).mockResolvedValue(insight({ change: change(over) }));
+    open();
+    expect(await screen.findByText(`The cause cannot be estimated: ${reason}.`)).toBeTruthy();
+    expect(screen.queryByText(/estimated$|explains about|For scale/)).toBeNull();
   });
 
   it("names what is missing instead of showing a zero", async () => {

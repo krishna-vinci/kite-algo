@@ -10,6 +10,14 @@ import { cn } from "@/lib/utils";
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong.");
 
+const SEARCH_FROM = 5; // fewer threads are quicker to read than to search
+
+/** Every word must appear in what the row shows: its name, scope or day. Messages are not loaded, so they are not searched. */
+function matches(t: Thread, query: string): boolean {
+  const text = `${t.title || "Untitled"} ${t.scope} ${istTime(t.updated_at).split(",")[0]}`.toLowerCase();
+  return query.toLowerCase().split(/\s+/).every((word) => text.includes(word));
+}
+
 /** Named, resumable threads beside the conversation. The conversation is the same one the chart panel shows. */
 export function ChatTab() {
   const a = useAssistant();
@@ -19,6 +27,8 @@ export function ChatTab() {
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const searchBox = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
 
   const load = useCallback(async () => {
@@ -65,6 +75,12 @@ export function ChatTab() {
       setListOpen(false);
     });
 
+  const searchable = (threads?.length ?? 0) >= SEARCH_FROM;
+  const query = searchable ? search.trim() : ""; // without a box to clear it, a search must not hide anything
+  const found = threads?.filter((t) => matches(t, query)) ?? [];
+  // A name being edited stays, so searching cannot lose it.
+  const shown = threads?.filter((t) => found.includes(t) || renaming?.id === t.id);
+
   return (
     <div className="grid gap-3 md:grid-cols-[260px_minmax(0,1fr)]">
       <section aria-label="Threads" className="flex min-w-0 flex-col gap-2">
@@ -80,8 +96,28 @@ export function ChatTab() {
           ) : null}
           {threads && threads.length === 0 && !error ? <p className="text-[13px] text-muted-foreground">No saved threads yet. Ask something to start one.</p> : null}
           {!threads && !error ? <p role="status" className="text-[13px] text-muted-foreground">Loading threads…</p> : null}
+          {searchable ? (
+            <>
+              <div className="flex gap-1.5">
+                <input
+                  ref={searchBox}
+                  type="search"
+                  aria-label="Search threads"
+                  placeholder="Name, scope or date"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => e.key === "Escape" && setSearch("")}
+                  className="h-7 min-w-0 flex-1 rounded-md border bg-background px-1.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+                />
+                {search ? <button type="button" aria-label="Clear search" onClick={() => { setSearch(""); searchBox.current?.focus(); }} className={chipButton}>Clear</button> : null}
+              </div>
+              <p role="status" className={query ? "text-xs wrap-anywhere text-muted-foreground" : "sr-only"}>
+                {!query ? "" : found.length ? `${found.length} of ${threads?.length} threads` : `No thread matches “${query}”. Messages are not searched.`}
+              </p>
+            </>
+          ) : null}
           <ul className="flex max-h-72 flex-col gap-1.5 overflow-y-auto md:max-h-[70dvh]">
-            {threads?.map((t) => {
+            {shown?.map((t) => {
               const title = t.title || "Untitled";
               const current = t.id === a.threadId;
               return (

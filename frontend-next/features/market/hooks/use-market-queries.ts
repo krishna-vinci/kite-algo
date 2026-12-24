@@ -11,8 +11,9 @@ import {
   fetchOptionsSnapshot,
   fetchReturns,
   fetchVolatility,
+  fetchZerodha,
 } from "@/features/market/api";
-import type { ChartRange, MarketEnvelope, MarketSource, MoversPeriod } from "@/features/market/types";
+import type { ChartRange, MarketEnvelope, MarketSource, MoversPeriod, ZerodhaFeed } from "@/features/market/types";
 import { indexKey } from "@/features/live/keys";
 import { useLiveOk } from "@/features/live/hooks";
 import { rangeRequest } from "@/features/market/lib/candles";
@@ -159,13 +160,26 @@ export function useGlobalMarkets() {
   );
 }
 
-export function useCalendar() {
+export function useCalendar(enabled = true) {
   return toResult(
     useQuery({
       queryKey: marketKeys.calendar(),
+      enabled,
       queryFn: ({ signal }) => fetchCalendar(signal),
       refetchInterval: 15 * MINUTE,
       staleTime: 5 * MINUTE,
+    }),
+  );
+}
+
+export function useZerodha(feed: ZerodhaFeed | null) {
+  return toResult(
+    useQuery({
+      queryKey: ["market", "zerodha", feed],
+      queryFn: ({ signal }) => fetchZerodha(feed!, signal),
+      enabled: feed !== null,
+      staleTime: 15 * MINUTE,
+      retry: false,
     }),
   );
 }

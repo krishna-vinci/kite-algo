@@ -7,10 +7,11 @@ import type { Portfolio } from "@/lib/owner/types";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
 vi.mock("@/lib/owner/api", () => ({ fetchPortfolio: vi.fn() }));
+let search = "";
 vi.mock("next/navigation", () => ({
   usePathname: () => "/portfolio",
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams(search),
 }));
 
 function portfolio(overrides: Partial<Portfolio> = {}): Portfolio {
@@ -35,6 +36,7 @@ describe("Portfolio page", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-20T08:00:00Z"));
     vi.clearAllMocks();
+    search = "";
   });
   afterEach(() => vi.useRealTimers());
 
@@ -60,6 +62,20 @@ describe("Portfolio page", () => {
     vi.mocked(fetchPortfolio).mockResolvedValue(portfolio({ as_of: "not a time", stale: true }));
     renderWithQueryClient(<PortfolioPage />);
     expect(await screen.findByText("Showing saved portfolio · Time unknown")).toBeInTheDocument();
+  });
+
+  it("labels a position's result without calling it today's", async () => {
+    search = "tab=positions";
+    vi.mocked(fetchPortfolio).mockResolvedValue(portfolio({
+      positions: [{
+        symbol: "INFY", exchange: "NSE", product: "NRML", quantity: 5, average_price: 1500, last_price: 1550,
+        pnl: 250, day_pnl: 40, bought_today: 0, sold_today: 0, strategies: [],
+      }],
+    }));
+    renderWithQueryClient(<PortfolioPage />);
+    const label = await screen.findByText("Position P&L");
+    expect(label.parentElement).toHaveTextContent("+₹250Position P&L");
+    expect(label.parentElement).not.toHaveTextContent(/today/i);
   });
 
   it("keeps strategy-owned and manual units of one holding apart", async () => {

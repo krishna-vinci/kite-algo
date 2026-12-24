@@ -10,7 +10,7 @@
  * so an MCX or currency schedule is never shown NSE/CM hours.
  */
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { CalendarClockIcon, Loader2Icon, PlayIcon, PowerIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -43,9 +43,11 @@ import {
 import { HostedParamInputs, useHostedParamValues } from "@/features/strategies/components/hosted-params-editor";
 import { IntervalFields, intervalPayload, intervalProblem } from "@/features/strategies/components/interval-fields";
 import { environmentLabel, supportedExecutionModes } from "@/features/strategies/lib/modes";
-import { clockTime, dayAndTime, dayName, sentenceCase } from "@/lib/format";
+import { istDate } from "@/features/journal/lib/ranges";
+import { clockTime, dayAndTime, dayName, plainWord, sentenceCase } from "@/lib/format";
 import { useNow } from "@/lib/owner/queries";
 import type {
+  CalendarSession,
   HostedSchedule,
   HostedStrategy,
   HostedStrategyOptions,
@@ -120,9 +122,20 @@ export function knownTimezone(name: string): boolean {
   }
 }
 
-/** The calendar sends "09:15:00" or a full timestamp; both show as 09:15. */
+/** The calendar sends "09:15:00" in IST or a full timestamp; both show as 09:15 IST. */
 function wallClock(value: string): string {
-  return value.includes("T") ? clockTime(value) : value.slice(0, 5);
+  return value.includes("T")
+    ? new Date(value).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })
+    : value.slice(0, 5);
+}
+
+/** "09:15 to 15:30", "special session, 18:00 to 19:00" or "no session", which covers weekends too. Only a verified day says more. */
+function sessionText({ session_type: type, opens_at: opens, closes_at: closes, verified }: CalendarSession): string {
+  if (!verified) return "not verified, no hours shown";
+  if (type === "HOLIDAY") return "no session";
+  if (type !== "REGULAR" && type !== "SPECIAL") return plainWord(type).toLowerCase();
+  const hours = opens && closes ? `${wallClock(opens)} to ${wallClock(closes)}` : "hours not given";
+  return type === "SPECIAL" ? `special session, ${hours}` : hours;
 }
 
 export function HostedSchedulePanel({
@@ -167,17 +180,14 @@ export function HostedSchedulePanel({
     schedule?.params_snapshot,
   );
 
-  const calendarParams = useMemo(() => {
-    const start = new Date();
-    const end = new Date(start.getTime() + 14 * 24 * 3600 * 1000);
-    return {
-      exchange,
-      segment,
-      from: start.toISOString().slice(0, 10),
-      to: end.toISOString().slice(0, 10),
-    };
-  }, [exchange, segment]);
-  const calendarQuery = useOperatorCalendar(calendarParams);
+  // The four days shown, in India. One uncovered day fails the whole range, so ask for no more.
+  // The dates are part of the query's key, so it is read again only when the day changes.
+  const calendarQuery = useOperatorCalendar({
+    exchange,
+    segment,
+    from: istDate(now),
+    to: istDate(new Date(now.getTime() + 3 * 24 * 3600 * 1000)),
+  });
 
   async function save() {
     if (!selectedVersion) {
@@ -609,24 +619,26 @@ export function HostedSchedulePanel({
             {calendarQuery.isLoading ? (
               <p className="text-xs text-muted-foreground">Loading sessions…</p>
             ) : calendarQuery.isError ? (
-              <p className="text-xs text-muted-foreground" data-testid="calendar-unavailable">
-                {hostedErrorMessage(calendarQuery.error)}
+              <p role="alert" className="text-xs text-warn" data-testid="calendar-unavailable">
+                Market days could not be checked. {hostedErrorMessage(calendarQuery.error)}
               </p>
+            ) : calendarQuery.data?.sessions.length === 0 ? (
+              <p className="text-xs text-warn">The calendar lists no days for this exchange and segment.</p>
             ) : calendarQuery.data ? (
-              <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
-                {calendarQuery.data.sessions.slice(0, 4).map((session) => (
-                  <li key={session.session_date}>
-                    {sentenceCase(dayName(session.session_date, now))}:{" "}
-                    {session.opens_at && session.closes_at
-                      ? `${wallClock(session.opens_at)} to ${wallClock(session.closes_at)}`
-                      : session.session_type.toLowerCase()}
-                  </li>
-                ))}
-              </ul>
+              <>
+                <ul className="flex flex-col gap-1 text-xs text-muted-foreground tabular-nums" data-testid="calendar-sessions">
+                  {calendarQuery.data.sessions.slice(0, 4).map((session) => (
+                    <li key={session.session_date}>
+                      {sentenceCase(dayName(session.session_date, now))}:{" "}
+                      <span className={!session.verified ? "text-warn" : session.session_type === "SPECIAL" ? "font-medium text-foreground" : undefined}>
+                        {sessionText(session)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="text-xs text-muted-foreground">From the exchange calendar. Times are IST.</p>
+              </>
             ) : null}
-            <p className="text-xs text-muted-foreground">
-              From the exchange calendar.
-            </p>
           </div>
             </div>
           </details>

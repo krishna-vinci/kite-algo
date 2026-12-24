@@ -49,6 +49,14 @@ beforeEach(() => {
 describe("strategies list", () => {
   const mixed = idea({ books: [book({ mode: "paper", pnl_today: -300, pnl_total: 4000 }), book({ pnl_today: 1200, pnl_total: -500 })] });
 
+  it("opens a sole setup by ID and keeps the filter without guessing from names", () => {
+    state.search = "mode=paper";
+    const one = idea({ books: [book({ mode: "paper" })], sole_setup_id: "setup/1" });
+    expect(show([one])).toContain('href="/strategies/setup%2F1?idea=idea_1&amp;fromMode=paper"');
+    expect(show([{ ...one, sole_setup_id: undefined }])).toContain('href="/strategies/ideas/idea_1?fromMode=paper"');
+    expect(show([{ ...mixed, sole_setup_id: "wrong" }])).not.toContain("/strategies/wrong");
+  });
+
   it("shows a mixed strategy once per book, Real money first", () => {
     const html = show([mixed]);
     const real = section(html, "Real money");
@@ -134,6 +142,91 @@ describe("strategies list", () => {
     const practice = section(html, "Practice");
     expect(practice).toContain("Running");
     expect(practice).not.toContain("Needs");
+  });
+
+  describe("problems from the overview", () => {
+    const row = (over: Record<string, unknown>) => ({
+      strategy_id: "hs_1", name: "Setup A", mode: "live", tab: "active", pending_approval: null,
+      needs_action: { code: "EXIT_STUCK", text: "The exit has not finished." }, ...over,
+    });
+    const real = row({});
+    const practice = row({ strategy_id: "hs_2", name: "Setup B", mode: "paper" });
+
+    it("shows cause, mode and a direct link above the lists, Real money first", () => {
+      state.approvals = { data: { strategies: [practice, real] }, isError: false };
+      const html = show([mixed]);
+      const needs = section(html, "Needs you");
+      for (const text of ["Exit stuck", "The exit has not finished.", 'href="/strategies/hs_1"', 'href="/strategies/hs_2"']) expect(needs).toContain(text);
+      expect(needs.indexOf("Setup A")).toBeLessThan(needs.indexOf("Setup B"));
+      expect(html.indexOf('aria-label="Needs you"')).toBeLessThan(html.indexOf('aria-label="Real money"'));
+    });
+
+    it("never hides a real-money problem behind the Practice filter", () => {
+      state.approvals = { data: { strategies: [practice, real] }, isError: false };
+      state.search = "mode=paper";
+      expect(section(show([mixed]), "Needs you")).toContain("Setup A");
+      state.search = "mode=live";
+      expect(section(show([mixed]), "Needs you")).not.toContain("Setup B");
+    });
+
+    it("does not call a test-only setup Practice", () => {
+      state.approvals = { data: { strategies: [row({ mode: "dry_run" })] }, isError: false };
+      const needs = section(show([mixed]), "Needs you");
+      expect(needs).toContain("Test only");
+      expect(needs).not.toContain("Practice");
+    });
+
+    it("stays on screen when the strategies could not be loaded", () => {
+      state.approvals = { data: { strategies: [real] }, isError: false };
+      state.ideas = { data: undefined, isLoading: false, isError: true, refetch: vi.fn() };
+      const html = renderToStaticMarkup(createElement(IdeasListPage));
+      expect(html).toContain("Could not load your strategies");
+      expect(section(html, "Needs you")).toContain("Exit stuck");
+    });
+
+    it("says so when problems could not be checked", () => {
+      state.approvals = { data: undefined, isError: true };
+      expect(show([mixed])).toContain("Could not check for problems and approvals");
+    });
+  });
+
+  it("marks the current mode in the mode links", () => {
+    state.search = "mode=live";
+    const html = show([mixed]);
+    const nav = html.split('<nav aria-label="Show strategies"')[1].split("</nav>")[0];
+    expect(nav.match(/aria-current="page"/g)).toHaveLength(1);
+    expect(nav).toMatch(/<a [^>]*aria-current="page"[^>]*>Real money</);
+    expect(nav).toContain('href="/strategies"');
+    expect(nav).toContain('href="/strategies?mode=paper"');
+  });
+
+  it("puts problems, approvals and open trades first among 20 strategies", () => {
+    const quiet = Array.from({ length: 17 }, (_, index) => idea({ id: `q${index}`, name: `Quiet ${index}`, books: [book()] }));
+    const html = show([
+      ...quiet,
+      idea({ id: "o", name: "Has open", books: [book({ state: "open", open_run_count: 2 })] }),
+      idea({ id: "a", name: "Has approval", books: [book({ state: "waiting" })] }),
+      idea({ id: "p", name: "Has problem", books: [book({ needs_attention: 1 })] }),
+    ]);
+    const real = section(html, "Real money");
+    const order = ["Has problem", "Has approval", "Has open", "Quiet 0", "Quiet 16"].map((name) => real.indexOf(name));
+    expect(order[0]).toBeGreaterThan(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(real.match(/<li/g)).toHaveLength(20);
+    expect(real).toContain("2 open");
+  });
+
+  it("says there are no strategies without inventing figures", () => {
+    const html = show([]);
+    expect(html).toContain("No active strategies");
+    expect(html).toContain("New strategy");
+    expect(html).not.toContain("₹");
+  });
+
+  it("opens the archive when an archived strategy has a problem", () => {
+    const html = show([idea({ status: "archived", state: "archived", books: [book({ needs_attention: 1 })] })]);
+    expect(html).toMatch(/<details[^>]* open/);
+    expect(html).toContain(", needs you");
   });
 
   it("warns when a refresh failed but older figures remain", () => {

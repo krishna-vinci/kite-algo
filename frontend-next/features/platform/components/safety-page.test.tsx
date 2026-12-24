@@ -66,6 +66,7 @@ function preview(symbol = "ITC"): AccountClosePreview {
   };
 }
 
+let onReadiness: () => Promise<unknown>;
 let onPreview: () => Promise<AccountClosePreview>;
 let onActive: () => Promise<AccountCloseStatus>;
 let onProgress: () => Promise<AccountCloseStatus>;
@@ -77,6 +78,7 @@ let onResolve: () => Promise<WriteClaim>;
 
 beforeEach(() => {
   vi.resetAllMocks();
+  onReadiness = async () => ({ entry_open: true });
   onPreview = async () => preview();
   onActive = async () => { throw noOperation(); };
   onProgress = async () => closeStatus;
@@ -88,7 +90,7 @@ beforeEach(() => {
 
   api.mockImplementation(async (path, options) => {
     switch (path) {
-      case `${base}/readiness`: return { entry_open: true };
+      case `${base}/readiness`: return onReadiness();
       case `${base}/account-close/preview`: return onPreview();
       case `${base}/account-close/active`: return onActive();
       case `${base}/account-close`: return onClose();
@@ -160,6 +162,54 @@ describe("Safety", () => {
     expect(screen.getByRole("timer")).toHaveTextContent("15 seconds");
     await advance(15_000);
     expect(screen.getByRole("button", { name: "Close these 3 positions" })).toBeDisabled();
+  });
+
+  it("names each failed check, says what it blocks and links an expired login", async () => {
+    onReadiness = async () => ({
+      entry_open: false,
+      checks: {
+        broker: { status: "failed", detail: "token", gates_entries: true },
+        backups: { status: "failed", detail: "old", gates_entries: false },
+        redis: { status: "ok", detail: "", gates_entries: true },
+      },
+    });
+    renderWithQueryClient(<SafetyPage />);
+    const list = await screen.findByRole("list", { name: "Problems found" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("Kite login has expired");
+    expect(rows[0]).toHaveTextContent("Blocks new real-money trades.");
+    expect(within(rows[0]).getByRole("link", { name: "Go to Kite login" })).toHaveAttribute("href", "/settings?tab=connection");
+    expect(rows[1]).toHaveTextContent("No backup in the last day");
+    expect(rows[1]).toHaveTextContent("Does not block new trades.");
+  });
+
+  it("shows a problem that does not block trades next to passed entry checks", async () => {
+    onReadiness = async () => ({
+      entry_open: true,
+      checks: { backups: { status: "failed", detail: "old", gates_entries: false } },
+    });
+    renderWithQueryClient(<SafetyPage />);
+    expect(await screen.findByText("No backup in the last day")).toBeVisible();
+    expect(screen.getByText("Entry checks passed.")).toBeVisible();
+    expect(screen.queryByText("Blocks new real-money trades.")).not.toBeInTheDocument();
+  });
+
+  it("says so when trades are blocked but no check is named", async () => {
+    onReadiness = async () => ({ entry_open: false, checks: {} });
+    renderWithQueryClient(<SafetyPage />);
+    expect(await screen.findByText("The server did not say which check is blocking trades.")).toBeVisible();
+  });
+
+  it("offers another try when the checks cannot be read", async () => {
+    onReadiness = async () => { throw new ApiClientError(500, {}); };
+    renderWithQueryClient(<SafetyPage />);
+    const again = await screen.findByRole("button", { name: "Check again" });
+    expect(screen.queryByText("Entry checks passed.")).not.toBeInTheDocument();
+    onReadiness = async () => ({ entry_open: true });
+    fireEvent.click(again);
+    expect(await screen.findByText("Entry checks passed.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument();
   });
 
   it("offers no submission when the review has no closeable positions or orders", async () => {

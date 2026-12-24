@@ -36,6 +36,8 @@ export type IdeaBook = IdeaActivity & {
 };
 
 export type IdeaRow = IdeaActivity & {
+  /** Absent on older servers. Never identify a setup by its display name. */
+  sole_setup_id?: string | null;
   id: string;
   name: string;
   kind: IdeaKind;

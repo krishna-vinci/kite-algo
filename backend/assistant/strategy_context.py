@@ -7,6 +7,7 @@ Private rows stay local: nothing in this module calls a model or a provider.
 from datetime import datetime, time, timedelta
 import json
 import logging
+from math import isfinite
 import re
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from backend.strategies.redaction import redact_text
 log = logging.getLogger(__name__)
 GRACE = timedelta(minutes=15)
 CLAIM_GRACE = timedelta(minutes=5)
+MINUTE = timedelta(minutes=1)
 SAMPLE = 500
 _ACTIVE = ("queued", "starting", "running", "fencing", "recovery_required")
 _SECRET = re.compile(
@@ -603,6 +605,97 @@ def _since_entry(db, job_id, now):
         return None, False
 
 
+def _nifty_after(db, at, now):
+    """The index's own move after a decision, in one verified session. Never a trade result."""
+
+    def result(message, start=None, points=()):
+        return dict(
+            benchmark="NIFTY 50", message=message, start=start, points=list(points)
+        )
+
+    if at is None:
+        return result("The decision time is not recorded.")
+    session = db.execute(
+        text("""
+        SELECT (session_date + opens_at) AT TIME ZONE 'Asia/Kolkata' AS opens_at,
+               (session_date + closes_at) AT TIME ZONE 'Asia/Kolkata' AS closes_at
+        FROM exchange_calendar_sessions
+        WHERE exchange='NSE' AND segment='CM' AND verified AND session_date=:day
+          AND opens_at IS NOT NULL AND closes_at IS NOT NULL
+          AND calendar_version=(
+              SELECT max(calendar_version) FROM exchange_calendar_source_documents
+              WHERE exchange='NSE' AND segment='CM' AND imported_at <= :now)
+    """),
+        dict(day=at.astimezone(IST).date(), now=now),
+    ).first()
+    if session is None:
+        return result("No verified NSE session is recorded for that day.")
+    opens, closes = session.opens_at, session.closes_at
+    if not opens <= at < closes:
+        return result("The decision was made outside NSE market hours.")
+    # Round up to a minute close. The first close is one minute after the open.
+    start = opens + max(1, -((opens - at) // MINUTE)) * MINUTE
+    if start > now:
+        return result("The first minute after this decision has not finished.")
+    tokens = db.scalars(
+        text("""
+        SELECT DISTINCT instrument_token FROM kite_indices
+        WHERE exchange='NSE' AND UPPER(tradingsymbol)='NIFTY 50' LIMIT 2
+    """)
+    ).all()
+    if len(tokens) != 1:
+        return result("The NIFTY 50 index could not be identified for certain.")
+    ends = {minutes: start + minutes * MINUTE for minutes in (0, 15, 60)}
+    rows = db.execute(
+        text("""
+        SELECT ts, close FROM historical_candles
+        WHERE instrument_token=:token AND interval='minute'
+          AND ts=ANY(CAST(:bars AS timestamptz[]))
+          AND updated_at >= ts + interval '1 minute' AND updated_at <= :now
+    """),
+        # A bar is stored under its start, so its close is the price one minute later.
+        dict(
+            token=tokens[0],
+            bars=[end - MINUTE for end in ends.values() if end <= min(now, closes)],
+            now=now,
+        ),
+    )
+    levels = {ts + MINUTE: float(close) for ts, close in rows}
+    levels = {end: x for end, x in levels.items() if isfinite(x) and x > 0}
+    base = levels.get(start)
+    if base is None:
+        return result("No NIFTY 50 price is recorded for the minute after this decision.")
+    points = []
+    for minutes in (15, 60):
+        end = ends[minutes]
+        level = levels.get(end)
+        status = "ready" if level else "missing"
+        if end > closes:
+            status = "after_close"
+        elif end > now:
+            status = "pending"
+        change = round((level / base - 1) * 100, 2) + 0.0 if level else None
+        points.append(
+            dict(minutes=minutes, status=status, at=end, level=level, change_pct=change)
+        )
+    return result(None, dict(at=start, level=base), points)
+
+
+def _optional_nifty_after(db, at, now):
+    """A gap in market data must not hide the strategy's own records."""
+    try:
+        with db.begin_nested():
+            return _nifty_after(db, at, now)
+    except Exception:
+        log.exception("NIFTY 50 after decision unavailable")
+        return dict(
+            benchmark="NIFTY 50",
+            message="NIFTY 50 prices could not be read.",
+            start=None,
+            points=[],
+        )
+
+
 def context(
     factory,
     owner,
@@ -645,6 +738,10 @@ def context(
             if not found:
                 raise HTTPException(404, "Decision not found in this run")
             decision = _decision(found[0])
+        nifty = None
+        # Read only for one decision the owner picked, and only when it led to no trade.
+        if evaluation_id and decision["outcome"] in ("hold", "refused"):
+            nifty = _optional_nifty_after(db, decision["decided_at"], now)
         plan = decision["plan_id"] if decision else None
         steps = _steps(db, scope, [plan]).get(plan, [])
         execution = _execution(decision, steps, mode)
@@ -693,6 +790,7 @@ def context(
             missing=missing,
             daily=_daily(db, scope, job, bool(job_id), day, now),
             since_entry=card,
+            nifty_after=nifty,
             duties=saved_duties(db, owner, strategy.id, mode, version_id),
         )
 

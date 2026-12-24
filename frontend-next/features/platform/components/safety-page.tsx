@@ -14,6 +14,7 @@ import {
   accountCloseRunning, killSwitchRunning, safetyKeys, useAccountCloseProgress, useKillSwitchProgress,
   useSafetyPost, useSafetyReadiness,
 } from "@/features/platform/hooks/use-safety-queries";
+import { readinessChecks } from "@/features/platform/lib/readiness";
 import { NO_CONFIRMATION, safetyRequestError } from "@/features/platform/lib/safety";
 import { startKillSwitch } from "@/lib/platform/api";
 import type { AccountCloseAccepted } from "@/lib/platform/types";
@@ -33,6 +34,9 @@ export function SafetyPage() {
   const [killError, setKillError] = useState("");
 
   const readiness = useSafetyReadiness();
+  // After a failed read the last list may be out of date, so it is not shown as current.
+  const problems = readiness.isError ? [] : readinessChecks(readiness.data).filter((check) => check.state === "problem");
+  const blocked = !readiness.isError && readiness.data?.entry_open === false;
   const close = useAccountCloseProgress(acceptedClose);
   const kill = useMutation({ mutationFn: startKillSwitch });
   const killStatus = useKillSwitchProgress(kill.isPending);
@@ -81,6 +85,38 @@ export function SafetyPage() {
           {readiness.isError ? `Real-money trading checks could not be loaded. ${NO_CONFIRMATION}`
             : readiness.isPending ? "Checking whether real-money trading is ready…"
             : readiness.data.entry_open ? "Entry checks passed." : "A check is failing, so new real-money trades are blocked."}
+        </p>
+        {readiness.isError && (
+          <Button variant="outline" size="sm" disabled={readiness.isFetching} onClick={() => void readiness.refetch()}>
+            {readiness.isFetching ? "Checking…" : "Check again"}
+          </Button>
+        )}
+        {problems.length > 0 && (
+          <ul aria-label="Problems found" className="divide-y border-y text-sm">
+            {problems.map((check) => (
+              <li key={check.key} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5">
+                <div className="min-w-0 break-words">
+                  <p className="font-medium">{check.text}</p>
+                  {!check.blocksBuying ? <p className="text-muted-foreground">Does not block new trades.</p>
+                    : blocked ? <p className="text-loss">Blocks new real-money trades.</p> : null}
+                </div>
+                {check.key === "broker" && (
+                  <Button asChild variant="outline" size="sm">
+                    <Link href="/settings?tab=connection">Go to Kite login</Link>
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {blocked && !problems.some((check) => check.blocksBuying) && (
+          <p className="text-sm">The server did not say which check is blocking trades.</p>
+        )}
+        <p className="text-sm text-muted-foreground">
+          Real money is allowed or turned off for the whole account. Practice setups stay Practice either way.{" "}
+          <Link href="/settings?tab=live-trading" className="rounded-sm font-medium text-foreground underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+            Real-money settings
+          </Link>
         </p>
         {checking && <p role="status" className="text-sm">Checking what is running…</p>}
         {(discoveryFailed || (close.progress.isError && accountRunning)) && (

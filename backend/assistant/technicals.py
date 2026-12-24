@@ -2,6 +2,7 @@
 import ast
 import math
 import operator
+import re
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
 from keyword import iskeyword
@@ -9,6 +10,7 @@ from keyword import iskeyword
 from sqlalchemy import text as sql
 
 from backend.assistant import market_history, nifty_report
+from backend.assistant.intraday import _day, _names, factor_note
 from backend.market.market_hours import IST
 
 MAX_COLUMNS, MAX_LENGTH, MAX_NODES, MAX_CONSTANT = 6, 200, 100, 1e12
@@ -156,6 +158,7 @@ DEFAULTS = {"sector": None, "emas": [8, 16, 50], "rsi": 14, "lookback": 30, "for
 MAX_EMAS, MAX_PERIOD = 6, 200
 MAX_LOOKBACK = 50  # market_history loads dated members for 50 daily moves
 MAX_JUMP = 0.35  # same unexplained-jump limit as nifty_report._series
+LISTED = 5  # contributors named on each side; the table has them all
 
 
 def _whole(value, low, high):
@@ -236,6 +239,117 @@ def _passing(flags):
     return f"{sum(known)} of {len(known)} known" if known else "unavailable"
 
 
+def _alignment(values, emas):
+    """Up when close > shortest EMA > ... > longest EMA, down when fully reversed."""
+    line = [values["close"], *(values[f"ema{n}"] for n in sorted(emas))]
+    if None in line:
+        return None
+    # Compare the figures as shown, so equal ones never count as an order.
+    line = [round(value, 4) for value in line]
+    pairs = list(zip(line, line[1:]))
+    if all(a > b for a, b in pairs):
+        return "Up"
+    return "Down" if all(a < b for a, b in pairs) else "Mixed"
+
+
+def _alignment_text(states, emas):
+    known = [state for state in states if state]
+    if not known:
+        return "unavailable"
+    order = " > ".join(["close", *(f"EMA {n}" for n in sorted(emas))])
+    return (f"{known.count('Up')} up ({order}), {known.count('Down')} down (reverse order), "
+            f"{known.count('Mixed')} mixed; {len(known)} of {len(states)} stocks known")
+
+
+def _contributors(points, sign):
+    """Stocks on one side of zero, largest first. Unknown points are never counted as zero."""
+    side = sorted(((s, p) for s, p in points.items() if p is not None and p * sign > 0),
+                  key=lambda item: (-abs(item[1]), item[0]))
+    text = _passing([None if p is None else p * sign > 0 for p in points.values()])
+    if side:
+        text += ": " + ", ".join(f"{s} {_text(p)}" for s, p in side[:LISTED])
+    return text + (f", {len(side) - LISTED} more" if len(side) > LISTED else "")
+
+
+# Daily columns shown beside intraday moves, in this order. All but the EMAs and alignment are required once.
+DAILY = ("Close", r"EMA \d+", r"RSI \d+", "EMA alignment", r"Return % \(\d+\)", r"Points \(\d+\)")
+PARTIAL = "stocks have unavailable values"
+
+
+def _records(card, key):
+    """Table rows by stock. A repeated column or stock could pair the wrong values."""
+    columns, rows = card["table"]["columns"], card["table"]["rows"]
+    names = [row[columns.index(key)] for row in rows]
+    if (any(len(row) != len(columns) for row in rows)
+            or any(len(set(found)) < len(found) for found in (columns, names))
+            or not all(isinstance(n, str) and n.strip() for n in (*columns, *names))):
+        raise ValueError(f"unusable {key} table")
+    return columns, {name: dict(zip(columns, row)) for name, row in zip(names, rows)}
+
+
+def with_daily(movement: dict, daily: dict) -> dict:
+    """An intraday result with daily-close indicators for exactly the stocks it lists.
+
+    The intraday time, order, cohort and figures stay as they are. The daily close must not be
+    later than the intraday prices. Whole-index daily counts are left out: they cover other stocks.
+    """
+    try:
+        card, close = movement["card"], daily["card"]
+        until, closed = (datetime.fromisoformat(c["as_of"]) for c in (card, close))
+        columns, moves = _records(card, "Stock")
+        offered, values = _records(close, "Symbol")
+        if [m["symbol"] for m in movement["cohort"]] != list(moves):
+            raise ValueError("cohort and table differ")
+        source = f"{card['source'].rstrip('.')}. Daily columns: {close['source']}"
+        summary, rows, warnings = movement["summary"], [*card["rows"]], [*card["warnings"]]
+        notes = [f"Daily columns: {w}" for w in close["warnings"] if PARTIAL not in w]
+    except (AttributeError, LookupError, TypeError, ValueError) as exc:
+        raise ValueError("The intraday or daily result is unavailable or malformed.") from exc
+    if None in (until.utcoffset(), closed.utcoffset()) or closed > until:
+        raise ValueError("The daily close is not confirmed to be at or before the intraday prices.")
+
+    kinds = [[c for c in offered if re.fullmatch(kind, c)] for kind in DAILY]
+    added = [c for kind in kinds for c in kind]
+    if (any(len(kinds[i]) != 1 for i in (0, 2, 4, 5)) or set(added) & set(columns)
+            or set(offered) - {"Symbol", "Weight %", *added}):
+        raise ValueError("Only the standard daily columns can be added, without formulas.")
+    for record in values.values():
+        for name in added:
+            value = record[name]
+            valid = (value in ("Up", "Down", "Mixed") if name == "EMA alignment"
+                     else not isinstance(value, bool) and _number(value) is not None)
+            if value is not None and not valid:
+                raise ValueError(f"The daily {name} values are malformed.")
+
+    blank = dict.fromkeys(added)
+    found = {symbol: values.get(symbol, blank) for symbol in moves}
+    known = sum(record["Close"] is not None for record in found.values())
+    if moves and not known:
+        raise ValueError("No daily close is available for the listed stocks.")
+    when = f"{closed.astimezone(IST):%H:%M} IST on {_day(closed)}"
+    rows += [
+        dict(label="Daily columns",
+             value=f"{', '.join(added)}: from the close at {when}, not the intraday move"),
+        dict(label="Daily coverage", value=f"{known} of {len(moves)} listed stocks have that close"),
+    ]
+    if missing := [symbol for symbol in moves if symbol not in values]:
+        warnings.append(f"No daily record for {_names(missing)}. Their daily columns are blank.")
+    gaps = [s for s in moves if s in values and None in [found[s][name] for name in added]]
+    if gaps:
+        warnings.append(f"Some daily values are unavailable for {_names(gaps)}.")
+    return {
+        **movement,
+        "summary": f"{summary} Daily indicators are from the close at {when}, "
+                   f"known for {known} of {len(moves)} listed stocks.",
+        "card": {
+            **card, "source": f"{source} Daily close: {when}.", "rows": rows, "warnings": warnings + notes,
+            "table": {**card["table"], "columns": [*columns, *added], "rows": [
+                [*move.values(), *(found[symbol][name] for name in added)]
+                for symbol, move in moves.items()]},
+        },
+    }
+
+
 def _cell(value):
     if isinstance(value, bool):
         return "Yes" if value else "No"
@@ -276,6 +390,12 @@ def run(db, recipe: dict, now: datetime) -> dict:
         derived = calculate(formulas, values)
         table.append([symbol, *map(_cell, (*values.values(), *derived.values()))])
 
+    # With one EMA, "Above EMA" already says the same.
+    aligned = [_alignment(v, emas) for v in stocks] if len(emas) > 1 else []
+    for row, state in zip(table, aligned):
+        row.append(state)
+    contributions = {m["symbol"]: v["points"] for m, v in zip(selected, stocks)}
+
     weight = _total([v["weight_pct"] for v in stocks])
     points = _total([v["points"] for v in stocks])
     moves = [series[m["symbol"]][session][2] for m in selected]
@@ -290,15 +410,19 @@ def run(db, recipe: dict, now: datetime) -> dict:
         *((f"Above EMA {n}", _passing([
             None if None in (v["close"], v[f"ema{n}"]) else v["close"] > v[f"ema{n}"]
             for v in stocks])) for n in emas),
+        *([("EMA alignment", _alignment_text(aligned, emas))] if aligned else []),
         (f"NIFTY 50 return, {lookback} sessions", _text(benchmark["return_pct"], suffix="%")),
         ("Estimated points, latest session",
             _text(_total([latest["points"].get(m["symbol"]) for m in selected]))),
         (f"Estimated points, {lookback} sessions", _text(points)),
+        (f"Positive estimated points, {lookback} sessions", _contributors(contributions, 1)),
+        (f"Negative estimated points, {lookback} sessions", _contributors(contributions, -1)),
     ]
 
     warnings = [
         "Index points are estimates from previous-close weights. Recent entrants count only "
-        "from entry. Corporate-action adjustments are unverified."]
+        "from entry. Corporate-action adjustments are unverified."
+        + factor_note(m for day_rows in members.values() for m in day_rows)]
     if window["covered_sessions"] < lookback:
         warnings.append(
             f"Dated weights and prices are complete for {window['covered_sessions']} of "
@@ -309,7 +433,7 @@ def run(db, recipe: dict, now: datetime) -> dict:
                    if key not in ("weight_pct", "points")) for v in stocks)
     if gaps:
         warnings.append(
-            f"{gaps} of {len(stocks)} stocks have unavailable values from missing closes, "
+            f"{gaps} of {len(stocks)} {PARTIAL} from missing closes, "
             "unexplained price jumps or short history.")
 
     confirmed = min(datetime.fromisoformat(m["confirmed_at"]) for m in current)
@@ -330,7 +454,7 @@ def run(db, recipe: dict, now: datetime) -> dict:
             "table": {
                 "columns": ["Symbol", "Close", *(f"EMA {n}" for n in emas), f"RSI {rsi}",
                             f"Return % ({lookback})", "Weight %", f"Points ({lookback})",
-                            *formulas],
+                            *formulas, *(["EMA alignment"] if aligned else [])],
                 "rows": table,
             },
         },

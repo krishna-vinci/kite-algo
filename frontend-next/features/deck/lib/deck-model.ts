@@ -1,4 +1,5 @@
 import { orderState } from "@/features/portfolio/order-text";
+import { LIVE_MODE, PAPER_MODE } from "@/features/strategies/lib/modes";
 import { dockRows, needsYou } from "@/features/strategies/lib/v2-model";
 import type { CheckView } from "@/features/platform/lib/readiness";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
@@ -38,19 +39,20 @@ export function sortPositions(positions: PortfolioPosition[]): PortfolioPosition
   return [...positions].sort((a, b) => Math.abs(b.pnl) - Math.abs(a.pnl));
 }
 
-/** Sum of the day P&L Kite reports per position; null when no position carries one. */
+/** Missing marks make the daily total unknown, including on closed positions. */
 export function totalDayPnl(positions: PortfolioPosition[]): number | null {
-  const known = positions.filter((position) => typeof position.day_pnl === "number" && Number.isFinite(position.day_pnl));
-  return known.length === 0 ? null : known.reduce((sum, position) => sum + (position.day_pnl as number), 0);
+  let total = 0;
+  for (const { day_pnl } of positions) {
+    if (day_pnl == null || !Number.isFinite(day_pnl)) return null;
+    total += day_pnl;
+  }
+  return positions.length ? total : null;
 }
 
-/**
- * The account's P&L today. The backend's own figure (the one the daily loss cap uses) wins; without it
- * the sum of the positions' day P&L, and last the sum of their P&L.
- */
-export function todayPnl(accountDayPnl: number | null | undefined, positions: PortfolioPosition[]): number {
-  if (typeof accountDayPnl === "number" && Number.isFinite(accountDayPnl)) return accountDayPnl;
-  return totalDayPnl(positions) ?? totalPnl(positions);
+/** Never substitute profit since entry for the broker's day result. */
+export function todayPnl(accountDayPnl: number | null | undefined, positions: PortfolioPosition[]): number | null {
+  if (accountDayPnl != null && Number.isFinite(accountDayPnl)) return accountDayPnl;
+  return totalDayPnl(positions);
 }
 
 export function totalPnl(positions: PortfolioPosition[]): number {
@@ -70,12 +72,13 @@ export function readinessProblems(checks: Pick<CheckView, "key" | "text" | "stat
 }
 
 export type DeckSummary = {
-  /** Null while the portfolio has not loaded. */
+  /** Account day P&L, or null if the day result is unavailable. */
   totalPnl: number | null;
   openPositions: number | null;
   workingOrders: number | null;
   /** Strategies holding or running something now. Null until the strategies have loaded. */
-  activeStrategies: number | null;
+  liveRuns: number | null;
+  practiceRuns: number | null;
   /** Strategies with a real problem or a stuck action. */
   needsAction: number | null;
   problems: DeckProblem[];
@@ -92,12 +95,14 @@ export function summarize({
   accountDayPnl?: number | null;
   strategies?: StrategyRowV2[];
 }): DeckSummary {
+  const runs = strategies && dockRows(strategies);
   const needing = strategies?.filter((row) => needsYou(row));
   return {
-    totalPnl: portfolio ? todayPnl(accountDayPnl, portfolio.positions) : null,
+    totalPnl: todayPnl(accountDayPnl, portfolio && !portfolio.stale ? portfolio.positions : []),
     openPositions: portfolio ? portfolio.positions.filter(isOpenPosition).length : null,
     workingOrders: portfolio ? portfolio.orders.filter(isWorkingOrder).length : null,
-    activeStrategies: strategies ? dockRows(strategies).length : null,
+    liveRuns: runs?.filter((row) => row.mode === LIVE_MODE).length ?? null,
+    practiceRuns: runs?.filter((row) => row.mode === PAPER_MODE).length ?? null,
     needsAction: needing ? needing.length : null,
     problems,
   };

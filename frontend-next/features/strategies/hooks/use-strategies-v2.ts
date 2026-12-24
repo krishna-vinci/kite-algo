@@ -34,11 +34,11 @@ export const strategiesV2Keys = {
 };
 
 /** One row per strategy, with its state, holdings, P&L and nearest exit. Polls faster while the market is open. */
-export function useStrategiesV2() {
+export function useStrategiesV2({ poll = true }: { poll?: boolean } = {}) {
   return useQuery({
     queryKey: strategiesV2Keys.overview,
     queryFn: ({ signal }) => fetchStrategiesOverviewV2(signal),
-    refetchInterval: pollEvery(5_000, 30_000),
+    refetchInterval: poll ? pollEvery(5_000, 30_000) : false,
     refetchOnWindowFocus: true,
     staleTime: 3_000,
   });

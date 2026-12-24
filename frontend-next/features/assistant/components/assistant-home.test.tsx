@@ -139,6 +139,17 @@ describe("Today", () => {
     expect(screen.getByText("More updates (2)").closest("details")!.open).toBe(false);
   });
 
+  it("reads events and broker notices only when that section is opened", async () => {
+    const context = { title: "Market context", as_of: fresh, source: "Synthetic", warnings: [], rows: [{ kind: "event", day: "2026-12-21", label: "High · 21 Dec", value: "Policy decision", url: null }] };
+    const f = mockApi(ON, (url) => (url.endsWith("/today") ? reply(quiet) : url.endsWith("/market-context") ? reply(context) : undefined));
+    const user = renderHome("");
+    const section = await screen.findByRole("button", { name: "India events and broker notices" });
+    expect(calls(f, "/market-context")).toHaveLength(0);
+    await user.click(section);
+    expect(await screen.findByText("Policy decision")).toBeTruthy();
+    expect(calls(f, "/market-context")).toHaveLength(1);
+  });
+
   it("has one question box, which sends and opens the conversation", async () => {
     const f = mockApi(ON, (url, init) =>
       url.endsWith("/today") ? reply(quiet)
@@ -194,6 +205,96 @@ describe("Chat", () => {
     await user.click(screen.getByRole("button", { name: "Confirm delete Morning check" }));
     await waitFor(() => expect(calls(f, "/threads/t1", "DELETE")).toHaveLength(1));
     await waitFor(() => expect(screen.queryByText("32 of 48 are up.")).toBeNull());
+  });
+});
+
+describe("Thread search", () => {
+  const thread = (id: string, title: string, scope: string, updated_at = NOW) => ({ id, title, scope, updated_at });
+  const MANY = [
+    thread("t1", "Morning check", "NIFTY"), thread("t2", "Bank movers", "BANKNIFTY"), thread("t3", "Results", "INFY", "2026-12-18T05:00:00Z"),
+    thread("t4", "Morning gap", "INFY"), thread("t5", "", "TCS"),
+  ];
+  const listed = () => within(screen.getByRole("region", { name: "Threads" })).queryAllByRole("button", { name: /^Rename / }).map((b) => b.getAttribute("aria-label")!.slice(7));
+  const box = () => screen.getByRole("searchbox", { name: "Search threads" }) as HTMLInputElement;
+
+  /** Serves the list and drops a thread once it is deleted. */
+  async function open(threads = MANY) {
+    let left = threads;
+    const f = mockApi(ON, (url, init) => {
+      if (url.endsWith("/threads") && !init.method) return reply({ threads: left });
+      const id = url.split("/threads/")[1];
+      if (!id) return undefined;
+      if (init.method === "DELETE") left = left.filter((t) => t.id !== id);
+      return reply(init.method ? { ok: true } : { turns: [{ message_id: "m1", thread_id: id, text: "Q", scope: "INFY", answer: "Saved answer", created_at: NOW, skill: "breadth" }] });
+    });
+    const user = renderHome("tab=chat");
+    if (threads.length) await screen.findByRole("button", { name: `Rename ${threads[0].title}` });
+    else await screen.findByText(/No saved threads yet/);
+    return { f, user };
+  }
+
+  it("is offered only once the list is long enough", async () => {
+    await open([]);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    cleanup();
+    await open(MANY.slice(0, 4));
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(listed()).toHaveLength(4);
+  });
+
+  it.each([
+    ["morning", ["Morning check", "Morning gap"]],
+    ["infy MORNING", ["Morning gap"]],
+    ["18 dec", ["Results"]],
+    ["untitled", ["Untitled"]],
+  ])("finds “%s” by what the rows show, without a request", async (text, expected) => {
+    const { f, user } = await open();
+    const before = f.mock.calls.length;
+    await user.type(box(), text);
+    expect(listed()).toEqual(expected);
+    expect(screen.getByText(`${expected.length} of 5 threads`)).toBeTruthy();
+    expect(f.mock.calls).toHaveLength(before);
+  });
+
+  it("tells no match from an empty list, and clears by button or Escape", async () => {
+    const { user } = await open();
+    await user.type(box(), "zzz");
+    expect(listed()).toEqual([]);
+    expect(screen.getByText(/No thread matches “zzz”/)).toBeTruthy();
+    expect(screen.queryByText(/No saved threads yet/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(listed()).toHaveLength(5);
+    expect(document.activeElement).toBe(box());
+    await user.type(box(), "zzz{Escape}");
+    expect(box().value).toBe("");
+    expect(listed()).toHaveLength(5);
+  });
+
+  it("opens a found thread and keeps the conversation when the search moves on", async () => {
+    const { user } = await open();
+    await user.type(box(), "results");
+    await user.click(screen.getByRole("button", { name: /^Results/ }));
+    expect(await screen.findByText("Saved answer")).toBeTruthy();
+    await user.clear(box());
+    await user.type(box(), "bank");
+    expect(listed()).toEqual(["Bank movers"]);
+    expect(screen.getByText("Saved answer")).toBeTruthy();
+  });
+
+  it("keeps a name being edited, and hides nothing once the box is gone", async () => {
+    const { user } = await open();
+    await user.click(screen.getByRole("button", { name: "Rename Bank movers" }));
+    await user.type(screen.getByRole("textbox", { name: "Thread name" }), " today");
+    await user.type(box(), "results");
+    expect((screen.getByRole("textbox", { name: "Thread name" }) as HTMLInputElement).value).toBe("Bank movers today");
+    expect(screen.getByText("1 of 5 threads")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(listed()).toEqual(["Results"]);
+
+    await user.click(screen.getByRole("button", { name: "Delete Results" }));
+    await user.click(screen.getByRole("button", { name: "Confirm delete Results" }));
+    await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
+    expect(listed()).toEqual(["Morning check", "Bank movers", "Morning gap", "Untitled"]);
   });
 });
 

@@ -10,7 +10,7 @@ import { ageLabel } from "@/features/market/lib/format";
 import { marketErrorText } from "@/features/market/lib/errors";
 import { cn } from "@/lib/utils";
 
-const SOURCE_NAMES = { kite: "Kite", yfinance: "Yahoo Finance", biquote: "Calendar feed", derived: "Kite" } as const;
+const SOURCE_NAMES = { kite: "Kite", yfinance: "Yahoo Finance", biquote: "Calendar feed", zerodha: "Zerodha", derived: "Kite" } as const;
 
 type PanelProps = Readonly<{
   title: string;
@@ -29,7 +29,7 @@ type PanelProps = Readonly<{
 export function Panel({ title, label, actions, result, quietBelowS = 20, className, children }: PanelProps) {
   return (
     <section aria-label={label ?? title} className={cn("flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 px-4 py-3.5", className)}>
-      <header className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1">
+      <header className="flex min-h-7 shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
         <h2 className="text-[15px] font-semibold">{title}</h2>
         {actions}
         {result ? <Freshness result={result} quietBelowS={quietBelowS} className="ml-auto" /> : null}

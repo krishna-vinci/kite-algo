@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Body, Panel, SkeletonRows, Warnings } from "@/features/market/components/panel";
 import { Segmented } from "@/features/market/components/segmented";
 import { useLayoutMode } from "@/features/market/hooks/use-layout-mode";
 import { useNow } from "@/features/market/hooks/use-now";
+import { marketErrorText } from "@/features/market/lib/errors";
 import { BuilderPanel } from "@/features/options/components/builder-panel";
 import { ChainTable, type PickEvent } from "@/features/options/components/chain-table";
 import { OiPanel } from "@/features/options/components/oi-panel";
@@ -23,7 +24,7 @@ import { useInstrumentLimit } from "@/features/live/hooks";
 import { pageBudget } from "@/features/live/keys";
 import { useBoxHeight } from "@/features/options/hooks/use-box-height";
 import { useOptionsView } from "@/features/options/hooks/use-options-view";
-import { MAX_WINDOW, WINDOWS, atmIvOf, atmStrikeOf, fitWindow, straddleOf, type ColumnSet } from "@/features/options/lib/chain-model";
+import { MAX_WINDOW, UNDERLYING_LABELS, WINDOWS, atmIvOf, atmStrikeOf, fitWindow, straddleOf, type ColumnSet } from "@/features/options/lib/chain-model";
 import type { OptionSide, PayoffLeg } from "@/features/options/lib/payoff";
 import { strikesOf } from "@/features/options/lib/builder-legs";
 import { applyPick } from "@/features/options/lib/legs";
@@ -43,6 +44,25 @@ export function firstUsefulExpiry(expiries: string[], now: Date): string {
   return expiries.find((day) => (closed ? day > ist.slice(0, 10) : day >= ist.slice(0, 10))) ?? expiries[0];
 }
 
+/** Why there is no expiry to show yet: still loading, or a reason with at most one thing to press. */
+type Setup = "loading" | { text: string; action?: string; onAction?: () => void };
+
+/** The reason only: the notice already says what could not be loaded. */
+const reason = (error: unknown) => marketErrorText(error).replace("Could not load this. ", "");
+
+function Notice({ text, action, onAction }: Readonly<Exclude<Setup, "loading">>) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[13px] text-muted-foreground">
+      <p role="status">{text}</p>
+      {action ? (
+        <button type="button" onClick={onAction} className="rounded-md border px-2.5 py-1 font-medium text-foreground hover:bg-secondary max-lg:py-2">
+          {action}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 let legCounter = 0;
 const nextLegId = () => `leg-${Date.now()}-${(legCounter += 1)}`;
 
@@ -60,6 +80,7 @@ export function OptionsChainPage() {
   // The OI chart keeps its own size unless the owner chose a window.
   const oiWindow = view.windowSet || phone ? strikeWindow : Math.min(strikeWindow, 10);
 
+  const draftRef = useRef<HTMLDivElement>(null);
   const [legState, setLegState] = useState<{ key: string; legs: PayoffLeg[] }>({ key: "", legs: [] });
 
   const sessionQuery = useOptionSession(underlying);
@@ -68,11 +89,15 @@ export function OptionsChainPage() {
   const expiriesQuery = useOptionExpiries(underlying, hasSession);
   const expiries = useMemo(() => expiriesQuery.data?.expiries ?? sessionQuery.data?.expiries ?? [], [expiriesQuery.data, sessionQuery.data]);
 
-  // Auto-start a session for the underlying when none exists yet (the same call the page always made).
+  // Start a session once when the underlying has none. A failure waits for the owner to retry.
+  // The reset stops one underlying's result from being read as another's.
+  const needsStart = sessionQuery.isSuccess && sessionQuery.data == null;
+  const { mutate: start, reset: resetStart } = startSession;
   useEffect(() => {
-    if (sessionQuery.isSuccess && sessionQuery.data == null && !startSession.isPending) startSession.mutate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionQuery.isSuccess, sessionQuery.data, underlying]);
+    if (!needsStart) return;
+    start();
+    return () => resetStart();
+  }, [needsStart, underlying, start, resetStart]);
 
   const expiry = useMemo(() => {
     if (expiries.length === 0) return null;
@@ -84,7 +109,9 @@ export function OptionsChainPage() {
   const chainQuery = useOptionChain(underlying, expiry, strikeWindow);
   const pcrQuery = useOptionPcr(underlying, expiry);
   const maxPainQuery = useOptionMaxPain(underlying, expiry);
-  const chain = chainQuery.data;
+  // The query keeps the last chain while a new one loads. Never show or pick from another underlying or expiry.
+  const kept = chainQuery.data;
+  const chain = chainQuery.isPlaceholderData && (kept?.underlying !== underlying || kept?.expiry !== expiry) ? undefined : kept;
   const rows = useMemo(() => chain?.chain ?? [], [chain]);
   const pageStrikes = useMemo(() => strikesOf(chain), [chain]);
   const spot = chain?.spot_ltp ?? sessionQuery.data?.spot_ltp ?? null;
@@ -118,13 +145,42 @@ export function OptionsChainPage() {
   }
   const setLegs = (next: PayoffLeg[]) => setLegState({ key: legsKey, legs: next });
 
-  const loading = chainQuery.isLoading || sessionQuery.isLoading || expiriesQuery.isLoading || (expiry == null && !sessionQuery.isError);
-  const chainResult = { ...asResult(chainQuery, { asOf: chain?.updated_at, stale: chain?.stale, warnings: chain?.warnings }), isLoading: loading };
+  function setupState(): Setup {
+    const name = UNDERLYING_LABELS[underlying as OptionUnderlying];
+    if (sessionQuery.isPaused || startSession.isPaused || expiriesQuery.isPaused) {
+      return { text: "No connection. This continues when you are back online." };
+    }
+    if (sessionQuery.isFetching || startSession.isPending || expiriesQuery.isFetching) return "loading";
+    if (sessionQuery.data === undefined || (sessionQuery.isError && !hasSession)) {
+      return { text: `Options for ${name} could not be loaded. ${reason(sessionQuery.error)}`, action: "Retry", onAction: () => void sessionQuery.refetch() };
+    }
+    if (!hasSession) {
+      if (startSession.isError) {
+        return { text: `Option prices could not be started for ${name}. ${reason(startSession.error)}`, action: "Retry", onAction: () => start() };
+      }
+      if (startSession.isSuccess) {
+        return { text: `Option prices for ${name} are not ready yet.`, action: "Try again", onAction: () => start() };
+      }
+      return "loading";
+    }
+    if (expiriesQuery.isError) {
+      return { text: `Expiries for ${name} could not be loaded. ${reason(expiriesQuery.error)}`, action: "Retry", onAction: () => void expiriesQuery.refetch() };
+    }
+    if (expiriesQuery.data === undefined) return "loading";
+    return { text: `No expiries are listed for ${name} right now.`, action: "Check again", onAction: () => void expiriesQuery.refetch() };
+  }
+  const setup = expiry == null ? setupState() : null;
+
+  const chainResult = {
+    ...asResult(chainQuery, { asOf: chain?.updated_at, stale: chain?.stale, warnings: chain?.warnings }),
+    data: chain,
+    isLoading: chainQuery.isLoading || (chainQuery.isPlaceholderData && chainQuery.isFetching),
+  };
 
   const chainPanel = (
     <Panel
       title="Option chain"
-      result={chainResult}
+      result={setup ? undefined : chainResult}
       quietBelowS={30}
       className="min-h-[300px]"
       actions={
@@ -148,10 +204,21 @@ export function OptionsChainPage() {
         </>
       }
     >
+      {setup === "loading" ? (
+        <div aria-busy="true">
+          <SkeletonRows rows={10} />
+        </div>
+      ) : setup ? (
+        <Notice {...setup} />
+      ) : (
       <Body result={chainResult} skeleton={<SkeletonRows rows={10} />} className="flex min-h-0 flex-1 flex-col">
         {() =>
           rows.length === 0 ? (
-            <p className="text-[13px] text-muted-foreground">Prices are on their way. The first prices take a few seconds.</p>
+            <Notice
+              text="No strikes for this expiry yet. Prices are on their way if it was just opened."
+              action="Check again"
+              onAction={() => void chainQuery.refetch()}
+            />
           ) : (
             <ChainTable
               rows={rows}
@@ -167,13 +234,19 @@ export function OptionsChainPage() {
           )
         }
       </Body>
+      )}
       <Warnings warnings={chain?.warnings ?? []} limit={1} />
     </Panel>
   );
 
   const wide = layout === "wide";
-  const oi = <OiPanel underlying={underlying} expiry={expiry} window={oiWindow} spot={spot} chartHeight={280} className="flex-none" />;
-  const smile = <SmilePanel underlying={underlying} expiry={expiry} nextExpiry={nextExpiry} chartHeight={wide ? 280 : 190} className="flex-none" />;
+  // Without an expiry these have nothing to ask for, and their own Retry would send an empty one.
+  const oi = expiry ? (
+    <OiPanel key={`oi-${underlying}`} underlying={underlying} expiry={expiry} window={oiWindow} spot={spot} chartHeight={280} className="flex-none" />
+  ) : null;
+  const smile = expiry ? (
+    <SmilePanel key={`smile-${underlying}`} underlying={underlying} expiry={expiry} nextExpiry={nextExpiry} chartHeight={wide ? 280 : 190} className="flex-none" />
+  ) : null;
   const builder = (
     <BuilderPanel
       legs={legs}
@@ -207,14 +280,39 @@ export function OptionsChainPage() {
     />
   );
 
+  function reviewDraft() {
+    draftRef.current?.scrollIntoView({ block: "start" });
+    draftRef.current?.focus({ preventScroll: true });
+  }
+
   if (phone) {
+    const picked = legs.length > 0;
     return (
       <div className="flex flex-col divide-y">
         {header}
         {chainPanel}
         {oi}
         {smile}
-        {builder}
+        {/* Sits above the deck and tab bar while the chain is on screen, then rests just above the builder. */}
+        <div
+          className={
+            picked
+              ? "sticky bottom-[calc(5.5rem+1px+env(safe-area-inset-bottom))] z-20 flex items-center justify-between gap-3 border-t bg-background px-4 py-1.5"
+              : "sr-only"
+          }
+        >
+          <span role="status" className="text-[13px] font-medium tabular-nums">
+            {picked ? `${legs.length} ${legs.length === 1 ? "leg" : "legs"} selected` : ""}
+          </span>
+          {picked ? (
+            <button type="button" onClick={reviewDraft} className="h-10 rounded-md border px-3 text-[13px] font-medium hover:bg-secondary">
+              Review draft
+            </button>
+          ) : null}
+        </div>
+        <div ref={draftRef} role="group" aria-label="Draft trade" tabIndex={-1} className="scroll-mt-12 outline-none">
+          {builder}
+        </div>
       </div>
     );
   }
@@ -240,6 +338,8 @@ export function OptionsChainPage() {
           </div>
           {view.builder ? (
             builder
+          ) : !expiry ? (
+            <p className="px-4 py-3.5 text-[13px] text-muted-foreground">Open interest and IV show here once an expiry has loaded.</p>
           ) : wide ? (
             <div className="grid shrink-0 grid-cols-2 divide-x">
               {oi}

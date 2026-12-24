@@ -135,5 +135,5 @@ export function CandleChart({ bars, tick = null, lines, theme, intraday, fitKey,
     );
   }, [lines, theme]);
 
-  return <div ref={host} role="img" aria-label={label} className="min-h-[220px] w-full flex-1" />;
+  return <div ref={host} role="img" aria-label={label} className="min-h-[220px] w-full flex-1 lg:min-h-[155px]" />;
 }

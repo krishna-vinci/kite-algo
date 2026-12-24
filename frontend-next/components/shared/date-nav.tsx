@@ -4,6 +4,7 @@ import * as React from "react";
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { istDate } from "@/features/journal/lib/ranges";
 import { cn } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
@@ -37,8 +38,12 @@ function toIso(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
-function todayIso(): string {
-  return toIso(new Date());
+/** The same day `months` away, or the last day of that month when it is shorter. */
+function addMonths(d: Date, months: number): Date {
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth() + months;
+  const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m, Math.min(d.getUTCDate(), lastDay), 12));
 }
 
 function stepDate(iso: string, view: DateNavView, direction: -1 | 1): string {
@@ -51,11 +56,9 @@ function stepDate(iso: string, view: DateNavView, direction: -1 | 1): string {
       d.setUTCDate(d.getUTCDate() + direction * 7);
       break;
     case "month":
-      d.setUTCMonth(d.getUTCMonth() + direction);
-      break;
+      return toIso(addMonths(d, direction));
     case "year":
-      d.setUTCFullYear(d.getUTCFullYear() + direction);
-      break;
+      return toIso(addMonths(d, direction * 12));
   }
   return toIso(d);
 }
@@ -114,10 +117,11 @@ function formatLabel(iso: string, view: DateNavView): string {
 /**
  * DateNav — stateless controlled date navigator with prev / next / today.
  * Stepping logic is view-aware: day ±1d, week ±7d, month ±1mo, year ±1yr.
+ * Today is the day in India, whatever the device's time zone.
  */
 export function DateNav({ date, view, onChange, className }: DateNavProps) {
   const label = formatLabel(date, view);
-  const isToday = date === todayIso();
+  const isToday = date === istDate(new Date());
 
   return (
     <nav
@@ -152,7 +156,7 @@ export function DateNav({ date, view, onChange, className }: DateNavProps) {
         variant="outline"
         size="sm"
         className="ml-1 h-7 px-2.5 text-xs"
-        onClick={() => onChange(todayIso())}
+        onClick={() => onChange(istDate(new Date()))}
         disabled={isToday && view === "day"}
         aria-label="Go to today"
       >

@@ -10,10 +10,12 @@ from backend.assistant import (
     analysis,
     analysis_parser,
     evidence,
+    market_context,
     newsy,
     pi,
     preferences,
     recipes,
+    session_questions,
     store,
     watches,
 )
@@ -111,6 +113,9 @@ def _strategy_link(factory,owner,name):
         return dict(strategy_id=strategy.id,answer=f"Open {strategy.name} to choose a run and review its decisions locally.")
 
 
+FRESH_NOTE = " This is a fresh screen, so your earlier follow-up filters were not applied."
+
+
 async def _screen(result, factory, values):
     try:
         recipe = analysis.validate(values)
@@ -125,6 +130,23 @@ async def _screen(result, factory, values):
         answer=sample.pop("summary"),
         **sample,
     )
+
+
+def _last_analysis(history, scope):
+    """The turn a local follow-up is about. Looks back only past refused follow-ups in this scope."""
+    for turn in reversed(history):
+        if turn.get("scope") != scope:
+            break
+        evidence_found = turn.get("recipe") or turn.get("reference")
+        refused = not evidence_found and not turn.get("card") and (
+            turn.get("skill") == "analysis"
+            # A refused new screen is a change of subject, not a follow-up.
+            or turn.get("analysis_gap")
+            and analysis.needs_last_group(turn.get("text") or "", {})
+        )
+        if not refused:
+            return turn if evidence_found or turn is history[-1] else {}
+    return {}
 
 
 async def answer(message, history, deps, factory, owner):
@@ -154,18 +176,40 @@ async def answer(message, history, deps, factory, owner):
             result,
             answer="Open local Ask Journal or Portfolio events in AI to review private records.",
         )
-    prior = history[-1] if history else {}
+    # Public notices are matched and filtered here. The question never leaves the app.
     if not recipe and message.skill is None:
-        refined = analysis.refine(message.text, prior)
+        if wanted := market_context.notice_request(message.text):
+            card = await market_context.notices(deps, store.now(), *wanted)
+            if card is None:
+                name = market_context.NOTICES[wanted[0]]
+                return dict(result, skill="notices", answer=f"{name}: source unavailable. Nothing was checked.")
+            return dict(result, skill="notices", answer=card.pop("summary"), card=card)
+        if day := session_questions.wanted(message.text):
+            return dict(result, skill="sessions", **await session_questions.lookup(day, store.now()))
+    # A user can change the symbol in the composer without starting a new
+    # thread. Never reuse another scope's cohort, window or model topic.
+    if history and history[-1].get("scope") != message.scope:
+        history = []
+    prior = history[-1] if history else {}
+    # For local follow-ups only. The model still gets the previous turn.
+    last = _last_analysis(history, message.scope)
+    if not recipe and message.skill is None:
+        refined = analysis.refine(message.text, last)
         if refined:
-            return dict(result, skill="analysis", scope="NIFTY", **refined)
+            # Keep the scope that was asked, so a refusal elsewhere never looks like a NIFTY turn.
+            return dict(result, skill="analysis", **refined)
         try:
             parsed = analysis_parser.parse_question(
-                message.text, prior.get("recipe") or prior.get("reference")
+                # An edit starts from the screen itself, before any follow-up filters.
+                message.text, last.get("reference") or last.get("recipe")
             )
         except ValueError as exc:
             return dict(result, answer=str(exc), analysis_gap=True)
         if parsed:
+            # Right after a narrowed answer, a new period still means the whole screen.
+            edits = last is prior and analysis.changes_period(message.text)
+            if not edits and analysis.needs_last_group(message.text, last):
+                return dict(result, skill="analysis", answer=analysis.GROUP_HELP)
             if message.scope != "NIFTY" and not re.search(
                 r"\bnifty ?50\b", message.text, re.I
             ):
@@ -173,7 +217,11 @@ async def answer(message, history, deps, factory, owner):
                     result,
                     answer="These screeners cover NIFTY 50. Select NIFTY or name the index explicitly.",
                 )
-            return await _screen(result, factory, parsed)
+            turn = await _screen(result, factory, parsed)
+            # Only a narrowed answer has a reference, and only a finished screen has a card.
+            if edits and last.get("reference") and turn.get("card"):
+                turn["answer"] += FRESH_NOTE
+            return turn
     if recipe and recipe["kind"] in recipes.SPECIALISTS:
         result.update(
             skill=recipe["kind"],
@@ -206,7 +254,7 @@ async def answer(message, history, deps, factory, owner):
     intent = (
         pi.Intent(skill="workflow", scope="NIFTY", workflow=message.text)
         if recipe and len(message.text) <= 300
-        else await pi.parse(message, history[-1] if history else None)
+        else await pi.parse(message, prior or None)
     )
     if not intent:
         return dict(
@@ -214,6 +262,8 @@ async def answer(message, history, deps, factory, owner):
             answer="Couldn’t interpret that question. Select NIFTY brief, Breadth, News or Events for a direct check.",
         )
     if intent.skill == "analysis":
+        if analysis.needs_last_group(message.text, last):
+            return dict(result, skill="analysis", answer=analysis.GROUP_HELP)
         if message.scope != "NIFTY" and not re.search(r"\bnifty ?50\b", message.text, re.I):
             return dict(result, answer="Select NIFTY or name NIFTY 50 explicitly for this screener.")
         return await _screen(result, factory, dict(kind="analysis", **intent.analysis))

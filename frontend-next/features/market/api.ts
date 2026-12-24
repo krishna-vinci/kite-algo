@@ -11,6 +11,8 @@ import type {
   OptionsSnapshotData,
   ReturnsData,
   VolatilityData,
+  ZerodhaFeed,
+  ZerodhaItem,
 } from "@/features/market/types";
 
 const BASE = "/api/market";
@@ -70,4 +72,8 @@ export function fetchGlobal(signal?: AbortSignal) {
 
 export function fetchCalendar(signal?: AbortSignal) {
   return apiFetch<MarketEnvelope<CalendarEvent[]>>(`${BASE}/calendar`, { signal });
+}
+
+export function fetchZerodha(feed: ZerodhaFeed, signal?: AbortSignal) {
+  return apiFetch<MarketEnvelope<ZerodhaItem[]>>(`${BASE}/zerodha/${feed}`, { signal });
 }

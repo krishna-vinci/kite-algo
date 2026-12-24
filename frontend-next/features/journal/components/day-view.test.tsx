@@ -67,6 +67,48 @@ describe("Journal day view", () => {
     expect(screen.getByRole("region", { name: "NIFTY iron condor" })).toBeInTheDocument();
   });
 
+  describe("strategy subtotals", () => {
+    const pnl = (over: Partial<JournalDay["trades"][number]["pnl"]>) => ({ ...trade().pnl, ...over });
+    const run = (id: string, over: Parameters<typeof trade>[0]) =>
+      trade({ id, idea_id: "si_1", idea_name: "Bull Call Spread", legs: [], ...over });
+    const closed = (id: string, gross: number | null, charges: number | null, net: number | null) =>
+      run(id, { status: "closed", pnl: pnl({ gross, charges, net, freshness: "final" }) });
+    const open = (id: string, gross: number | null) =>
+      run(id, { status: "open", exit: null, pnl: pnl({ gross, charges: null, net: null, freshness: "marked" }) });
+
+    async function group(trades: JournalDay["trades"]) {
+      vi.mocked(fetchJournalDay).mockResolvedValue(day({ trades }));
+      renderWithQueryClient(<DayView environment="live" date="2026-12-16" />);
+      return screen.findByRole("region", { name: "Bull Call Spread" });
+    }
+
+    it("keeps closed results and open marks apart", async () => {
+      const region = await group([closed("c1", 120, 20, 100), closed("c2", 60, 10, 50), open("o1", 208)]);
+      expect(within(region).getByText("Closed, after charges").parentElement).toHaveTextContent("+₹150");
+      expect(within(region).getByText("Open, before charges").parentElement).toHaveTextContent("+₹208");
+      expect(region).not.toHaveTextContent("₹358");
+    });
+
+    it("does not call a closed subtotal net when charges are missing", async () => {
+      const region = await group([closed("c1", 120, 20, 100), closed("c2", 60, null, null)]);
+      expect(within(region).getByText("Closed, before charges").parentElement).toHaveTextContent("+₹180");
+      expect(within(region).queryByText("Closed, after charges")).not.toBeInTheDocument();
+      expect(within(region).getAllByText("Charges incomplete")).toHaveLength(1);
+    });
+
+    it("shows a dash, not a partial sum, when a result is missing", async () => {
+      const region = await group([closed("c1", 120, 20, 100), closed("c2", null, null, null), open("o1", 208), open("o2", null)]);
+      expect(within(region).getByText("Closed, result incomplete").parentElement).toHaveTextContent(/–$/);
+      expect(within(region).getByText("Open, result incomplete").parentElement).toHaveTextContent(/–$/);
+    });
+
+    it("leaves unverified runs out and says so", async () => {
+      const region = await group([closed("c1", 120, 20, 100), run("u1", { status: "unreconciled", pnl: pnl({ gross: 500 }) })]);
+      expect(within(region).getByText("Closed, after charges").parentElement).toHaveTextContent("+₹100");
+      expect(within(region).getByText("1 unverified, not counted")).toBeInTheDocument();
+    });
+  });
+
   it("shows open runs with their mark and writes the review", async () => {
     renderWithQueryClient(<DayView environment="live" date="2026-12-16" />);
     expect(await screen.findByText("Open")).toBeInTheDocument();

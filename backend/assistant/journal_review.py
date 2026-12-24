@@ -50,7 +50,8 @@ def window(q, now):
         raise ValueError("Specify a cutoff time such as 10:15 IST")
     if when:
         if re.fullmatch(r"\d{1,2}:\d{2}", when):
-            suffix = clock[2] if clock else None
+            # The form's time is already 24-hour. Only a time in the question can carry am or pm.
+            suffix = clock[2] if clock and not q.as_of else None
             tm = (
                 datetime.strptime(when + suffix, "%I:%M%p")
                 if suffix
@@ -79,6 +80,18 @@ def window(q, now):
     if not start or not 0 <= (day - start).days < 93:
         raise ValueError("Choose 1–93 days ending on the selected date")
     return datetime.combine(start, time.min, IST), end, bool(when)
+
+
+def period_scope(mode, start, end):
+    """The window an answer used, as IST days and its exact upper bound."""
+    end = end.astimezone(IST)
+    return dict(
+        mode=mode,
+        from_date=start.date().isoformat(),
+        to_date=end.date().isoformat(),
+        through=end.isoformat(),
+        partial=end < datetime.combine(end.date(), time.max, IST),
+    )
 
 
 def metrics(trades):
@@ -549,7 +562,9 @@ def build(db, owner, q, now):
 
     q, words = strategy_analyst.interpret(q, now)
     if analysis := strategy_analyst.answer(db, owner, q, words, now):
-        return analysis
+        # The analyst used this same window for the same interpreted query.
+        start, end, _ = window(q, now)
+        return dict(analysis, period_scope=period_scope(q.mode, start, end))
     start, end, strict = window(q, now)
     rows, warnings, refs = [], [], []
     current = previous = selected = proof = None
@@ -581,6 +596,10 @@ def build(db, owner, q, now):
                 if q.strategy
                 in (t["strategy_id"], t["strategy_name"], t.get("idea_id"))
             ]
+            if not trades and not q.trade_id:
+                warnings.append(
+                    f"No trade in this period matches strategy “{q.strategy}”. Check the exact name or ID."
+                )
         if q.trade_id:
             selected = next(
                 (
@@ -745,7 +764,10 @@ def build(db, owner, q, now):
                 rows.append(
                     dict(label="Adjustment context", value=market_context(db, at))
                 )
+    # A question about one trade is not a question about a period.
+    scope = {} if q.trade_id else dict(period_scope=period_scope(q.mode, start, end))
     return dict(
+        **scope,
         summary=summary,
         card=card,
         trades=refs,

@@ -11,6 +11,7 @@ from backend.market import calendar as calendar_mod
 from backend.market import candles as candles_mod
 from backend.market import global_markets, indices, movers, options_snapshot, returns, volatility
 from backend.market.deps import MarketDeps, get_market_deps
+from backend.market.sources import zerodha
 from backend.market.envelope import (
     SOURCE_UNAVAILABLE_CODE,
     MarketInputError,
@@ -145,3 +146,8 @@ def _register(target: APIRouter) -> None:
 
 _register(router)
 _register(worker_router)
+
+
+@router.get("/zerodha/{feed}")
+async def market_zerodha(feed: zerodha.Feed, deps: MarketDeps = Depends(get_market_deps)):
+    return await _respond(lambda: zerodha.get_feed(deps, feed))

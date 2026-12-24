@@ -11,14 +11,14 @@ import { outcomeParts, runNet } from "@/features/ideas/lib/run";
 import { NetResult } from "@/features/journal/components/net-result";
 import { useJournalDay } from "@/features/journal/hooks/use-journal-v3";
 import { clock, incidentText, reviewLines } from "@/features/journal/lib/day-model";
-import { fromDay } from "@/features/journal/lib/net-result";
+import { fromDay, fromJournalTrade } from "@/features/journal/lib/net-result";
 import { Pnl, StateLabel } from "@/features/strategies/components/strategy-parts";
 import { istDate } from "@/features/journal/lib/ranges";
 import { gainClass, rupees } from "@/lib/format";
 import { percentOf, signedOrDash } from "@/lib/journal/format";
 import type { JournalEnvironment, JournalTrade } from "@/lib/journal/v3";
 
-type Group = { key: string; name: string; href: string; trades: JournalTrade[]; net: number };
+type Group = { key: string; name: string; href: string; trades: JournalTrade[] };
 
 /** One group per strategy. A setup with no strategy keeps its own group. */
 function groupByStrategy(trades: JournalTrade[]): Group[] {
@@ -32,20 +32,65 @@ function groupByStrategy(trades: JournalTrade[]): Group[] {
         name: trade.idea_name ?? trade.strategy_name,
         href: trade.idea_id ? `/strategies/ideas/${encodeURIComponent(trade.idea_id)}` : `/strategies/${encodeURIComponent(trade.strategy_id)}`,
         trades: [],
-        net: 0,
       };
       groups.set(key, group);
     }
     group.trades.push(trade);
-    group.net += runNet(trade) ?? 0;
   }
   for (const group of groups.values()) group.trades.sort((a, b) => (a.opened_at ?? "").localeCompare(b.opened_at ?? ""));
   return [...groups.values()];
 }
 
+type Subtotal = { label: string; value: number | null };
+
+/** The sum, or null when any amount is missing. A missing result is never a zero. */
+function sumKnown(values: (number | null)[]): number | null {
+  let total = 0;
+  for (const value of values) {
+    if (value == null || !Number.isFinite(value)) return null;
+    total += value;
+  }
+  return total;
+}
+
+/** Closed results and open marks stay apart: one is after charges, the other is not. Unverified runs are in neither. */
+function subtotals(trades: JournalTrade[]): Subtotal[] {
+  const closed = trades.filter((trade) => trade.status === "closed");
+  const open = trades.filter((trade) => trade.status === "open");
+  const lines: Subtotal[] = [];
+  if (closed.length > 0) {
+    const net = sumKnown(closed.map((trade) => fromJournalTrade(trade).net));
+    const gross = sumKnown(closed.map((trade) => trade.pnl.gross));
+    if (net != null) lines.push({ label: "Closed, after charges", value: net });
+    else if (gross != null) lines.push({ label: "Closed, before charges", value: gross });
+    else lines.push({ label: "Closed, result incomplete", value: null });
+  }
+  if (open.length > 0) {
+    const marks = sumKnown(open.map((trade) => (trade.pnl.freshness === "unavailable" ? null : runNet(trade))));
+    const old = open.some((trade) => trade.pnl.freshness === "stale");
+    lines.push({ label: marks == null ? "Open, result incomplete" : `Open, before charges${old ? ", old prices" : ""}`, value: marks });
+  }
+  return lines;
+}
+
+function GroupResult({ trades }: Readonly<{ trades: JournalTrade[] }>) {
+  const unverified = trades.filter((trade) => trade.status === "unreconciled").length;
+  return (
+    <div className="flex flex-wrap gap-x-5 gap-y-1 pb-2 text-[13px]">
+      {subtotals(trades).map(({ label, value }) => (
+        <span key={label}>
+          <span className="text-muted-foreground">{label}</span> <Pnl value={value} className="font-medium" />
+        </span>
+      ))}
+      {unverified > 0 ? <span className="text-warn">{unverified} unverified, not counted</span> : null}
+    </div>
+  );
+}
+
 function TradeLine({ trade, onOpen, ask }: Readonly<{ trade: JournalTrade; onOpen: () => void; ask?: ReactNode }>) {
   const outcome = outcomeParts(trade);
   const unverified = trade.status === "unreconciled";
+  const chargesMissing = outcome?.net != null && fromJournalTrade(trade).net == null;
   return (
     <li className="flex items-center border-b">
       <button
@@ -59,6 +104,7 @@ function TradeLine({ trade, onOpen, ask }: Readonly<{ trade: JournalTrade; onOpe
           {outcome ? (
             <span className={gainClass(outcome.net)}>
               {outcome.reason} {signedOrDash(outcome.net)}
+              {chargesMissing ? <span className="block text-xs text-muted-foreground">Charges incomplete</span> : null}
             </span>
           ) : (
             <span className="inline-flex items-center gap-2 max-sm:flex-col max-sm:items-end max-sm:gap-0.5">
@@ -192,8 +238,8 @@ export function DayView({ environment, date }: Readonly<{ environment: JournalEn
             </h2>
             <span className="flex-1" />
             {askLink({ strategy: group.key }, "Ask Journal", `Ask Journal about ${group.name}`, "text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground")}
-            <Pnl value={group.net} />
           </div>
+          <GroupResult trades={group.trades} />
           <ul className="border-t">
             {group.trades.map((trade) => (
               <TradeLine

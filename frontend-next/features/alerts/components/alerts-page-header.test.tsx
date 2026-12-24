@@ -17,6 +17,7 @@ describe("AlertsPageHeader", () => {
         ]}
       />,
     );
+    expect(screen.getByRole("link", { name: "Alerts" }).getAttribute("href")).toBe("/alerts");
     expect(screen.getByText("momentum-scan").getAttribute("href")).toBe("/alerts/screeners/x");
     const current = screen.getByText("Edit");
     expect(current.getAttribute("href")).toBeNull();

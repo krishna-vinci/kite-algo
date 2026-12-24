@@ -1,12 +1,14 @@
 "use client";
 
 import Link from "next/link";
+import { useStrategyLinks } from "@/features/ideas/hooks/use-strategy-links";
 import { ChevronLeftIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { ModeChip } from "@/components/shared/mode-chip";
 import { PageHeader } from "@/components/shared/page";
 import { Button } from "@/components/ui/button";
+import { StrategySectionLink } from "@/features/strategies/components/strategy-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Pnl, StateLabel, TypeChip } from "@/features/strategies/components/strategy-parts";
 import { useArchiveActions, usePauseResume } from "@/features/strategies/hooks/use-strategies-v2";
@@ -21,7 +23,7 @@ import { useNow } from "@/lib/owner/queries";
 import type { ReactNode } from "react";
 
 /**
- * The top of a strategy page: name and chips, P&L today and total, and the actions that matter:
+ * The top of a strategy page: name and chips, one strip with its state and P&L, and the actions that matter:
  * Exit now, Pause or Resume, Edit exits, Run now, Archive. `fallbackActions` show when the live figures cannot be read,
  * so the owner is never left without a way to stop or switch it off.
  */
@@ -57,6 +59,7 @@ export function StrategyDetailHeader({
   stopControl?: ReactNode;
   fallbackActions: ReactNode;
 }>) {
+  const links = useStrategyLinks();
   const now = useNow();
   const pause = usePauseResume();
   const archive = useArchiveActions();
@@ -66,6 +69,10 @@ export function StrategyDetailHeader({
   // Keep the two amounts and timestamp together. The overview can lag the single strategy
   // during a refresh, but still owns unavailable results while fills are reconciling.
   const mark = setup?.setup;
+  const title = mark?.label ?? name;
+  const detail = setup
+    ? [lotsText(setup.setup.lots), row?.next_run_text].filter(Boolean).join(" · ")
+    : row?.next_run_text || description;
   const pnl = row && mark?.id === row.strategy_id && mark.mode === row.mode &&
     row.pnl.today != null && row.pnl.total != null && mark.pnl_today != null && mark.pnl_total != null &&
     mark.as_of && (!row.pnl.as_of || Date.parse(mark.as_of) >= Date.parse(row.pnl.as_of))
@@ -111,59 +118,72 @@ export function StrategyDetailHeader({
   return (
     <div className="flex flex-col gap-3">
       <div>
-        <Link href="/strategies" className="mb-2 inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
-          <ChevronLeftIcon className="size-4" aria-hidden />
-          Strategies
+        <nav aria-label="Back to strategies" className="mb-2 flex items-center gap-1 text-muted-foreground">
+          <Link href={links.list} className="inline-flex shrink-0 items-center gap-1 hover:text-foreground">
+            <ChevronLeftIcon className="size-4" aria-hidden />
+            Strategies
+          </Link>
           {setup ? (
-            <span className="text-dim">
-              {" / "}
-              <span className="hover:text-foreground">{setup.ideaName}</span>
-            </span>
-          ) : row ? (
-            <span className="text-dim"> / {row.type === "options_trade" ? "Options trade" : "Code"}</span>
+            <>
+              <span aria-hidden>/</span>
+              <Link href={links.detail(`/strategies/ideas/${encodeURIComponent(setup.ideaId)}`)} className="truncate hover:text-foreground hover:underline">
+                {setup.ideaName === title ? "All setups" : setup.ideaName}
+              </Link>
+            </>
           ) : null}
-        </Link>
+        </nav>
         <PageHeader
-          title={setup?.setup.label ?? name}
+          title={title}
           badge={
             <span className="flex flex-wrap items-center gap-1.5">
               {row ? <TypeChip kind={row.type} /> : null}
               <ModeChip mode={mode} />
               {authority ? (
-                <span className="text-[13px] text-muted-foreground" title="The selected mode. The Money tab shows whether a permission is active.">
+                <span className="text-[13px] text-muted-foreground" title="The selected mode. Money, under Manage, shows whether a permission is active.">
                   {authority}
                 </span>
               ) : null}
-              {view ? <StateLabel tone={view.tone} className="ml-1.5">{view.label}</StateLabel> : null}
             </span>
           }
-          description={setup ? [setup.ideaName, lotsText(setup.setup.lots)].filter(Boolean).join(" · ") : row?.next_run_text || description}
-          actions={
-            loading ? (
-              <Skeleton className="h-12 w-52" />
-            ) : pnl ? (
-              <dl className="grid grid-cols-2 gap-x-7 gap-y-1 tabular-nums" aria-label="Result of this setup">
-                <div>
-                  <dt className="text-xs text-muted-foreground">P&amp;L today</dt>
-                  <dd className="text-xl font-semibold">
-                    <Pnl value={pnl.today} />
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-muted-foreground">Total P&amp;L</dt>
-                  <dd className="text-xl font-semibold">
-                    <Pnl value={pnl.total} />
-                  </dd>
-                </div>
-                <div className="col-span-2 text-xs text-muted-foreground">
-                  <dt className="sr-only">Basis</dt>
-                  <dd>Before charges{pnl.as_of ? ` · As of ${dayAndTime(pnl.as_of, now)}` : ""}</dd>
-                </div>
-              </dl>
-            ) : null
-          }
+          description={detail !== title ? detail : undefined}
         />
       </div>
+
+      {loading ? (
+        <Skeleton className="h-18 w-full" />
+      ) : row && view && pnl ? (
+        <dl
+          className="grid grid-cols-2 gap-x-6 gap-y-2 border-y py-3 tabular-nums sm:flex sm:flex-wrap sm:gap-x-10"
+          aria-label="Result of this setup"
+        >
+          <div className="max-sm:col-span-2 max-sm:flex max-sm:items-center max-sm:gap-2">
+            <dt className="text-xs text-muted-foreground max-sm:sr-only">State</dt>
+            <dd className="flex items-center sm:min-h-7">
+              <StateLabel tone={view.tone}>{view.label}</StateLabel>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted-foreground">P&amp;L today</dt>
+            <dd className="text-xl font-semibold">
+              <Pnl value={pnl.today} />
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted-foreground">Total P&amp;L</dt>
+            <dd className="text-xl font-semibold">
+              <Pnl value={pnl.total} />
+            </dd>
+          </div>
+          <div className="text-xs text-muted-foreground max-sm:col-span-2 sm:ml-auto sm:self-end">
+            <dt className="sr-only">P&amp;L basis</dt>
+            <dd>
+              <span className={row.mode === "live" ? "font-medium text-live" : "font-medium"}>{executionModeLabel(row.mode)}</span>
+              {" P&L before charges · "}
+              {pnl.as_of ? `As of ${dayAndTime(pnl.as_of, now)}` : "Update time not known"}
+            </dd>
+          </div>
+        </dl>
+      ) : null}
 
       {row && actions ? (
         <div className="flex flex-wrap gap-2">
@@ -190,9 +210,9 @@ export function StrategyDetailHeader({
           ) : null}
           {actions.edit === "settings" ? (
             <Button variant="outline" asChild>
-              <Link href="?tab=schedule" scroll={false}>
+              <StrategySectionLink section="schedule">
                 Edit setup
-              </Link>
+              </StrategySectionLink>
             </Button>
           ) : null}
           {row.type === "code" ? runControl : stopControl}

@@ -118,5 +118,5 @@ export function StraddleChart({
     }
   }, [points, fitKey, visibleBars]);
 
-  return <div ref={host} role="img" aria-label={label} className="min-h-[120px] w-full flex-1" />;
+  return <div ref={host} role="img" aria-label={label} className="min-h-[120px] w-full flex-1 lg:min-h-[96px]" />;
 }

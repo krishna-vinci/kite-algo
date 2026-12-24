@@ -1,8 +1,8 @@
 """What changed since a hosted option job entered. Fills and saved samples only."""
 
 from collections import Counter
-from datetime import timedelta
-from math import gcd
+from datetime import datetime, timedelta
+from math import gcd, isfinite, nan
 
 from sqlalchemy import text
 
@@ -77,26 +77,38 @@ def _samples(db, start, end, tokens):
     ).all()
 
 
+def _average(held, change, average, price):
+    """Average fill price of the signed quantity still held. Not the account's cost."""
+    after = held + change
+    if not held or held * after < 0:  # Opened, or flipped so only the excess is held.
+        return price
+    if held * change > 0:
+        return (average * abs(held) + price * abs(change)) / abs(after)
+    return average  # Reducing never changes it.
+
+
 def _segments(fills, end):
-    """Periods with constant holdings. Consecutive fills of one plan are one change."""
-    segments, held = [], Counter()
+    """Periods with constant holdings. Fills of one plan close in time are one change."""
+    segments, held, averages = [], Counter(), {}
     plan = last = None
     for fill in fills:
         previous, plan = plan, (fill["plan"] or {}).get("plan_id")
-        same = (
-            last is not None
-            and plan == previous
-            and (plan is not None or fill["at"] - last <= STEP)
-        )
+        same = last is not None and plan == previous and fill["at"] - last <= STEP
         last = fill["at"]
         if not same:
             if segments:
                 segments[-1]["end"] = last
             segments.append(dict(began=last, end=end))
-        held[fill["instrument_token"]] += fill["quantity"] * (
-            1 if fill["side"] == "BUY" else -1
+        token = fill["instrument_token"]
+        change = fill["quantity"] * (1 if fill["side"] == "BUY" else -1)
+        price = nan if fill["price"] is None else float(fill["price"])
+        averages[token] = _average(held[token], change, averages.get(token), price)
+        held[token] += change
+        segments[-1].update(
+            start=last,
+            held={t: q for t, q in held.items() if q},
+            averages=dict(averages),
         )
-        segments[-1].update(start=last, held={t: q for t, q in held.items() if q})
     return segments
 
 
@@ -137,8 +149,8 @@ def _expiries(recorded):
     return result
 
 
-def _quotes(sample, held, symbols, expiries):
-    """All held contracts at one sample, or nothing. Never a partial premium."""
+def _quotes(sample, held, since, symbols, expiries):
+    """All held contracts at one sample, quoted since the fill, or nothing."""
     found = {}
     for leg in sample.legs:
         symbol = leg.get("symbol")
@@ -147,6 +159,7 @@ def _quotes(sample, held, symbols, expiries):
             and symbol == symbols[leg["token"]]
             and expiries.get(symbol, leg["expiry"]) == leg["expiry"]
             and 0 <= _age(sample.observed_at, leg.get("updated_at")) <= 90
+            and datetime.fromisoformat(leg["updated_at"]) >= since
         ):
             found[leg["token"]] = leg
     return found if held.keys() == found.keys() else None
@@ -166,11 +179,34 @@ def _premium_label(held):
     return "Net premium · sold minus bought"
 
 
+def _side(quantity):
+    return f"{'BUY' if quantity > 0 else 'SELL'} {abs(quantity)}"
+
+
 def _contracts(held, symbols):
     return ", ".join(
-        f"{'BUY' if q > 0 else 'SELL'} {abs(q)} {symbols[token] or 'unknown contract'}"
+        f"{_side(q)} {symbols[token] or 'unknown contract'}"
         for token, q in held.items()
     )
+
+
+def _change(before, after, symbols):
+    """How the next fills changed each exact contract. Quantities only, never a result."""
+    parts = []
+    for token in {**before, **after}:
+        old, new = before.get(token, 0), after.get(token, 0)
+        if old == new:
+            continue
+        if not old or not new:
+            verb = "opened" if new else "closed"
+            parts.append(f"{verb} {_contracts({token: new or old}, symbols)}")
+            continue
+        verb = "increased" if abs(new) > abs(old) else "reduced"
+        if old * new < 0:
+            verb = "flipped"
+        name = symbols[token] or "unknown contract"
+        parts.append(f"{verb} {name} from {_side(old)} to {_side(new)}")
+    return ", ".join(parts) or "no net change"
 
 
 def _move(first, last):
@@ -188,13 +224,65 @@ def _percent(value):
     return f"{value:.2f}%" if value is not None else "unavailable"
 
 
-def _average_fill(fills, token, quantity):
-    side = "BUY" if quantity > 0 else "SELL"
-    matching = [
-        f for f in fills if f["instrument_token"] == token and f["side"] == side
+def _finite(*values):
+    return all(isinstance(v, (int, float)) and isfinite(v) for v in values)
+
+
+def _step(held, first, last):
+    """Rupee quote move, decay and IV effect between two samples, or None.
+
+    Theta is rupees per calendar day per unit and vega rupees per IV point per unit,
+    both for a bought option, so the signed quantity gives the position's side.
+    Every leg must support the step. Only the IV effect may be None, without vega.
+    """
+    moved = decay = effect = 0.0
+    for token, quantity in held.items():
+        a, b = first[token], last[token]
+        ivs = _iv(a), _iv(b)
+        thetas, vegas = ([leg.get(k) for leg in (a, b)] for k in ("theta", "vega"))
+        times = [datetime.fromisoformat(leg["updated_at"]) for leg in (a, b)]
+        days = (times[1] - times[0]) / timedelta(days=1)
+        if not _finite(*ivs, *thetas) or days < 0:
+            return None
+        moved += quantity * (b["ltp"] - a["ltp"])
+        decay += quantity * sum(thetas) / 2 * days
+        if effect is None or not _finite(*vegas) or min(vegas) < 0:
+            effect = None
+        else:
+            effect += quantity * sum(vegas) / 2 * (ivs[1] - ivs[0])
+    return moved, decay, effect
+
+
+def _estimate(held, complete, possible):
+    """Model estimates summed over short steps only. Gaps and nights are left out."""
+    steps = [
+        (later - at, step)
+        for (at, first), (later, last) in zip(complete, complete[1:])
+        if later - at <= LATE and (step := _step(held, first, last))
     ]
-    total = sum(f["quantity"] for f in matching)
-    return sum(float(f["price"]) * f["quantity"] for f in matching) / total
+    if not steps:
+        return (
+            "unavailable · needs two samples in a row with theta and "
+            "per-strike IV for every leg"
+        )
+    # Add up like with like: never an IV effect from fewer steps than the decay beside it.
+    used = [s for s in steps if s[1][2] is not None] or steps
+    moved, decay = (sum(step[i] for _, step in used) for i in (0, 1))
+    has_vega = used[0][1][2] is not None
+    effect = sum(step[2] for _, step in used) if has_vega else 0.0
+
+    def signed(value):
+        return f"{round(value, 2) + 0.0:+,.2f}"
+
+    iv = f"IV est. {signed(effect)}" if has_vega else "IV est. unavailable without vega"
+    causes = "NIFTY move, other Greeks, quote timing and model error"
+    minutes = round(sum((t for t, _ in used), timedelta()) / timedelta(minutes=1))
+    return (
+        f"quotes {signed(moved)} · decay est. {signed(decay)} · {iv}"
+        f" · left over {signed(moved - decay - effect)}"
+        f" ({causes if has_vega else 'IV, ' + causes})"
+        f" · {len(used)} of {possible} five-minute steps, {minutes} min, no gaps or nights · not P&L"
+    )
 
 
 def _path(samples, segment, symbols, expiries):
@@ -203,7 +291,9 @@ def _path(samples, segment, symbols, expiries):
     ]
     complete = []
     for sample in inside:
-        quotes = _quotes(sample, segment["held"], symbols, expiries)
+        quotes = _quotes(
+            sample, segment["held"], segment["start"], symbols, expiries
+        )
         if quotes:
             complete.append((sample.observed_at, quotes))
     return inside, complete
@@ -260,6 +350,12 @@ def _build(db, job, run, plans, fills, now):
         warnings.append(
             f"The run is {run['status']} but closing fills are missing. Values stop at its last update, {stamp(last['end'])}."
         )
+    # Compare neighbours before flat periods are dropped, so a close is never missed.
+    for old, new in zip(segments, segments[1:]):
+        late = new["start"] > new["began"]
+        old["change"] = _change(old["held"], new["held"], symbols) + (
+            f" by {stamp(new['start'])}" if late else ""
+        )
     segments = [s for s in segments if s["held"]]
     if not segments:
         return _card(
@@ -314,6 +410,11 @@ def _build(db, job, run, plans, fills, now):
         )
 
     inside, complete = _path(samples, current, symbols, expiries)
+    skipped = sum(
+        (b.slot - a.slot) // STEP - 1
+        for a, b in zip(inside, inside[1:])
+        if a.slot.astimezone(IST).date() == b.slot.astimezone(IST).date()
+    )
     summary = []
     if complete:
         path = [(at, _premium(held, quotes)) for at, quotes in complete]
@@ -321,6 +422,10 @@ def _build(db, job, run, plans, fills, now):
             dict(label=_premium_label(held) + " (pts)", value=_move(path[0], path[-1]))
         )
         summary.append(f"{_premium_label(held)} {_move(path[0], path[-1])}")
+        if len(complete) > 1:
+            # Incomplete and missing samples count as steps the estimate does not cover.
+            value = _estimate(held, complete, len(inside) - 1 + skipped)
+            rows.append(dict(label="Model estimates (₹)", value=value))
         _check_timing(
             "complete set of quotes",
             current["start"],
@@ -330,7 +435,7 @@ def _build(db, job, run, plans, fills, now):
             warnings,
         )
     elif samples:
-        warnings.append("No sample has every held contract, so premium is unavailable.")
+        warnings.append("No sample has a quote since the last fill for every held contract, so premium is unavailable.")
 
     spots = [(s.observed_at, s.spot) for s in samples if s.spot]
     if spots:
@@ -346,6 +451,8 @@ def _build(db, job, run, plans, fills, now):
     for token, quantity in held.items():
         side = "BUY" if quantity > 0 else "SELL"
         symbol = symbols[token]
+        average = current["averages"][token]
+        average = average if isfinite(average) else None
         expiry = expiries.get(symbol)
         value = ""
         if complete:
@@ -357,11 +464,13 @@ def _build(db, job, run, plans, fills, now):
                 f" · quote {_display(first['ltp'])} → {_display(last['ltp'])}"
                 f" · IV {_percent(before)} → {_percent(after)}"
             )
+            if before is not None and after is not None:
+                value += f" ({after - before:+.2f} pts)"
         rows.append(
             dict(
                 label=symbol or "Unknown contract",
                 value=f"{side} {abs(quantity)} · expiry {expiry or 'not recorded'}"
-                f" · average {side} fill {_display(_average_fill(fills, token, quantity))}{value}",
+                f" · average {side} fill {_display(average)}{value}",
             )
         )
     if iv_missing:
@@ -370,11 +479,6 @@ def _build(db, job, run, plans, fills, now):
         )
 
     if inside:
-        skipped = sum(
-            (b.slot - a.slot) // STEP - 1
-            for a, b in zip(inside, inside[1:])
-            if a.slot.astimezone(IST).date() == b.slot.astimezone(IST).date()
-        )
         value = f"{len(complete)} of {len(inside)} have every current leg"
         if complete:
             prices = [price for _, price in path]
@@ -397,6 +501,7 @@ def _build(db, job, run, plans, fills, now):
             value += f" · {_premium_label(segment['held']).lower()} {_move(first, last)}"
         else:
             value += " · no complete quotes"
+        value += f" · then {segment['change']}"
         rows.append(
             dict(
                 label=f"Earlier legs · {stamp(segment['start'])} to {stamp(segment['end'])}",

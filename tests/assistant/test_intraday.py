@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timedelta
+from math import hypot, log
 
 import pytest
 
@@ -54,6 +55,177 @@ def test_motion_separates_travel_from_net_and_uses_the_preceding_window():
     assert gap["return_pct"] == 1 and gap["travel_pct"] is None
 
 
+def test_motion_agrees_with_the_moves_shown_beside_it(data):
+    # Exact moves differ (0.12485% after 0.12%), but both show as 0.12.
+    tie = {1: 1000, 2: 1000.60, 3: 1001.20, 4: 1001.80, 5: 1002.45}
+    move = intraday.motion(tie, 5, [2])[0]
+    assert move["return_pct"] > move["prior_pct"]
+    data["prices"]["A"] = tie
+    data["prices"]["B"] = {1: 1000, 2: 999.40, 3: 998.80, 4: 998.20, 5: 997.60}
+    result = run(OPEN + timedelta(minutes=5), windows=[2])
+    shown, before = column(result, "2m %"), column(result, "Preceding 2m %")
+    assert (shown["A"], shown["B"]) == (before["A"], before["B"]) == (0.12, -0.12)
+    motions = column(result, "Motion")
+    assert (motions["A"], motions["B"]) == ("rising steadily", "falling steadily")
+
+
+@pytest.mark.parametrize(
+    "now, prior, state",
+    [
+        # One hundredth apart is visible, so it still counts.
+        (0.13, 0.12, "rising faster"),
+        (0.12, 0.13, "slowing up"),
+        (-0.13, -0.12, "falling faster"),
+        (-0.12, -0.13, "slowing down"),
+        # Moves that show as 0.0 keep their exact direction.
+        (0.002, -0.001, "reversed up"),
+        (-0.002, 0.001, "reversed down"),
+        (0.002, 0, "started rising"),
+        (0.002, 0.001, "rising steadily"),
+        (0, 0.001, "unchanged"),
+    ],
+)
+def test_only_speed_is_compared_at_the_shown_precision(now, prior, state):
+    assert intraday._state(now, prior) == state
+
+
+def test_efficiency_separates_a_trend_from_noise_with_the_same_net_move():
+    def pace(*closes):
+        prices = dict(enumerate(closes, 1))
+        end, window = len(closes), (len(closes) - 1) // 2
+        return intraday._pace(prices, end, intraday.motion(prices, end, [window])[0])
+
+    # Flat, then +2 directly; and +2 after wandering 6.
+    assert pace(100, 100, 100, 101, 102) == (0, 2, 100)
+    assert pace(100, 100, 100, 104, 102) == (0, 6, 33.33)
+    # Direction does not matter, and a quieter window is negative.
+    assert pace(100, 104, 100, 99, 98) == (8, -6, 100)
+    # A round trip travelled; a still price did not.
+    assert pace(100, 100, 100, 101, 100) == (0, 2, 0)
+    assert pace(100, 101, 100, 100, 100) == (2, -2, None)
+    # Each window is measured from its own first price.
+    assert pace(100, 150, 200, 250, 300) == (100, -50, 100)
+
+
+def test_travel_columns_are_appended_and_counted(data):
+    result = run(windows=[60, 15])
+    columns = result["card"]["table"]["columns"]
+    assert columns[2:7] == ["60m %", "Day %", "Preceding 60m %", "Travel %", "Motion"]
+    assert columns[9:13] == ["15m %", "Prior travel %", "Travel change pp", "Efficiency %"]
+    # A and B move one point a minute, from a higher and a lower price than before.
+    assert column(result, "Prior travel %") == {
+        "A": round(60 / 1255 * 100, 2), "B": round(60 / 745 * 100, 2), "C": 0,
+    }
+    assert column(result, "Travel change pp") == {
+        "A": round((60 / 1315 - 60 / 1255) * 100, 2),
+        "B": round((60 / 685 - 60 / 745) * 100, 2),
+        "C": 0,
+    }
+    assert column(result, "Efficiency %") == {"A": 100, "B": 100, "C": None}
+    row = "1 rose, 1 fell, 1 unchanged to 2 decimals (3 of 3 stocks comparable)"
+    assert values(result)["Travel vs preceding 60m"] == row
+    # The row describes every selected stock, not only the listed direction.
+    assert values(run(direction="gainers"))["Travel vs preceding 60m"] == row
+    assert "past prices only" in values(result)["Travel and efficiency"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_travel_never_bridges_a_missing_minute(data):
+    del data["prices"]["A"][280]  # inside the preceding window only
+    del data["prices"]["B"][340]  # inside the latest window only
+    result = run()
+    assert column(result, "Prior travel %") == {"A": None, "B": round(60 / 745 * 100, 2), "C": 0}
+    assert column(result, "Travel change pp") == {"A": None, "B": None, "C": 0}
+    assert column(result, "Efficiency %") == {"A": 100, "B": None, "C": None}
+    # Returns need only the two ends, so they are unaffected.
+    assert None not in column(result, "Preceding 60m %").values()
+    assert values(result)["Travel vs preceding 60m"] == (
+        "0 rose, 0 fell, 1 unchanged to 2 decimals (1 of 3 stocks comparable, 2 missing minutes)"
+    )
+    del data["prices"]["C"][280]
+    assert values(run())["Travel vs preceding 60m"] == (
+        "unavailable, 0 of 3 stocks have every minute of both windows"
+    )
+
+
+def test_travel_comparison_needs_two_windows_of_the_same_session(data):
+    # The first close is one minute after the open, so two hours need 121 minutes.
+    early = run(OPEN + timedelta(minutes=120))
+    assert column(early, "Efficiency %")["A"] == 100
+    for name in ("Prior travel %", "Travel change pp"):
+        assert set(column(early, name).values()) == {None}
+    assert values(early)["Travel vs preceding 60m"] == (
+        "unavailable, two 60m windows need 121 minutes of this session"
+    )
+    ready = run(OPEN + timedelta(minutes=121))
+    assert column(ready, "Prior travel %")["A"] == round(60 / 1001 * 100, 2)
+    assert "3 of 3 stocks comparable" in values(ready)["Travel vs preceding 60m"]
+
+
+def test_volatility_measures_size_and_weighs_large_minutes_more():
+    def volatility(*closes):
+        return intraday._volatility(dict(enumerate(closes, 1)), len(closes), len(closes) - 1)
+
+    up = 100 * log(1.1)
+    assert volatility(100, 110) == volatility(110, 100) == pytest.approx(up)
+    assert volatility(100, 110, 100) == pytest.approx(up * 2**0.5)
+    assert volatility(100, 100, 100) == 0
+    # The same travel in one jump is more volatile than in two steps.
+    steps, jump = {1: 100, 2: 101, 3: 102}, {1: 100, 2: 100, 3: 102}
+    assert intraday._travel(steps, 3, 2) == intraday._travel(jump, 3, 2)
+    assert intraday._volatility(jump, 3, 2) > intraday._volatility(steps, 3, 2)
+
+
+@pytest.mark.parametrize("bad", [None, 0, -1, float("nan"), float("inf")])
+def test_volatility_is_blank_for_an_invalid_or_missing_price(bad):
+    assert intraday._volatility({1: 100, 2: bad, 3: 101}, 3, 2) is None
+    assert intraday._volatility({1: 100, 3: 101}, 3, 2) is None
+    assert intraday._volatility({1: 100, 2: 101}, 2, 2) is None  # before the first close
+
+
+def test_volatility_columns_match_the_cohort_and_the_count(data):
+    result = run(windows=[60, 15])
+    assert result["card"]["table"]["columns"][-2:] == ["Volatility %", "Prior volatility %"]
+
+    def expected(slope, start):
+        path = [1000 + slope * m for m in range(start, start + 61)]
+        return round(100 * hypot(*(log(b / a) for a, b in zip(path, path[1:]))), 2)
+
+    assert column(result, "Volatility %") == {"A": expected(1, 315), "B": expected(-1, 315), "C": 0}
+    assert column(result, "Prior volatility %") == {"A": expected(1, 255), "B": expected(-1, 255), "C": 0}
+    for name, key in (("Volatility %", "volatility_pct"), ("Prior volatility %", "prior_volatility_pct")):
+        assert {m["symbol"]: m[key] for m in result["cohort"]} == column(result, name)
+    # B falls and expands; A rises and contracts. The row covers every selected stock.
+    row = "1 expanded, 1 contracted, 1 unchanged to 2 decimals (3 of 3 stocks comparable)"
+    assert values(result)["Volatility vs preceding 60m"] == row
+    assert values(run(direction="gainers"))["Volatility vs preceding 60m"] == row
+    meaning = values(result)["Volatility"]
+    assert "not annualised" in meaning and "not their direction" in meaning
+    json.dumps(result, allow_nan=False)
+
+
+def test_volatility_needs_every_minute_and_never_looks_ahead(data):
+    early = run(OPEN + timedelta(minutes=120))
+    assert None not in column(early, "Volatility %").values()
+    assert set(column(early, "Prior volatility %").values()) == {None}
+    assert values(early)["Volatility vs preceding 60m"] == (
+        "unavailable, two 60m windows need 121 minutes of this session"
+    )
+    ready = run(OPEN + timedelta(minutes=121))
+    assert None not in column(ready, "Prior volatility %").values()
+    for minute in range(122, 376):
+        data["prices"]["A"][minute] = 5000 + minute % 2 * 1000
+    assert run(OPEN + timedelta(minutes=121)) == ready
+
+    del data["prices"]["B"][30], data["prices"]["C"][90]
+    gaps = run(OPEN + timedelta(minutes=121))
+    assert [name for name, v in column(gaps, "Prior volatility %").items() if v is None] == ["B"]
+    assert [name for name, v in column(gaps, "Volatility %").items() if v is None] == ["C"]
+    assert values(gaps)["Volatility vs preceding 60m"].endswith(
+        "(1 of 3 stocks comparable, 2 missing minutes)"
+    )
+
+
 def test_closed_session_breadth_and_cohort(data):
     result = run(CLOSE + timedelta(hours=3))
     card = result["card"]
@@ -84,8 +256,16 @@ def test_contributions_use_window_start_weights(data):
     )
 
     for member in data["members"]:
+        member["factor_date"] = "2026-01-02"
+    assert any(
+        "previous-close" in w and "Free-float factors dated 2026-01-02." in w
+        for w in run()["card"]["warnings"]
+    )
+
+    for member in data["members"]:
         member["weight_pct"] = None
     result = run()
+    assert not any("factors dated" in w for w in result["card"]["warnings"])
     assert set(column(result, "Est. points").values()) == {None}
     assert "Estimated points, 60m" not in values(result)
     assert any("omitted" in w for w in result["card"]["warnings"])
@@ -150,7 +330,10 @@ def test_open_session_uses_the_newest_synchronized_minute(data):
     assert result["card"]["as_of"] == "2026-01-06T10:59:00+05:30"
     assert not any("closed" in w for w in result["card"]["warnings"])
     assert any("120m" in w for w in result["card"]["warnings"])
-    assert result["card"]["table"]["columns"][-1] == "15m %"
+    assert result["card"]["table"]["columns"][9:] == [
+        "15m %", "Prior travel %", "Travel change pp", "Efficiency %",
+        "Volatility %", "Prior volatility %",
+    ]
 
 
 def test_gaps_fail_instead_of_falling_back(data):

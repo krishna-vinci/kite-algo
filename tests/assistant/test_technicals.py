@@ -1,3 +1,4 @@
+import copy
 import json
 import sys
 from datetime import date, datetime, time, timedelta, timezone
@@ -65,6 +66,7 @@ def test_sector_close_table_points_and_formulas(market):
     assert card["table"]["columns"] == [
         "Symbol", "Close", "EMA 8", "EMA 16", "EMA 50", "RSI 14",
         "Return % (30)", "Weight %", "Points (30)", "twice", "edge", "hot",
+        "EMA alignment",
     ]
     assert [row[0] for row in card["table"]["rows"]] == ["S00", "S01", "S02", "S03", "S04"]
     first = _table(result)["S00"]
@@ -81,6 +83,20 @@ def test_sector_close_table_points_and_formulas(market):
     assert len(card["warnings"]) == 1
 
 
+def test_factor_dates_cover_only_the_sessions_used(market):
+    def warning(**recipe):
+        return technicals.run(market.db, recipe, NOW)["card"]["warnings"][0]
+
+    assert "factors" not in warning()  # no date is known
+    dates = {day: "2026-01-02" if day < DAYS[-5] else "2026-03-01" for day in DAYS}
+    for day, stamp in dates.items():
+        market.data["members"][day] = [
+            dict(m, factor_date=stamp) for m in market.data["members"][day]
+        ]
+    assert "Free-float factors dated from 2026-01-02 to 2026-03-01." in warning()
+    assert "Free-float factors dated 2026-03-01." in warning(lookback=3)
+
+
 def test_missing_close_stays_unavailable(market):
     del market.candles["S01"][DAYS[-4]]
     result = technicals.run(market.db, {}, NOW)
@@ -93,6 +109,67 @@ def test_missing_close_stays_unavailable(market):
     assert rows["Above EMA 8"] == "1 of 49 known"
     warnings = " ".join(result["card"]["warnings"])
     assert "28 of 30 sessions" in warnings and "1 of 50 stocks" in warnings
+
+
+def test_alignment_and_contributors_cover_only_the_selected_stocks(market):
+    result = technicals.run(market.db, dict(sector="Banks"), NOW)
+    rows = _rows(result)
+    assert rows["EMA alignment"] == (
+        "1 up (close > EMA 8 > EMA 16 > EMA 50), 4 down (reverse order), 0 mixed; "
+        "5 of 5 stocks known"
+    )
+    assert rows["Positive estimated points, 30 sessions"] == "1 of 5 known: S00 +40.00"
+    assert rows["Negative estimated points, 30 sessions"] == (
+        "4 of 5 known: S01 -0.23, S02 -0.23, S03 -0.23, S04 -0.23"
+    )
+    table = _table(result)
+    assert (table["S00"]["EMA alignment"], table["S01"]["EMA alignment"]) == ("Up", "Down")
+
+
+def test_alignment_and_contributors_use_only_known_values(market):
+    del market.candles["S01"][DAYS[-4]]
+    result = technicals.run(market.db, {}, NOW)
+    rows = _rows(result)
+    assert rows["EMA alignment"].endswith("48 down (reverse order), 0 mixed; 49 of 50 stocks known")
+    assert _table(result)["S01"]["EMA alignment"] is None
+    # The total stays unavailable, but known stocks are still named and the list is bounded.
+    assert rows["Estimated points, 30 sessions"] == "unavailable"
+    negative = rows["Negative estimated points, 30 sessions"]
+    assert negative.startswith("48 of 49 known: S02 -0.23, ") and negative.endswith("S06 -0.23, 43 more")
+
+    for day in DAYS[-31:]:
+        market.data["members"][day] = [dict(m, weight_pct=None) for m in market.data["members"][day]]
+    rows = _rows(technicals.run(market.db, {}, NOW))
+    assert rows["Positive estimated points, 30 sessions"] == "unavailable"
+    assert rows["Negative estimated points, 30 sessions"] == "unavailable"
+
+
+def test_contributors_follow_the_requested_lookback(market):
+    for day in DAYS[:-5]:
+        market.candles["S01"][day]["close"] = 90
+    label = "Positive estimated points, {} sessions"
+    recipe = dict(sector="Banks")
+    longer = _rows(technicals.run(market.db, recipe, NOW))
+    assert longer[label.format(30)] == "2 of 5 known: S01 +51.92, S00 +40.00"
+    shorter = _rows(technicals.run(market.db, dict(recipe, lookback=3), NOW))
+    assert shorter[label.format(3)] == "1 of 5 known: S00 +40.00"
+
+
+def test_alignment_orders_the_selected_emas_by_period(market):
+    def state(close, short, long):
+        return technicals._alignment(dict(close=close, ema8=short, ema50=long), [50, 8])
+
+    assert (state(12, 11, 10), state(9, 10, 11)) == ("Up", "Down")
+    # Any other order, or a tie at the decimals shown, is mixed.
+    assert state(12, 10, 11) == state(10, 11, 9) == state(12, 11, 11.00001) == "Mixed"
+    assert state(None, 11, 10) is state(12, 11, None) is None
+
+    chosen = _rows(technicals.run(market.db, dict(emas=[21, 5]), NOW))
+    assert "1 up (close > EMA 5 > EMA 21)" in chosen["EMA alignment"]
+    # One EMA is already covered by its own row.
+    single = technicals.run(market.db, dict(emas=[8]), NOW)
+    assert "EMA alignment" not in _rows(single)
+    assert "EMA alignment" not in single["card"]["table"]["columns"]
 
 
 def test_unexplained_jump_never_enters_indicators(market):
@@ -144,6 +221,124 @@ def test_unverified_membership_calendar_or_sector_is_refused(market):
 def test_invalid_recipe_is_refused_before_reading(market, recipe):
     with pytest.raises(ValueError):
         technicals.run(None, recipe, NOW)
+
+
+ADDED = [
+    "Close", "EMA 8", "EMA 16", "EMA 50", "RSI 14", "EMA alignment", "Return % (30)", "Points (30)",
+]
+
+
+def movement(*symbols, as_of=f"{TODAY}T15:30:00+05:30"):
+    """The parts of an intraday result this module reads, already filtered and ordered."""
+    return dict(
+        summary="In the 60 minutes to 15:30 IST, 2 of 50 stocks rose.",
+        card=dict(
+            title="NIFTY 50 gainers, 60 minutes",
+            source="Stored NSE minute candles",
+            as_of=as_of,
+            rows=[dict(label="Breadth, 60m", value="2 up")],
+            warnings=["Intraday note."],
+            table=dict(
+                columns=["Stock", "60m %", "Day %", "Weight %", "Est. points"],
+                rows=[[s, 1.5 - i, 0.2, 2.0, 3.0] for i, s in enumerate(symbols)],
+            ),
+        ),
+        cohort=[dict(symbol=s, return_pct=1.5 - i, day_pct=0.2) for i, s in enumerate(symbols)],
+    )
+
+
+def test_daily_values_join_the_same_stocks_and_keep_the_movement(market):
+    moves, daily = movement("S01", "S00"), technicals.run(market.db, {}, NOW)
+    before = copy.deepcopy((moves, daily))
+    result = technicals.with_daily(moves, daily)
+    json.dumps(result, allow_nan=False)
+    assert (moves, daily) == before  # inputs are never changed
+    card, table = result["card"], result["card"]["table"]
+    assert table["columns"] == [*moves["card"]["table"]["columns"], *ADDED]
+    assert [row[:5] for row in table["rows"]] == moves["card"]["table"]["rows"]
+    assert result["cohort"] == moves["cohort"] and card["as_of"] == moves["card"]["as_of"]
+    source = _table(daily)
+    for row in table["rows"]:
+        assert row[5:] == [source[row[0]][name] for name in ADDED]
+    assert table["rows"][1][-3:] == ["Up", 2, 40]
+    when = "15:30 IST on 31 Mar 2026"
+    assert result["summary"].startswith(moves["summary"])
+    assert when in result["summary"] and when in card["source"]
+    rows = _rows(result)
+    assert "not the intraday move" in rows["Daily columns"]
+    assert rows["Daily coverage"] == "2 of 2 listed stocks have that close"
+    # Counts for all 50 stocks do not describe the two listed here.
+    assert "Advancing, latest session" not in rows and "Stocks" not in rows
+    assert card["warnings"][0] == "Intraday note." and len(card["warnings"]) == 2
+
+
+def test_missing_daily_records_and_values_stay_blank(market):
+    del market.candles["S01"][DAYS[-4]]
+    daily = technicals.run(market.db, {}, NOW)
+    result = technicals.with_daily(movement("NEW", "S01", "S00"), daily)
+    new, partial, _ = result["card"]["table"]["rows"]
+    assert new[5:] == [None] * len(ADDED)
+    assert partial[5] == 99.95 and partial[6] is None
+    assert _rows(result)["Daily coverage"] == "2 of 3 listed stocks have that close"
+    warnings = " ".join(result["card"]["warnings"])
+    assert "No daily record for NEW." in warnings
+    assert "Some daily values are unavailable for S01." in warnings
+    assert "of 50 stocks" not in warnings
+    with pytest.raises(ValueError, match="No daily close is available"):
+        technicals.with_daily(movement("NEW"), daily)
+    assert technicals.with_daily(movement(), daily)["card"]["table"]["rows"] == []
+
+
+def test_daily_columns_follow_the_chosen_periods(market):
+    recipe = dict(emas=[21], rsi=9, lookback=5)
+    result = technicals.with_daily(movement("S00"), technicals.run(market.db, recipe, NOW))
+    assert result["card"]["table"]["columns"][5:] == [
+        "Close", "EMA 21", "RSI 9", "Return % (5)", "Points (5)",
+    ]
+    with pytest.raises(ValueError, match="without formulas"):
+        daily = technicals.run(market.db, dict(formulas={"x": "close * 2"}), NOW)
+        technicals.with_daily(movement("S00"), daily)
+
+
+@pytest.mark.parametrize(
+    "as_of", [f"{TODAY}T15:29:00+05:30", f"{TODAY}T15:30:00", "", None]
+)
+def test_daily_close_after_the_moves_or_without_a_time_is_refused(market, as_of):
+    daily = technicals.run(market.db, {}, NOW)
+    with pytest.raises(ValueError, match="at or before|malformed"):
+        technicals.with_daily(movement("S00", as_of=as_of), daily)
+
+
+def test_an_earlier_daily_close_is_used_and_dated(market):
+    daily = technicals.run(market.db, {}, NOW)
+    later = movement("S00", as_of=f"{TODAY + timedelta(days=1)}T11:00:00+05:30")
+    result = technicals.with_daily(later, daily)
+    assert result["card"]["as_of"] == later["card"]["as_of"]
+    assert "15:30 IST on 31 Mar 2026" in result["summary"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda m, d: d.pop("card"),
+        lambda m, d: m.pop("cohort"),
+        lambda m, d: m["cohort"].reverse(),
+        lambda m, d: m["card"]["table"]["rows"][1].__setitem__(0, "S00"),
+        lambda m, d: d["card"]["table"]["rows"].append(d["card"]["table"]["rows"][0]),
+        lambda m, d: d["card"]["table"]["rows"][0].pop(),
+        lambda m, d: d["card"]["table"]["rows"].append([]),
+        lambda m, d: d["card"]["table"]["columns"].__setitem__(2, "Close"),
+        lambda m, d: d["card"]["table"]["columns"].__setitem__(1, "Price"),
+        lambda m, d: d["card"]["table"]["rows"][0].__setitem__(1, "102"),
+        lambda m, d: d["card"]["table"]["rows"][0].__setitem__(1, float("nan")),
+        lambda m, d: d["card"]["table"]["rows"][0].__setitem__(-1, "Rising"),
+    ],
+)
+def test_unavailable_or_malformed_results_are_refused(market, damage):
+    moves, daily = movement("S00", "S01"), technicals.run(market.db, {}, NOW)
+    damage(moves, daily)
+    with pytest.raises(ValueError):
+        technicals.with_daily(moves, daily)
 
 
 def test_indicators_and_formulas_handle_missing_numbers():

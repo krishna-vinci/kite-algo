@@ -50,7 +50,7 @@ export function AlertsPageHeader({
           </Link>
         )}
         <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1">
-          {trail.map((item, index) => (
+          {trail.map((item, index) => index === 0 && trail.length > 1 && item.href === backHref ? null : (
             <span key={`${item.label}-${index}`} className="flex min-w-0 items-center gap-1">
               <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground/50" aria-hidden />
               {item.href && index < trail.length - 1 ? (

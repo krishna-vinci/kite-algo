@@ -78,6 +78,8 @@ class MarketCache:
         self._redis_getter = redis_getter
         self._memory = _MemoryStore()
         self._inflight: dict[str, asyncio.Future] = {}
+        #: When a failed key may be fetched again. Only keys that ask for ``retry_after`` appear.
+        self._retry_at: dict[str, float] = {}
 
     # -- storage -----------------------------------------------------------------
     def _redis_store(self) -> _RedisStore | None:
@@ -133,11 +135,14 @@ class MarketCache:
         fetch: Callable[[], Awaitable[Any]],
         *,
         source: str,
+        retry_after: float = 0,
     ) -> CacheResult:
         """Serve a fresh cached value, else fetch once (shared by concurrent callers).
 
         On fetch failure the last good value is returned with ``stale=True``; with no
-        value at all this raises :class:`MarketSourceUnavailable`.
+        value at all this raises :class:`MarketSourceUnavailable`. With ``retry_after`` a
+        failed key gives that same answer at once for so many seconds, without a new fetch.
+        Use it for fixed keys only.
         """
         full_key = KEY_PREFIX + key
         record = await self._read(full_key)
@@ -146,9 +151,12 @@ class MarketCache:
 
         task = self._inflight.get(full_key)
         if task is None:
+            if retry_after and self._retry_at.get(full_key, 0) > time.monotonic():
+                return self._fallback(record, source, "failed moments ago")
+            self._retry_at.pop(full_key, None)
             task = asyncio.ensure_future(self._fetch_and_store(full_key, fetch))
             self._inflight[full_key] = task
-            task.add_done_callback(lambda _t, k=full_key: self._inflight.pop(k, None))
+            task.add_done_callback(lambda t, k=full_key: self._finished(t, k, retry_after))
         try:
             fresh = await asyncio.shield(task)
         except MarketSourceUnavailable as exc:
@@ -159,6 +167,12 @@ class MarketCache:
             logger.warning("market fetch failed for %s: %s", key, exc, exc_info=True)
             return self._fallback(record, source, str(exc))
         return CacheResult(fresh["v"], fresh["at"], bool(fresh.get("s")), list(fresh.get("w") or []))
+
+    def _finished(self, task: asyncio.Future, full_key: str, retry_after: float) -> None:
+        self._inflight.pop(full_key, None)
+        # Set here, not by a caller, so it holds even when every caller has stopped waiting.
+        if retry_after and not task.cancelled() and task.exception() is not None:
+            self._retry_at[full_key] = time.monotonic() + retry_after
 
     async def _fetch_and_store(self, full_key: str, fetch: Callable[[], Awaitable[Any]]) -> dict[str, Any]:
         result = await fetch()

@@ -13,6 +13,7 @@ import { PeriodSelector, type Period } from "@/components/shared/period-selector
 import { ModeToggle } from "@/components/workspace/mode-toggle";
 import { EnvironmentSelector } from "@/components/workspace/environment-selector";
 import { useWorkspace } from "@/components/workspace/workspace-provider";
+import { istDate } from "@/features/journal/lib/ranges";
 import { cn } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
@@ -49,18 +50,6 @@ const PERIODS: { value: Period; label: string }[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function todayIso(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-// ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
 
@@ -93,8 +82,8 @@ export function JournalShell({ children }: JournalShellProps) {
   const isMonthView = pathname === "/journal/month";
   const isAnalyticsRoute = pathname.startsWith("/journal/analytics");
 
-  // Current date from URL or today
-  const currentDate = searchParams.get("date") ?? todayIso();
+  // Current date from URL, or today in India (the same default as the day page)
+  const currentDate = searchParams.get("date") ?? istDate(new Date());
 
   // Env + mode from URL with workspace fallback (for bare /journal entry hydration)
   const envParam = searchParams.get("env") ?? selectedEnvironmentId ?? "";

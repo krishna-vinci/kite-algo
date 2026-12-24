@@ -38,33 +38,25 @@ function ProblemBadge({ problems, onOpen }: Readonly<{ problems: DeckProblem[]; 
 }
 
 function SummaryLine({ summary, stale }: Readonly<{ summary: DeckSummary; stale: boolean }>) {
-  const n = (value: number | null) => (value == null ? "–" : String(value));
+  const count = (value: number | null) => value ?? "–";
   return (
-    <span className="flex min-w-0 items-center gap-3 text-[13px] whitespace-nowrap sm:gap-4">
+    <span id="deck-summary" className="flex min-w-0 items-center gap-2 whitespace-nowrap text-[13px] tabular-nums text-muted-foreground sm:gap-4">
       <span>
-        <span className="text-muted-foreground">
-          <span className="max-sm:hidden">P&amp;L today </span>
-          <span className="sm:hidden">P&amp;L </span>
-        </span>
-        <span className={cn("font-semibold tabular-nums", summary.totalPnl == null ? "text-muted-foreground" : gainClass(summary.totalPnl))}>
+        Broker P&amp;L today{" "}
+        <span className={cn("font-semibold", summary.totalPnl != null && gainClass(summary.totalPnl))}>
           {summary.totalPnl == null ? "–" : signedRupees(summary.totalPnl)}
         </span>
       </span>
-      <span className="tabular-nums text-muted-foreground">
-        {n(summary.activeStrategies)} <span className="max-sm:hidden">{summary.activeStrategies === 1 ? "open run" : "open runs"}</span>
-        <span className="sm:hidden">active</span>
-      </span>
-      <span className="tabular-nums text-muted-foreground">
-        {n(summary.workingOrders)} <span className="max-sm:hidden">{summary.workingOrders === 1 ? "working order" : "working orders"}</span>
-        <span className="sm:hidden">open</span>
+      {stale ? <span className="text-xs text-warn">Stale data</span> : null}
+      <span className="max-md:hidden">Runs · {count(summary.liveRuns)} real · {count(summary.practiceRuns)} practice</span>
+      <span className={cn("max-sm:hidden", !stale && !summary.needsAction && !summary.problems.length && "min-[360px]:max-sm:inline")}>
+        {count(summary.workingOrders)} <span className="max-sm:hidden">working </span>{summary.workingOrders === 1 ? "order" : "orders"}
       </span>
       {summary.needsAction ? (
-        <span className="font-medium text-loss tabular-nums">
-          {summary.needsAction} <span className="max-sm:hidden">{summary.needsAction === 1 ? "needs you" : "need you"}</span>
-          <span className="sm:hidden">!</span>
+        <span className={cn("font-medium text-loss", (stale || summary.problems.length > 0) && "max-sm:hidden")}>
+          {summary.needsAction} {summary.needsAction === 1 ? "needs you" : "need you"}
         </span>
       ) : null}
-      {stale ? <span className="text-xs text-warn max-sm:hidden">Prices may be old</span> : null}
     </span>
   );
 }
@@ -80,6 +72,7 @@ function Tabs({ tab, onTab, info }: Readonly<{ tab: DeckTab; onTab: (tab: DeckTa
           id={`deck-tab-${item.value}`}
           aria-selected={tab === item.value}
           aria-controls="deck-panel"
+        aria-describedby="deck-summary"
           aria-keyshortcuts={item.key}
           onClick={() => onTab(item.value)}
           className={cn(
@@ -109,7 +102,7 @@ function DeckBody() {
   const portfolio = useDeckPortfolio();
   const signals = useDeckSignals();
   const alerts = useAlertFeed(open && tab === "alerts");
-  const summary = summarize({ portfolio: portfolio.data, problems: signals.problems, accountDayPnl: signals.accountDayPnl, strategies: signals.strategies.data?.strategies });
+  const summary = summarize({ portfolio: portfolio.isError || portfolio.isPaused ? undefined : portfolio.data, problems: signals.problems, accountDayPnl: signals.accountDayPnl, strategies: signals.strategies.data?.strategies });
   const info = tabInfo({ portfolio: portfolio.data, strategies: signals.strategies.data?.strategies, alerts: alerts.data });
 
   const viewport = typeof window === "undefined" ? 900 : window.innerHeight;
@@ -184,11 +177,12 @@ function DeckBody() {
         onClick={() => setState({ open: !open })}
         aria-expanded={open}
         aria-controls="deck-panel"
+        aria-describedby="deck-summary"
         aria-label={open ? "Collapse the deck" : "Open the deck"}
-        className="flex h-8 min-w-0 items-center gap-3 pl-4 text-left hover:bg-secondary/40 lg:pl-5"
+        className="flex h-8 min-w-0 items-center gap-1 pl-2 text-left sm:gap-3 sm:pl-4 hover:bg-secondary/40 lg:pl-5"
       >
         <ChevronUp className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} aria-hidden />
-        <SummaryLine summary={summary} stale={portfolio.data?.stale === true || portfolio.error != null} />
+        <SummaryLine summary={summary} stale={portfolio.data?.stale === true || portfolio.error != null || portfolio.isPaused || signals.stale} />
       </button>
       <span className="w-3 shrink-0" />
       <ProblemBadge problems={summary.problems} onOpen={openOn} />
