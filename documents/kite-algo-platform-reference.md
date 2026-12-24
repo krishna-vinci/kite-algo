@@ -254,7 +254,7 @@ checks the installed kiteconnect 5.2.2 initializer against a known digest. A dif
 - **Calendar: PARTIAL.** Covers NSE CM holidays only (`backend/broker_api/market/nse_calendar_source.py`,
   `exchange_calendar.py`). There are no imported MCX or CDS calendars; MCX is gated on its own clock instead (§5.3,
   `backend/strategies/market_session.py`), and its holidays stay unverified.
-- **2027 rollover · local change.** The 05:45 IST scheduled refresh still reads the NSE holiday master first.
+- **2027 rollover · deployed 24 December 2026.** The 05:45 IST scheduled refresh still reads the NSE holiday master first.
   From 22 December 2026 through 26 January 2027, if the 2027 list is incomplete, the
   [synchronizer](../backend/broker_api/market/nse_calendar_source.py) can supplement it from
   [Zerodha RSS](https://zerodha.com/marketintel/holiday-calendar/?format=xml). Its weekday closures after excluding
@@ -629,7 +629,7 @@ The [import guide](../frontend-next/features/strategies/components/sdk-draft-gui
 | `options_index_setup_adjustment.py` | An index setup plus premiums and Greeks, with one bounded adjustment |
 | `options_dynamic_straddle.py` | A straddle with wings: entry, delta-threshold resize, days-to-expiry roll, exit. **One decision per run.** |
 | `options_ready_made.py` | One entry per one-off evaluation on a flat setup. Scheduled evaluations manage recurring entries. The server chooses strikes and enforces the attached exits. |
-| `options_intraday_premium.py` | Practice only, not deployed. One hedged NIFTY straddle (500-point wings) or 0.20-delta strangle (300-point wings) a day at 10:20 on a daily schedule. The server owns the ₹3,000 stop, ±250-point index limits and 15:10 exit. Skips expiry day, short sessions, listed dates, RBI rate decision days and high-importance Indian events due before the exit. Saves breadth, top 10 contribution, 60-minute index path, India VIX, IV and estimated Zerodha fees with every decision. These do not filter entries yet. |
+| `options_intraday_premium.py` | Two Practice schedules enabled, first run unverified at the 24 December pre-open check. One hedged NIFTY straddle (500-point wings) or 0.20-delta strangle (300-point wings) a day at 10:20 on a daily schedule. The server owns the ₹3,000 stop, ±250-point index limits and 15:10 exit. Skips expiry day, short sessions, listed dates, RBI rate decision days and high-importance Indian events due before the exit. Saves breadth, top 10 contribution, 60-minute index path, India VIX, IV and estimated Zerodha fees with every decision. These do not filter entries yet. |
 | `run_phase5_acceptance.py` | The acceptance harness (real API, supervisor child, disposable Postgres). Evidence is in `evidence/` (an audit record; never delete). |
 | `simple_entry_exit.py` | Entry and exit in one job, kept alive with a keep-alive loop |
 
@@ -1248,7 +1248,7 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
 
 ## 9. Frontend map (`frontend-next/app/(app)`)
 
-**Navigation and research · local changes, 23 December.** The [walkthrough](plans/2026-12-23-frontend-ux-audit.md)
+**Navigation and research · deployed 24 December.** The [walkthrough](plans/2026-12-23-frontend-ux-audit.md)
 covers the single-setup shortcut, IST Journal dates, matching rows in screeners, retrying an unavailable option chain
 and Ask scope. The [idea list](../backend/api/services/strategy_ideas.py) supplies `sole_setup_id` only for an unambiguous setup.
 The list's mode filter is for navigation. The [assistant](../backend/assistant/service.py) discards the previous
@@ -1276,7 +1276,7 @@ or pre-fill quotes and have no authority over execution, positions or accounting
 
 **On-demand movement history · DEPLOYED (23 Dec 2026).** [Chat](../backend/assistant/service.py), manual previews and [interactive refresh](../backend/assistant/workflow_routes.py) can supplement missing minutes with [read-only Kite history](../backend/assistant/minute_history.py). The database session closes before network I/O. Verified membership and session boundaries still come from [intraday analysis](../backend/assistant/intraday.py). The shared history limiter, three workers, a 25-second waiting budget and a 90-second in-memory cache bound the work. No history ingestion or scheduled recording is enabled by a question. The saved chat can contain the resulting analysis. Background checks and scheduled previews remain storage-only.
 
-**Public briefing · local change, 24 December 2026.** [Today](../frontend-next/features/assistant/components/today.tsx)
+**Public briefing · deployed 24 December 2026.** [Today](../frontend-next/features/assistant/components/today.tsx)
 and the [strategy assistant](../frontend-next/features/strategies/components/strategy-assistant.tsx) share an
 [on-demand panel](../frontend-next/features/assistant/components/market-context.tsx). The signed-in, assistant-enabled
 [GET /api/assistant/market-context](../backend/assistant/router.py) accepts no strategy inputs.
@@ -1297,7 +1297,9 @@ movement and daily technical questions. [Follow-ups](../backend/assistant/analys
 scope and thread. A period edit can run a fresh base calculation. A [saved screener](../frontend-next/features/assistant/components/analysis-library.tsx)
 can retain up to four validated conditions. Ranking answers remain snapshots. Movement can include explicit daily
 [EMA and RSI columns](../backend/assistant/technicals.py) matched by symbol with a separate cutoff. Intraday volatility
-compares complete adjacent windows using the root sum of squared minute log returns. Unknown values do not qualify.
+compares complete adjacent windows using the root sum of squared minute log returns. The [interactive history reader](../backend/assistant/minute_history.py)
+requests the entire preceding path for the first window when there is room for both in the same session.
+Scheduled checks rely on stored candles. Unknown values do not qualify.
 Comparison uses compatible definitions and data timestamps, with no directional delta for tied or unknown times.
 [Ask Journal](../frontend-next/features/assistant/components/journal-ask.tsx) checks the server's
 [period scope](../backend/assistant/journal_review.py) before comparing consecutive completed calendar periods.
@@ -1633,16 +1635,16 @@ and the [Python walkthroughs](../sdk/python/README.md). These changes require ro
   MCP tools `market_indices`, `market_candles`, `market_movers`, `market_volatility`, `market_returns`,
   `market_options_snapshot`, `market_global`, `market_calendar` (`mcp/go/internal/catalog/catalog.json`,
   `dispatch/table.go`). No orders and no writes to trading tables.
-- **Owner only · local change.** [Market → Events](../frontend-next/features/market/components/events-panel.tsx)
+- **Owner only · deployed 24 December 2026.** [Market → Events](../frontend-next/features/market/components/events-panel.tsx)
   keeps the IN/US calendar as default. Selecting a [Zerodha source](../backend/market/sources/zerodha.py) reads
   `GET /api/market/zerodha/{feed}` on demand with a 15-minute cache. `india` reads high and medium India events
   from the HTML calendar, dated in IST without a release time. `bulletin`, `circulars` and `disclosures`
   read RSS publication dates and titles with links to Zerodha or exchange originals. Disclosures cover
   past broker incidents. Each view shows up to 30 entries. These four sources do not drive execution or session hours.
-  Local changes on 24 December add loaded-title search, a high-impact filter for India and a 30-second retry delay
+  The 24 December release adds loaded-title search, a high-impact filter for India and a 30-second retry delay
   per failed feed per process. A cached response keeps its original time. The app distinguishes stale sources from empty
   results and a prior-day copy cannot establish today's notices.
-- Local [Market movers](../frontend-next/features/market/components/movers-panel.tsx) show the top three stocks'
+- [Market movers](../frontend-next/features/market/components/movers-panel.tsx) show the top three stocks'
   share of positive and negative points separately, subject to coverage checks. The [live overlay](../frontend-next/features/market/hooks/use-live-movers.ts)
   waits for the selected index's own daily baseline when changing index or period.
 - Every response is `{data, as_of, source: kite|yfinance|biquote|zerodha|derived, stale, warnings}`. `cache.py` is a Redis

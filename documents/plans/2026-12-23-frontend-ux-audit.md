@@ -1,6 +1,6 @@
 # Reading a trading day in Kite Algo
 
-23 December 2026 · Frontend review and two local implementation passes
+23–24 December 2026 · Frontend review and production verification
 
 The first five seconds should tell you which money is involved, what is open, what changed today and what needs a decision. Keep the next action near its evidence. Leave the broker and execution permissions in charge of what can actually happen.
 
@@ -26,7 +26,7 @@ The [setup header](../../frontend-next/features/strategies/components/strategy-d
 
 On a phone, Sigma, Options, Global and Events are available below Movers. Opening a panel mounts that panel only. The [setup links](../../frontend-next/features/strategies/components/strategy-tabs.tsx) retain parent strategy and intervention context across sections. The [screener](../../frontend-next/features/alerts/components/screener-page.tsx) identifies the selected run by its creation time. The [portfolio](../../frontend-next/features/portfolio/portfolio-page.tsx) labels position P&L explicitly.
 
-## Second pass · local, 23 December
+## Second pass · 23 December
 
 1. **Year-end coverage.** The prior read-only preview failed for 1–6 January with `CALENDAR_RANGE_UNCOVERED`. The [scheduled calendar refresh](../../backend/broker_api/market/nse_calendar_source.py) can fill 2027 NSE cash dates from [Zerodha holidays](https://zerodha.com/marketintel/holiday-calendar/) checked against [NSE CMTR/78111](https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf). After deployment, confirm the refresh succeeded and recheck the two-week preview. Production still needs verification.
 2. **Options.** The [chain](../../frontend-next/features/options/components/options-chain-page.tsx) distinguishes unavailable sessions, missing expiries and empty quotes. Retry keeps the draft. The phone shortcut takes selected legs to review. Launch confirmations stay in place.
@@ -40,3 +40,5 @@ On a phone, Sigma, Options, Global and Events are available below Movers. Openin
 Four Opus 5.6 High sessions reviewed selected source and tests and were reused for the follow-up. The first browser pass used an isolated frontend with read-only requests. Mutations and trading sockets were blocked. Phone and laptop checks covered navigation, mode filters, both setup types, the bottom bar, Safety, Journal and Portfolio. Wide-screen checks included scrolling with the deck open and closed.
 
 The second pass used disposable PostgreSQL for the rollover and setup navigation. Public feed reads succeeded. The Events panel was checked at 360 and 1366 pixels with public feed fixtures. These checks do not qualify broker execution or unattended trading.
+
+On 24 December the deployed frontend passed read-only browser checks at 390 and 1366 pixels. Both sizes opened Assistant, Chat, Screeners and Strategies. The India impact filter, three notice searches, the NSE cash preview and the portfolio's recorded refusal were verified against production. The January preview returned all six requested dates after the scheduled refresh. See the [release log](2026-12-17-autonomous-master-plan.md#591-release-and-pre-open-verification--24-december-2026-ist).
