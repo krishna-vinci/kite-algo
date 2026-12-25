@@ -367,7 +367,7 @@ def _preview_evaluate(doc: WorkflowDocument, rows: List[Dict[str, Any]]) -> dict
     }
 
 
-def capabilities_payload() -> dict:
+def capabilities_payload(session_factory: Any = None) -> dict:
     """Build the discovery payload from the SAME registry the compiler uses.
 
     Kept as a pure function (no request, no auth) so a test can prove that
@@ -387,6 +387,20 @@ def capabilities_payload() -> dict:
             "defaults": dict(spec.get("defaults", {})),
             "inputs": list(spec["inputs"]),
             "outputs": list(spec.get("outputs", ["value"])),
+            # Wording for a rule list, from the same entry that validates it.
+            "title": spec["title"],
+            "label": spec["label"],
+            "group": spec["group"],
+            "unit": spec.get("unit"),
+            "output_labels": dict(spec.get("output_labels", {})),
+            "states": {str(value): text for value, text in spec.get("states", {}).items()},
+            "output_states": {
+                output: {str(value): text for value, text in states.items()}
+                for output, states in spec.get("output_states", {}).items()
+            },
+            "scan_only": bool(spec.get("scan_only")),
+            "daily_only": bool(spec.get("daily_only")),
+            "listed": bool(spec.get("listed", True)),
         }
         for name, spec in sorted(wf_registry.FEATURE_FUNCTIONS.items())
     }
@@ -493,7 +507,7 @@ def capabilities_payload() -> dict:
                 "eligibility is feed-driven and provides no session "
                 "calendar for scheduled scans"
             ),
-            "stored_data_fields": ["change_pct", "turnover"],
+            "stored_data_fields": ["change_pct", "turnover", "weekly_change_pct"],
             "run_statuses": ["running", "complete", "partial", "failed"],
             "tie_break": "instrument identity (EXCHANGE:SYMBOL) ascending",
         },
@@ -501,7 +515,7 @@ def capabilities_payload() -> dict:
         # Derived from the same registry function the universe validator uses,
         # so the authoring UI offers exactly the index lists that will be
         # accepted instead of a hard-coded copy that drifts.
-        "universe_index_source_lists": wf_universes.supported_index_source_lists(),
+        "universe_index_source_lists": wf_universes.ready_lists(session_factory),
     }
 
 

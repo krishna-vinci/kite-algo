@@ -15,7 +15,7 @@ import {
   formatAge,
   formatDuration,
   formatPercent,
-  formatPrice,
+  describeInstrument, formatPrice,
   frequencyOf,
   inferSession,
   needsTimeframe,
@@ -233,5 +233,15 @@ describe("validation presentation", () => {
       "would not fire yet",
     );
     expect(previewSentence(null)).toBeNull();
+  });
+});
+
+describe("contracts", () => {
+  it("names a contract the way a trader says it", () => {
+    const option = { symbol: "NIFTY26DEC24000CE", name: "NIFTY", underlying: "NIFTY", expiry: "2026-12-29", strike: 24000, option_type: "CE" };
+    expect(describeInstrument(option)).toBe("NIFTY 24,000 call, expires 29 Dec 2026");
+    expect(describeInstrument({ ...option, strike: null, option_type: null, instrument_type: "FUT" }))
+      .toBe("NIFTY future, expires 29 Dec 2026");
+    expect(describeInstrument({ symbol: "INFY", name: "INFOSYS" })).toBe("INFOSYS");
   });
 });

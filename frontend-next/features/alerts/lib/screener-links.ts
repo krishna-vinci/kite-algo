@@ -4,7 +4,6 @@ export function screenerLinks(scope: string | null) {
   const extra = account ? `&${account}` : "";
   return {
     classic: `/alerts/screeners?view=classic${extra}`,
-    advanced: `/alerts/screeners/new?mode=advanced${extra}`,
     scopeQuery: account ? `?${account}` : "",
   };
 }

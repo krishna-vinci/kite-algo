@@ -444,3 +444,39 @@ def test_only_the_last_two_payloads_per_exchange_are_kept(engine, publisher_fact
             "SELECT DISTINCT source_exchange, generation_id::text FROM public.instrument_catalog_staging"
         )).fetchall())
     assert kept == {("MCX", first), ("NSE", later[1]), ("NSE", later[2])}
+
+
+def test_contract_search_and_expiry_dates(publisher_factory):
+    """Words match in any order of detail; shares first, then the nearest contract."""
+    def contract(token, symbol, kind, expiry, strike=None):
+        return {
+            "instrument_token": token, "tradingsymbol": symbol, "name": "NIFTY",
+            "instrument_type": kind, "segment": "NFO-FUT" if kind == "FUT" else "NFO-OPT",
+            "exchange": "NFO", "expiry": expiry, "strike": strike,
+        }
+
+    publisher_factory().publish({
+        "NSE": [{**_nse_rows(1)[0], "tradingsymbol": "NIFTYBEES", "name": "NIFTY ETF"}],
+        "NFO": [
+            contract(1, "NIFTY27JAN24000CE", "CE", date(2027, 1, 25), 24000),
+            contract(2, "NIFTY26DEC24000CE", "CE", date(2026, 12, 29), 24000),
+            contract(3, "NIFTY26DEC24000PE", "PE", date(2026, 12, 29), 24000),
+            contract(4, "NIFTY26DECFUT", "FUT", date(2026, 12, 29)),
+        ],
+    })
+    catalog = InstrumentCatalog(db=_session_factory())
+    assert [item.public_key for item in catalog.search("nifty 24000 ce")] == [
+        "NFO:NIFTY26DEC24000CE", "NFO:NIFTY27JAN24000CE",
+    ]
+    assert [item.public_key for item in catalog.search("NIFTY")][:3] == [
+        "NSE:NIFTYBEES", "NFO:NIFTY26DECFUT", "NFO:NIFTY26DEC24000CE",
+    ]
+    assert catalog.expiries({"NFO:NIFTY26DECFUT", "NSE:NIFTYBEES", "NFO:GONE"}) == {
+        "NFO:NIFTY26DECFUT": date(2026, 12, 29),
+    }
+
+
+def _session_factory():
+    from sqlalchemy.orm import sessionmaker
+
+    return sessionmaker(bind=create_engine(CATALOG_DB_URL))

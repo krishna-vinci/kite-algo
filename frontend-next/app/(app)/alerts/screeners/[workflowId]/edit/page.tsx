@@ -9,19 +9,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { AdvancedDefinitionEditor } from "@/features/alerts/components/advanced-definition-editor";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import { AlertsScopeGate } from "@/features/alerts/components/alerts-scope-gate";
-import { ScreenerEditor } from "@/features/alerts/components/screener-editor";
+import { ScanForm } from "@/features/alerts/components/scan-form";
 import { useAlertsWorkflow } from "@/features/alerts/hooks/use-alerts-queries";
 import { alertsErrorMessage, isNotFound } from "@/features/alerts/lib/errors";
-import { documentToScreenerDraft } from "@/features/alerts/lib/screener-authoring";
+import { documentToScan } from "@/features/alerts/lib/scan";
 
-/**
- * Screener edit path.
- *
- * Two lossless routes, never a lossy one: the structured form (which merges on
- * the loaded document so unmodeled fields survive), or — when the definition
- * is not representable — the advanced YAML/JSON editor, rather than a form that
- * would silently drop a field on save.
- */
+/** Changes a saved scan in the form, or as text when the form cannot show all of it. */
 export default function EditScreenerPage() {
   const params = useParams<{ workflowId: string }>();
   const workflowId = typeof params?.workflowId === "string" ? params.workflowId : "";
@@ -61,7 +54,7 @@ function EditScreenerContent({
     );
   }
 
-  const conversion = documentToScreenerDraft(workflow.document);
+  const conversion = documentToScan(workflow.document);
   const expectedRevision =
     workflow.latest_revision?.revision ?? workflow.active_revision?.revision ?? 1;
 
@@ -92,18 +85,10 @@ function EditScreenerContent({
 
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-xs text-muted-foreground">
-        Editing in the structured form. It keeps every field the form does not model.{" "}
-        <Link href={`/alerts/screeners/${workflowId}/edit?advanced=1`} className="underline">
-          Edit as YAML/JSON instead
-        </Link>
-      </p>
-      <ScreenerEditor
-        scope={scope}
-        initialDraft={conversion.draft}
-        baseDocument={workflow.document}
-        edit={{ workflowId, expectedRevision }}
-      />
+      <ScanForm scope={scope} initial={conversion.draft} editing={{ workflowId, revision: expectedRevision, name: workflow.name }} />
+      <Link href={`/alerts/screeners/${workflowId}/edit?advanced=1`} className="w-fit text-xs text-muted-foreground underline">
+        Edit as text instead
+      </Link>
     </div>
   );
 }

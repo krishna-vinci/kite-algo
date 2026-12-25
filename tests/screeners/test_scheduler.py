@@ -651,3 +651,42 @@ class _StubPipeline:
             "data_freshness": {"as_of": as_of.isoformat()},
             "status": "complete",
         }
+
+
+def test_list_changes_compare_trading_days_not_runs(session_factory):
+    """New, still there and dropped, even when a scan ran twice on one day."""
+    repo = ScreenerRunRepository(session_factory)
+    workflow, revision = _activate(session_factory, _doc([]))
+
+    def complete(day, hour, names, status="complete", other=()):
+        moment = datetime(2026, 9, day, hour, tzinfo=timezone.utc)
+        run = repo.claim_run(owner_id=workflow.owner_id, workflow_id=workflow.id, revision_id=revision.id,
+                             occurrence_key=f"{day}-{hour}", scheduled_for=moment, lease_owner="t", lease_ttl_s=60, now=moment)
+        members = [{"instrument_key": n, "passed": True, "exclusion_reason": None, "values": {}, "rank": None, "score": None} for n in names]
+        members += [{"instrument_key": n, "passed": False, "exclusion_reason": why, "values": {}, "rank": None, "score": None} for n, why in other]
+        repo.finalize_run(run.id, "t", status=status, as_of=moment, coverage={}, members=members, now=moment,
+                          data_freshness={"candle_dates": [f"2026-09-{day:02d}"]})
+        return repo.get_run(run.id)
+
+    first = complete(7, 11, ["NSE:A", "NSE:B", "NSE:C"])
+    assert repo.list_changes(first) is None  # nothing earlier to compare with
+    complete(8, 11, ["NSE:A", "NSE:B"])
+    complete(9, 5, ["NSE:Z"], status="partial")  # a partial list is never the comparison
+    complete(9, 6, ["NSE:A", "NSE:D"])
+    again = complete(9, 11, ["NSE:A", "NSE:D"], other=[("NSE:B", "condition_filter")])
+    changes = repo.list_changes(again)
+    assert changes["compared_with"] == "2026-09-08"
+    assert changes["members"] == {
+        "NSE:A": {"change": "continuing", "days_listed": 3, "listed_since": "2026-09-07"},
+        "NSE:D": {"change": "new", "days_listed": 1, "listed_since": "2026-09-09"},
+    }
+    assert changes["dropped"] == [{"instrument_key": "NSE:B", "reason": "condition_filter"}]
+
+
+def test_a_scan_without_a_schedule_never_starts_by_itself(session_factory):
+    doc = _doc([])
+    doc["screener"].pop("schedule")
+    workflow, _revision = _activate(session_factory, doc)
+    after_close = T0.replace(hour=12)
+    assert _open_scheduler(session_factory).poll_once(now=after_close) == 0
+    assert ScreenerRunRepository(session_factory).list_runs("owner-1", workflow.id) == []

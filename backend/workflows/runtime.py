@@ -80,6 +80,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Optional,
     Protocol,
@@ -96,6 +97,7 @@ from backend.workflows.feature_planner import (
 )
 from backend.workflows import external_context, pairs
 from backend.workflows.instrument_bindings import BindingChange, InstrumentBindingRegistry
+from backend.workflows.expiry import end_finished_alerts
 from backend.workflows.models import Stage, WorkflowDocument
 from backend.workflows.parser import WorkflowParseError, parse_workflow_dict
 from backend.workflows import registry
@@ -104,6 +106,8 @@ from backend.workflows.repository import (
     SqlAlchemyWorkflowRepository,
     WorkflowRevision,
 )
+from backend.workflows.trading_time import weekend
+from backend.workflows.watch import WATCH_EXCHANGES, needed_keys
 
 __all__ = [
     "TickSource",
@@ -193,6 +197,16 @@ def _age_hours(acquired_at_iso: str, *, now: Optional[datetime] = None) -> float
         acquired = acquired.replace(tzinfo=timezone.utc)
     reference = now or _utcnow()
     return max(0.0, (reference - acquired).total_seconds() / 3600.0)
+
+
+def _previous_close(payload: Dict[str, Any]) -> Optional[float]:
+    """The previous session's close from a tick; zero means the feed has none."""
+    ohlc = payload.get("ohlc")
+    try:
+        value = float(ohlc["close"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def _parse_ts(raw: Any) -> Optional[datetime]:
@@ -335,7 +349,7 @@ class RedisTickSource:
             self._started = True
             return
         self._fanout = await _get_shared_tick_fanout(self._redis, self._channel)
-        self._queue = await self._fanout.register()
+        self._queue = await self._fanout.register(self._tokens)
         self._started = True
 
     def _freshness_reject(
@@ -366,6 +380,12 @@ class RedisTickSource:
             if age > self._max_tick_age_s:
                 return "stale_tick"
         return None
+
+    def retarget(self, tokens: Dict[int, str]) -> None:
+        """Follow another set of instruments without starting a new feed."""
+        self._tokens = dict(tokens)
+        if self._fanout is not None:
+            _retarget(self._fanout._queues, self._queue, self._tokens)
 
     async def next_observation(self) -> Optional[Observation]:
         if not self._started or (self._queue is None and self._pubsub is None):
@@ -438,6 +458,7 @@ class RedisTickSource:
             ltp=ltp_value,
             received_at=received_at,
             last_trade_time=last_trade_time,
+            prev_close=_previous_close(payload),
         )
 
     async def stop(self) -> None:
@@ -461,6 +482,26 @@ class RedisTickSource:
                 pass
 
 
+def _retarget(queues: Dict[asyncio.Queue, Optional[frozenset]], queue: Any, tokens: Iterable[int]) -> None:
+    if queue in queues:
+        queues[queue] = frozenset(tokens)
+
+
+def _interested(queues: Dict[asyncio.Queue, Optional[frozenset]], payload: Any) -> List[asyncio.Queue]:
+    """Queues that asked for this tick, so a source never sifts the whole market."""
+    if not isinstance(payload, dict):
+        return []
+    try:
+        token = int(payload.get("instrument_token", payload.get("token")))
+    except (TypeError, ValueError):
+        return []
+    return [queue for queue, tokens in list(queues.items()) if tokens is None or token in tokens]
+
+
+def _is_watch(instrument_key: str) -> bool:
+    return instrument_key.partition(":")[0] in WATCH_EXCHANGES
+
+
 class SharedTickFanout:
     """One process-local Redis tick reader with one bounded queue per source."""
 
@@ -468,7 +509,7 @@ class SharedTickFanout:
         self._redis = redis_client
         self._channel = channel
         self._maxsize = max(1, int(maxsize))
-        self._queues: set[asyncio.Queue] = set()
+        self._queues: Dict[asyncio.Queue, Optional[frozenset]] = {}
         self._pubsub: Any = None
         self._task: Optional[asyncio.Task] = None
         self._running = False
@@ -483,15 +524,15 @@ class SharedTickFanout:
         self._running = True
         self._task = asyncio.create_task(self._run())
 
-    async def register(self) -> asyncio.Queue:
+    async def register(self, tokens: Optional[Iterable[int]] = None) -> asyncio.Queue:
         if not self._running:
             await self.start()
         queue: asyncio.Queue = asyncio.Queue(maxsize=self._maxsize)
-        self._queues.add(queue)
+        self._queues[queue] = None if tokens is None else frozenset(tokens)
         return queue
 
     async def unregister(self, queue: asyncio.Queue) -> None:
-        self._queues.discard(queue)
+        self._queues.pop(queue, None)
         if not self._queues:
             await self.stop()
 
@@ -513,7 +554,7 @@ class SharedTickFanout:
                         continue
                     if not isinstance(payload, dict):
                         continue
-                    for queue in list(self._queues):
+                    for queue in _interested(self._queues, payload):
                         try:
                             queue.put_nowait(payload)
                         except asyncio.QueueFull:
@@ -561,11 +602,11 @@ class EmbeddedTickFanout:
     def __init__(self, market_data_runtime: Any, *, maxsize: int = 10000) -> None:
         self._runtime = market_data_runtime
         self._maxsize = max(1, int(maxsize))
-        self._queues: set[asyncio.Queue] = set()
+        self._queues: Dict[asyncio.Queue, Optional[frozenset]] = {}
         self._subscription: Any = None
         self._task: Optional[asyncio.Task] = None
 
-    async def register(self) -> asyncio.Queue:
+    async def register(self, tokens: Optional[Iterable[int]] = None) -> asyncio.Queue:
         if self._task is None or self._task.done():
             self._subscription = self._runtime.subscribe_ticks(
                 maxsize=self._maxsize, name="alerts_workflows"
@@ -574,11 +615,11 @@ class EmbeddedTickFanout:
                 self._run(), name="alerts-workflows-tick-fanout"
             )
         queue: asyncio.Queue = asyncio.Queue(maxsize=self._maxsize)
-        self._queues.add(queue)
+        self._queues[queue] = None if tokens is None else frozenset(tokens)
         return queue
 
     async def unregister(self, queue: asyncio.Queue) -> None:
-        self._queues.discard(queue)
+        self._queues.pop(queue, None)
         if not self._queues:
             await self.stop()
 
@@ -586,7 +627,7 @@ class EmbeddedTickFanout:
         try:
             while self._subscription is not None:
                 payload = await self._subscription.get()
-                for queue in list(self._queues):
+                for queue in _interested(self._queues, payload):
                     try:
                         queue.put_nowait(payload)
                     except asyncio.QueueFull:
@@ -628,8 +669,12 @@ class EmbeddedTickSource(RedisTickSource):
     async def start(self) -> None:
         if self._started:
             return
-        self._queue = await self._embedded_fanout.register()
+        self._queue = await self._embedded_fanout.register(self._tokens)
         self._started = True
+
+    def retarget(self, tokens: Dict[int, str]) -> None:
+        self._tokens = dict(tokens)
+        _retarget(self._embedded_fanout._queues, self._queue, self._tokens)
 
     async def next_observation(self) -> Optional[Observation]:
         if not self._started or self._queue is None:
@@ -844,6 +889,17 @@ class PgCandleHistory:
                 if len(days) == limit:
                     break
         return days
+
+    def sectors(self) -> Dict[str, str]:
+        """Industry of each NSE index member, as the exchange's lists name it."""
+        from sqlalchemy import text
+
+        with self._engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT tradingsymbol, max(sector) FROM public.kite_ticker_tickers "
+                "WHERE sector IS NOT NULL GROUP BY tradingsymbol"
+            )).all()
+        return {f"NSE:{symbol}": str(sector) for symbol, sector in rows}
 
     def recent_bars(self, instrument_key: str, timeframe: str, limit: int) -> List[Observation]:
         token = self._token_for(instrument_key)
@@ -1101,8 +1157,18 @@ class EvaluationWorker:
         pair_max_bar_age_s: float = 0.0,
         ltp_freshness_enabled: bool = True,
         ltp_max_gap_s: float = 300.0,
+        contract_expiries: Optional[Callable[[set[str]], Dict[str, Any]]] = None,
+        closed_on: Callable[[str, Any], bool] = weekend,
+        watch_source_factory: Optional[Callable[[str, dict], TickSource]] = None,
+        position_open: Optional[Callable[[dict], Optional[bool]]] = None,
     ) -> None:
         self.workflow_repo = workflow_repo
+        # Calculated numbers: combined premiums, positions, option strategies.
+        self.watch_source_factory = watch_source_factory
+        self.position_open = position_open
+        # Expiry dates of dated contracts; None switches the clean-up off.
+        self.contract_expiries = contract_expiries
+        self._ended_check_at: Optional[datetime] = None
         self.session_factory = session_factory
         self.channel_resolver = channel_resolver
         self.tick_source_factory = tick_source_factory
@@ -1152,6 +1218,7 @@ class EvaluationWorker:
             cache_max_entries = DEFAULT_RUNTIME_CACHE_MAX_ENTRIES
         self.runtime_cache_max_entries = cache_max_entries
         self._stage_fundamentals_cache = _BoundedLRU(cache_max_entries)
+        self._stage_previous_day_cache = _BoundedLRU(cache_max_entries)
         self._stage_external_cache = _BoundedLRU(cache_max_entries)
         self._stage_pair_cache = _BoundedLRU(cache_max_entries)
 
@@ -1192,6 +1259,7 @@ class EvaluationWorker:
                 workflow_repo,
                 session_factory,
                 channel_resolver=self._channel_resolver_with_health(),
+                closed_on=closed_on,
                 session_provider=session_provider,
                 owner_id=self.owner_id,
                 ownership_lease_s=self.ownership_lease_s,
@@ -1200,6 +1268,7 @@ class EvaluationWorker:
         self._subscriptions: List[ActiveSubscription] = []
         self._ltp_subs: Dict[str, List[ActiveSubscription]] = {}
         self._candle_subs: Dict[Tuple[str, str], List[ActiveSubscription]] = {}
+        self._reads: Dict[Tuple[str, Any], Tuple[TickSource, asyncio.Future]] = {}
         self._tick_sources: Dict[str, TickSource] = {}
         self._candle_sources: Dict[Tuple[str, str], TickSource] = {}
         # Phase 2 (F8): shared feature computation + layered plans.
@@ -1263,7 +1332,7 @@ class EvaluationWorker:
             # supervisor restart with backoff rather than starting half-blind.
             logger.error("could not load active subscriptions", exc_info=True)
             raise
-        await self._resolve_instrument_tokens({sub.instrument_key for sub in self._subscriptions})
+        await self._resolve_instrument_tokens({key for sub in self._subscriptions for key in needed_keys(sub)})
         self._refresh_unresolved_instruments()
 
         self._ltp_subs = {}
@@ -1288,11 +1357,12 @@ class EvaluationWorker:
 
         for instrument_key in sorted(self._ltp_subs):
             try:
-                source = self.tick_source_factory(instrument_key)
+                source = self._new_tick_source(instrument_key)
                 await source.start()
                 self._tick_sources[instrument_key] = source
             except Exception as exc:
                 self._note_instrument_failure(instrument_key, "tick_source", exc)
+        self._retarget_watches()
         for (instrument_key, timeframe) in sorted(self._candle_subs):
             try:
                 source = self.candle_source_factory(instrument_key, timeframe)
@@ -1328,6 +1398,12 @@ class EvaluationWorker:
     async def stop(self) -> None:
         self._running = False
         await self._cancel_bg_tasks()
+        loop = asyncio.get_running_loop()
+        reads = [task for _source, task in self._reads.values() if task.get_loop() is loop]
+        self._reads = {}
+        for task in reads:
+            task.cancel()
+        await asyncio.gather(*reads, return_exceptions=True)
         for source in list(self._tick_sources.values()) + list(self._candle_sources.values()):
             try:
                 await source.stop()
@@ -1360,61 +1436,82 @@ class EvaluationWorker:
             while self._running:
                 progressed = await self.poll_once()
                 if not progressed:
-                    await asyncio.sleep(self.poll_interval_s)
+                    # Open reads wake the loop themselves; pause only briefly.
+                    await asyncio.sleep(min(self.poll_interval_s, 0.1) if self._reads else self.poll_interval_s)
         except asyncio.CancelledError:
             await self.stop()
             raise
 
+    async def _next_reads(self) -> List[Tuple[str, Any, TickSource, asyncio.Task]]:
+        """Reads that have finished, waiting briefly for the first one.
+
+        Every source keeps one read open, so a quiet instrument never delays
+        an alert on a busy one.
+        """
+        tables = (
+            ("tick", self._tick_sources),
+            ("candle", self._candle_sources),
+            ("feature", self._feature_sources),
+        )
+        live = {(kind, key): source for kind, table in tables for key, source in table.items()}
+        for slot, (source, task) in list(self._reads.items()):
+            if live.get(slot) is not source:
+                del self._reads[slot]
+                if not task.get_loop().is_closed():
+                    task.cancel()
+        for slot, source in live.items():
+            if slot not in self._reads:
+                self._reads[slot] = (source, asyncio.ensure_future(source.next_observation()))
+        if not self._reads:
+            return []
+        await asyncio.wait(
+            [task for _source, task in self._reads.values()],
+            timeout=1.0, return_when=asyncio.FIRST_COMPLETED,
+        )
+        # A read may have been dropped while this waited; a failed source is
+        # re-read only after its rebuild.
+        return [
+            (kind, key, *self._reads.pop((kind, key)))
+            for kind, key in live
+            if (kind, key) in self._reads and self._reads[(kind, key)][1].done()
+        ]
+
     async def poll_once(self) -> bool:
-        """Drain every feed source once. True when any observation arrived."""
+        """Handle every observation that is ready. True when any arrived."""
         await self._rebuild_due_sources()
         saw_any = False
-        for instrument_key, source in list(self._tick_sources.items()):
+        for kind, key, source, read in await self._next_reads():
             try:
-                obs = await source.next_observation()
+                obs = read.result()
+            except asyncio.CancelledError:
+                continue
             except Exception:
-                await self._handle_source_failure("tick", instrument_key, source)
+                # The kind is distinct so a feature-source failure cannot pop
+                # from (or rebuild into) the dispatch candle-source table.
+                await self._handle_source_failure(kind, key, source)
                 continue
             if obs is None:
                 continue
             saw_any = True
-            # Phase 6 6A.0: an accepted LTP tick resets the staleness clock for
-            # this instrument, so health ages from real receipts.
-            self._remember_accepted_tick(instrument_key, obs)
-            for sub in self._ltp_subs.get(instrument_key, ()):
-                features, layers = self._plan_dispatch(sub)
-                self._dispatch(sub, obs, features=features, layers=layers)
-        for key, source in list(self._candle_sources.items()):
-            try:
-                obs = await source.next_observation()
-            except Exception:
-                await self._handle_source_failure("candle", key, source)
+            if kind == "tick":
+                # Phase 6 6A.0: an accepted LTP tick resets the staleness clock
+                # for this instrument, so health ages from real receipts.
+                self._remember_accepted_tick(key, obs)
+                for sub in self._ltp_subs.get(key, ()):
+                    features, layers = self._plan_dispatch(sub)
+                    self._dispatch(sub, obs, features=features, layers=layers)
                 continue
-            if obs is None:
-                continue
-            saw_any = True
             # F8: one window update + one feature computation per event,
-            # shared by every rule that dispatches on this bar.
+            # shared by every rule that dispatches on this bar. Feature-only
+            # windows (upstream timeframes of layered chains) dispatch to none.
             snapshot = self.feature_engine.on_bar(key[0], key[1], obs)
+            if kind == "feature":
+                continue
             for sub in self._candle_subs.get(key, ()):
                 features, layers = self._plan_dispatch(sub)
                 if features is None:
                     features = dict(snapshot) if snapshot else None
                 self._dispatch(sub, obs, features=features, layers=layers)
-        # Feature-only windows (upstream timeframes of layered chains): their
-        # completions update the shared snapshots but dispatch to no rule.
-        for key, source in list(self._feature_sources.items()):
-            try:
-                obs = await source.next_observation()
-            except Exception:
-                # Distinct kind: a feature-source failure must not pop from
-                # (or rebuild into) the dispatch candle-source table.
-                await self._handle_source_failure("feature", key, source)
-                continue
-            if obs is None:
-                continue
-            saw_any = True
-            self.feature_engine.on_bar(key[0], key[1], obs)
         return saw_any
 
     # ------------------------------------------------------------------
@@ -1448,9 +1545,11 @@ class EvaluationWorker:
         # Universe membership first: newly admitted members must be part of
         # THIS pass's added set so they are indexed and warmed before dispatch.
         await self._sync_universe_memberships()
+        self._end_finished_alerts()
         current = list(self.workflow_repo.list_active_subscriptions())
+        self._follow_the_money(current)
         change = await self._resolve_instrument_tokens(
-            {sub.instrument_key for sub in current}
+            {key for sub in current for key in needed_keys(sub)}
         )
         if change is not None and (change.added or change.changed):
             # A token moved: re-persist the catalog provenance, then RELOAD so
@@ -1472,9 +1571,10 @@ class EvaluationWorker:
             self._drop_subscription(sub)
         self._prune_orphan_sources()
         await self._sync_feature_sources()
-        self._refresh_unresolved_instruments()
 
         self._subscriptions = current
+        self._retarget_watches()
+        self._refresh_unresolved_instruments()
         self.health["last_refresh_at"] = _utcnow().isoformat()
         if added or removed:
             logger.info(
@@ -1482,6 +1582,48 @@ class EvaluationWorker:
                 len(added), len(removed), len(current),
             )
         return {"added": len(added), "removed": len(removed)}
+
+    def _new_tick_source(self, instrument_key: str) -> TickSource:
+        if not _is_watch(instrument_key):
+            return self.tick_source_factory(instrument_key)
+        spec = self._ltp_subs[instrument_key][0].document["watch"]
+        return self.watch_source_factory(instrument_key, spec)
+
+    def _follow_the_money(self, current: Sequence[ActiveSubscription]) -> None:
+        """Save which contracts a moving strike needs now, so that whichever
+        process owns the market subscriptions streams them."""
+        for sub in current:
+            source = self._tick_sources.get(sub.instrument_key) if _is_watch(sub.instrument_key) else None
+            wanted = getattr(source, "wanted", lambda: None)()
+            if wanted and wanted != needed_keys(sub):
+                self.workflow_repo.set_watch_keys(sub.id, wanted)
+                sub.config["watch_keys"] = wanted
+
+    def _retarget_watches(self) -> None:
+        for sub in self._subscriptions:
+            source = self._tick_sources.get(sub.instrument_key) if _is_watch(sub.instrument_key) else None
+            if source is not None:
+                tokens = {key: self.bindings.get(key) for key in needed_keys(sub)}
+                source.retarget({token: key for key, token in tokens.items() if token is not None})
+
+    def _end_finished_alerts(self) -> None:
+        """Once a minute, end alerts past their end date or their contract."""
+        if self.contract_expiries is None:
+            return
+        now = _utcnow()
+        if self._ended_check_at is not None and now < self._ended_check_at:
+            return
+        self._ended_check_at = now + timedelta(seconds=60)
+        try:
+            ended = end_finished_alerts(
+                self.workflow_repo, self.session_factory, self.service._resolve_channels,
+                self.contract_expiries, now=now, position_open=self.position_open,
+            )
+            if ended:
+                logger.info("%d alert(s) ended", ended)
+        except Exception:
+            self.health["refresh_failures"] += 1
+            logger.warning("ending finished alerts failed; retrying", exc_info=True)
 
     @property
     def instrument_tokens(self) -> Dict[str, int]:
@@ -1699,10 +1841,10 @@ class EvaluationWorker:
         """Expose active subscriptions with no accepted token binding."""
         tokens = self.bindings.snapshot()
         if not tokens:
-            self.health["unresolved_instruments"] = len(self._subscriptions)
+            self.health["unresolved_instruments"] = sum(1 for sub in self._subscriptions if needed_keys(sub))
             return
         self.health["unresolved_instruments"] = sum(
-            1 for sub in self._subscriptions if sub.instrument_key not in tokens
+            1 for sub in self._subscriptions if any(key not in tokens for key in needed_keys(sub))
         )
 
     async def _sync_universe_memberships(self) -> None:
@@ -1888,6 +2030,8 @@ class EvaluationWorker:
         """
         needed: Dict[Tuple[str, str], bool] = {}
         for sub in self._subscriptions:
+            if _is_watch(sub.instrument_key):
+                continue  # a calculated number has no candles
             plan = self._sub_plans.get(sub.id)
             if plan is None:
                 plan = build_subscription_plan(self._document_for(sub), sub.stage_id)
@@ -1961,7 +2105,7 @@ class EvaluationWorker:
             await self._warm_candle_group(key[0], key[1], [sub])
         elif stage is not None and stage.clock == "ltp":
             if sub.instrument_key not in self._tick_sources:
-                source = self.tick_source_factory(sub.instrument_key)
+                source = self._new_tick_source(sub.instrument_key)
                 await source.start()
                 self._tick_sources[sub.instrument_key] = source
 
@@ -2365,7 +2509,11 @@ class EvaluationWorker:
             # Only catalog-managed bindings gate rebuilds; deployments without
             # a resolver (tests, env-token mode) rebuild unconditionally.
             binding_key = key if kind == "tick" else key[0]
-            if self.instrument_resolver is not None and self.bindings.get(binding_key) is None:
+            if (
+                self.instrument_resolver is not None
+                and self.bindings.get(binding_key) is None
+                and not _is_watch(binding_key)
+            ):
                 logger.info(
                     "skipping rebuild of %s feed source for %s: instrument is not bound",
                     kind, key,
@@ -2373,7 +2521,7 @@ class EvaluationWorker:
                 continue
             try:
                 if kind == "tick":
-                    source = self.tick_source_factory(key)
+                    source = self._new_tick_source(key)
                     await source.start()
                     self._tick_sources[key] = source
                 elif kind == "feature":
@@ -2657,6 +2805,22 @@ class EvaluationWorker:
                 out[key] = {"value": result.value, "head_ts": result.head_ts.isoformat()}
         return out
 
+    def _stage_needs_previous_day(self, sub: ActiveSubscription) -> bool:
+        """Whether this rule reads the previous day's levels. They cost one
+        query per observation, so rules that do not use them never ask."""
+        cache_key = (sub.revision_id, sub.stage_id)
+        cached = self._stage_previous_day_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        document = self._document_for(sub)
+        stage = self._stage_for(sub)
+        needed = stage is not None and any(
+            registry.stage_uses_previous_day(s)
+            for s in (stage, *stage_chain(document, sub.stage_id))
+        )
+        self._stage_previous_day_cache[cache_key] = needed
+        return needed
+
     def _stage_needs_fundamentals(self, sub: ActiveSubscription) -> bool:
         """Whether this subscription's stage — or any ancestor stage of its
         layer chain — can reference fundamentals fields (cached per
@@ -2732,7 +2896,7 @@ class EvaluationWorker:
     ) -> None:
         context = None
         levels_loader = getattr(self.candle_history, "previous_session_levels", None)
-        if callable(levels_loader):
+        if callable(levels_loader) and self._stage_needs_previous_day(sub):
             try:
                 context = levels_loader(sub.instrument_key, obs.ts)
                 if context is None:

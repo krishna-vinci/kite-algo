@@ -14,13 +14,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  alertIndicators,
   indicatorOperand,
   operatorGroup,
   operatorLabel,
   type Condition,
   type Operand,
 } from "@/features/alerts/lib/authoring";
-import { describeOperand, indicatorName } from "@/features/alerts/lib/plain-language";
+import { describeOperand } from "@/features/alerts/lib/plain-language";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 
 type OperandEditorProps = Readonly<{
@@ -31,7 +32,8 @@ type OperandEditorProps = Readonly<{
 }>;
 
 function OperandEditor({ value, onChange, capabilities, label }: OperandEditorProps) {
-  const indicatorOptions = Object.keys(capabilities.features).sort();
+  const indicators = alertIndicators(capabilities.features, value.kind === "indicator" ? value.name : undefined);
+  const indicatorOptions = indicators.map(({ name }) => name);
   const indicatorBounds =
     value.kind === "indicator" ? capabilities.features[value.name]?.params?.period : undefined;
 
@@ -91,9 +93,9 @@ function OperandEditor({ value, onChange, capabilities, label }: OperandEditorPr
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {indicatorOptions.map((indicator) => (
-                <SelectItem key={indicator} value={indicator}>
-                  {indicatorName(indicator)}
+              {indicators.map(({ name, title }) => (
+                <SelectItem key={name} value={name}>
+                  {title}
                 </SelectItem>
               ))}
             </SelectContent>

@@ -1,0 +1,1268 @@
+{
+ "features": {
+  "above_low": {
+   "daily_only": false,
+   "defaults": {
+    "period": 252
+   },
+   "group": "Price",
+   "inputs": [
+    "low",
+    "close"
+   ],
+   "label": "distance above the {size} low",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Distance above the low",
+   "unit": "percent"
+  },
+  "adx": {
+   "daily_only": false,
+   "defaults": {
+    "period": 14
+   },
+   "group": "Trend",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "ADX {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 100,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Trend strength (ADX)",
+   "unit": null
+  },
+  "atr": {
+   "daily_only": false,
+   "defaults": {
+    "period": 14
+   },
+   "group": "Volatility",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "ATR {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Average range (ATR)",
+   "unit": "price"
+  },
+  "atr_percent": {
+   "daily_only": false,
+   "defaults": {
+    "period": 14
+   },
+   "group": "Volatility",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "ATR {n} as % of price",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Average range, % of price",
+   "unit": "percent"
+  },
+  "average_slope": {
+   "daily_only": false,
+   "defaults": {
+    "over": 10,
+    "period": 50
+   },
+   "group": "Trend",
+   "inputs": [
+    "close"
+   ],
+   "label": "change of the SMA {n} over {over}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "over": {
+     "max": 100,
+     "min": 1
+    },
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Slope of the average",
+   "unit": "percent"
+  },
+  "average_turnover": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Volume",
+   "inputs": [
+    "close",
+    "volume"
+   ],
+   "label": "{size} average turnover",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Average money traded",
+   "unit": "rupees"
+  },
+  "below_high": {
+   "daily_only": false,
+   "defaults": {
+    "period": 252
+   },
+   "group": "Price",
+   "inputs": [
+    "high",
+    "close"
+   ],
+   "label": "distance below the {size} high",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Distance below the high",
+   "unit": "percent"
+  },
+  "bollinger": {
+   "daily_only": false,
+   "defaults": {
+    "num_std": 2.0,
+    "period": 20
+   },
+   "group": "Volatility",
+   "inputs": [
+    "close"
+   ],
+   "label": "Bollinger {n}/{num_std}",
+   "listed": true,
+   "output_labels": {
+    "lower": "lower band",
+    "mid": "middle band",
+    "upper": "upper band"
+   },
+   "output_states": {},
+   "outputs": [
+    "mid",
+    "upper",
+    "lower"
+   ],
+   "params": {
+    "num_std": {
+     "max": 10.0,
+     "min": 0.1
+    },
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Bollinger band",
+   "unit": "price"
+  },
+  "bollinger_width": {
+   "daily_only": false,
+   "defaults": {
+    "num_std": 2.0,
+    "period": 20
+   },
+   "group": "Volatility",
+   "inputs": [
+    "close"
+   ],
+   "label": "Bollinger {n}/{num_std} width",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "num_std": {
+     "max": 10.0,
+     "min": 0.1
+    },
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Bollinger band width",
+   "unit": "percent"
+  },
+  "change_over": {
+   "daily_only": false,
+   "defaults": {
+    "period": 5
+   },
+   "group": "Price",
+   "inputs": [
+    "close"
+   ],
+   "label": "change over {period}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 1
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Change over some days",
+   "unit": "percent"
+  },
+  "close_position": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Candles",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "close within the candle's range",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {},
+   "title": "Close within the day's range",
+   "unit": "percent"
+  },
+  "doji": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Candles",
+   "inputs": [
+    "open",
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "doji",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {
+    "1": "doji candle"
+   },
+   "title": "Doji",
+   "unit": null
+  },
+  "ema": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Trend",
+   "inputs": [
+    "close"
+   ],
+   "label": "EMA {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Exponential average (EMA)",
+   "unit": "price"
+  },
+  "engulfing": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Candles",
+   "inputs": [
+    "open",
+    "close"
+   ],
+   "label": "engulfing candle",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {
+    "-1": "bearish engulfing candle",
+    "1": "bullish engulfing candle"
+   },
+   "title": "Engulfing candle",
+   "unit": null
+  },
+  "gap": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Price",
+   "inputs": [
+    "open",
+    "close"
+   ],
+   "label": "opening gap",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {},
+   "title": "Gap at the open",
+   "unit": "percent"
+  },
+  "hammer": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Candles",
+   "inputs": [
+    "open",
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "hammer",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {
+    "-1": "shooting star candle",
+    "1": "hammer candle"
+   },
+   "title": "Hammer or shooting star",
+   "unit": null
+  },
+  "highest": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Breakout",
+   "inputs": [
+    "high"
+   ],
+   "label": "previous {size} high",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 1
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "High of earlier days",
+   "unit": "price"
+  },
+  "inside_bar": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Volatility",
+   "inputs": [
+    "high",
+    "low"
+   ],
+   "label": "inside bar",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {
+    "1": "range is inside the previous candle"
+   },
+   "title": "Inside bar",
+   "unit": null
+  },
+  "lowest": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Breakout",
+   "inputs": [
+    "low"
+   ],
+   "label": "previous {size} low",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 1
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Low of earlier days",
+   "unit": "price"
+  },
+  "macd": {
+   "daily_only": false,
+   "defaults": {
+    "fast": 12,
+    "signal": 9,
+    "slow": 26
+   },
+   "group": "Trend",
+   "inputs": [
+    "close"
+   ],
+   "label": "MACD {fast}/{slow}/{signal}",
+   "listed": true,
+   "output_labels": {
+    "hist": "histogram",
+    "macd": "line",
+    "signal": "signal line"
+   },
+   "output_states": {},
+   "outputs": [
+    "macd",
+    "signal",
+    "hist"
+   ],
+   "params": {
+    "fast": {
+     "max": 200,
+     "min": 2
+    },
+    "signal": {
+     "max": 200,
+     "min": 2
+    },
+    "slow": {
+     "max": 400,
+     "min": 3
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "MACD",
+   "unit": null
+  },
+  "minus_di": {
+   "daily_only": false,
+   "defaults": {
+    "period": 14
+   },
+   "group": "Trend",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "\u2212DI {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 100,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Downward pressure (\u2212DI)",
+   "unit": null
+  },
+  "narrow_range": {
+   "daily_only": false,
+   "defaults": {
+    "period": 7
+   },
+   "group": "Volatility",
+   "inputs": [
+    "high",
+    "low"
+   ],
+   "label": "narrow range {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 100,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {
+    "1": "narrowest range of the last {period}"
+   },
+   "title": "Narrowest range (NR7)",
+   "unit": null
+  },
+  "obv_change": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Volume",
+   "inputs": [
+    "close",
+    "volume"
+   ],
+   "label": "OBV change over {period}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Buying against selling volume (OBV)",
+   "unit": "percent"
+  },
+  "plus_di": {
+   "daily_only": false,
+   "defaults": {
+    "period": 14
+   },
+   "group": "Trend",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "+DI {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 100,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Upward pressure (+DI)",
+   "unit": null
+  },
+  "rsi": {
+   "daily_only": false,
+   "defaults": {
+    "period": 14
+   },
+   "group": "Momentum",
+   "inputs": [
+    "close"
+   ],
+   "label": "RSI {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "RSI",
+   "unit": null
+  },
+  "rsi_divergence": {
+   "daily_only": false,
+   "defaults": {
+    "over": 20,
+    "period": 14
+   },
+   "group": "Momentum",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "RSI {n} divergence over {over}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "over": {
+     "max": 100,
+     "min": 6
+    },
+    "period": {
+     "max": 100,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {
+    "-1": "price made a higher high but RSI {n} did not, within {over}",
+    "1": "price made a lower low but RSI {n} did not, within {over}"
+   },
+   "title": "RSI divergence",
+   "unit": null
+  },
+  "sma": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Trend",
+   "inputs": [
+    "close"
+   ],
+   "label": "SMA {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Simple average (SMA)",
+   "unit": "price"
+  },
+  "squeeze": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Volatility",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "squeeze {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {
+    "1": "Bollinger {n} is inside Keltner {n} (squeeze)"
+   },
+   "title": "Squeeze",
+   "unit": null
+  },
+  "stochastic": {
+   "daily_only": false,
+   "defaults": {
+    "period": 14,
+    "smooth": 3
+   },
+   "group": "Momentum",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "Stochastic {n}/{smooth}",
+   "listed": true,
+   "output_labels": {
+    "d": "%D",
+    "k": "%K"
+   },
+   "output_states": {},
+   "outputs": [
+    "k",
+    "d"
+   ],
+   "params": {
+    "period": {
+     "max": 200,
+     "min": 2
+    },
+    "smooth": {
+     "max": 50,
+     "min": 1
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Stochastic",
+   "unit": null
+  },
+  "strength_rank": {
+   "daily_only": false,
+   "defaults": {
+    "period": 126
+   },
+   "group": "Strength",
+   "inputs": [
+    "close"
+   ],
+   "label": "strength rank over {period}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 1
+    }
+   },
+   "scan_only": true,
+   "states": {},
+   "title": "Strength rank in this list",
+   "unit": null
+  },
+  "structure": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Trend",
+   "inputs": [
+    "high",
+    "low"
+   ],
+   "label": "price structure over {period}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 200,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {
+    "-1": "lower high and lower low than the {period} before",
+    "1": "higher high and higher low than the {period} before"
+   },
+   "title": "Higher highs or lower lows",
+   "unit": null
+  },
+  "supertrend": {
+   "daily_only": false,
+   "defaults": {
+    "multiplier": 3.0,
+    "period": 10
+   },
+   "group": "Trend",
+   "inputs": [
+    "high",
+    "low",
+    "close"
+   ],
+   "label": "Supertrend {n}/{multiplier}",
+   "listed": true,
+   "output_labels": {
+    "direction": "direction",
+    "value": "line"
+   },
+   "output_states": {
+    "direction": {
+     "-1": "Supertrend {n}/{multiplier} points down",
+     "1": "Supertrend {n}/{multiplier} points up"
+    }
+   },
+   "outputs": [
+    "value",
+    "direction"
+   ],
+   "params": {
+    "multiplier": {
+     "max": 20.0,
+     "min": 0.5
+    },
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Supertrend",
+   "unit": null
+  },
+  "volume_ratio": {
+   "daily_only": false,
+   "defaults": {
+    "offset": 0
+   },
+   "group": "Volume",
+   "inputs": [
+    "volume"
+   ],
+   "label": "volume ratio {n}",
+   "listed": false,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "offset": {
+     "max": 100,
+     "min": 0
+    },
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Volume ratio",
+   "unit": "times"
+  },
+  "volume_sma": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Volume",
+   "inputs": [
+    "volume"
+   ],
+   "label": "{size} average volume",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Average volume",
+   "unit": "shares"
+  },
+  "volume_surge": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Volume",
+   "inputs": [
+    "volume"
+   ],
+   "label": "volume against its previous {size} average",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Volume against its average",
+   "unit": "times"
+  },
+  "vs_nifty": {
+   "daily_only": false,
+   "defaults": {
+    "period": 63
+   },
+   "group": "Strength",
+   "inputs": [
+    "close"
+   ],
+   "label": "return minus NIFTY 50 over {period}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 1
+    }
+   },
+   "scan_only": true,
+   "states": {},
+   "title": "Return minus NIFTY 50",
+   "unit": "percent"
+  },
+  "vs_sector": {
+   "daily_only": false,
+   "defaults": {
+    "period": 63
+   },
+   "group": "Strength",
+   "inputs": [
+    "close"
+   ],
+   "label": "return minus its sector's average over {period}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 480,
+     "min": 1
+    }
+   },
+   "scan_only": true,
+   "states": {},
+   "title": "Return minus its sector",
+   "unit": "percent"
+  },
+  "vwap_over": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Volume",
+   "inputs": [
+    "high",
+    "low",
+    "close",
+    "volume"
+   ],
+   "label": "{size} VWAP",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Average price by volume (VWAP)",
+   "unit": "price"
+  },
+  "vwap_session": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Volume",
+   "inputs": [
+    "high",
+    "low",
+    "close",
+    "volume"
+   ],
+   "label": "VWAP",
+   "listed": false,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {},
+   "title": "VWAP of the day",
+   "unit": "price"
+  },
+  "week_high": {
+   "daily_only": true,
+   "defaults": {},
+   "group": "Breakout",
+   "inputs": [
+    "high"
+   ],
+   "label": "last week's high",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {},
+   "title": "Last week's high",
+   "unit": "price"
+  },
+  "week_low": {
+   "daily_only": true,
+   "defaults": {},
+   "group": "Breakout",
+   "inputs": [
+    "low"
+   ],
+   "label": "last week's low",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": false,
+   "states": {},
+   "title": "Last week's low",
+   "unit": "price"
+  },
+  "wma": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Trend",
+   "inputs": [
+    "close"
+   ],
+   "label": "WMA {n}",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 500,
+     "min": 2
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Weighted average (WMA)",
+   "unit": "price"
+  }
+ },
+ "fields": [
+  "change_pct",
+  "close",
+  "fall_from_high",
+  "fall_from_high_pct",
+  "high",
+  "low",
+  "ltp",
+  "open",
+  "prev_day_high",
+  "prev_day_low",
+  "rise_from_low",
+  "rise_from_low_pct",
+  "turnover",
+  "volume",
+  "weekly_change_pct"
+ ],
+ "fundamentals_fields": [
+  "fundamentals.dii_holding_change_1y_pct",
+  "fundamentals.dii_holding_pct",
+  "fundamentals.dividend_yield_pct",
+  "fundamentals.fii_holding_change_1y_pct",
+  "fundamentals.fii_holding_pct",
+  "fundamentals.latest_roce_pct",
+  "fundamentals.latest_roe_pct",
+  "fundamentals.market_cap",
+  "fundamentals.pe_ratio",
+  "fundamentals.promoter_holding_change_1y_pct",
+  "fundamentals.promoter_holding_pct",
+  "fundamentals.quarterly_profit_yoy_pct",
+  "fundamentals.quarterly_revenue_yoy_pct"
+ ],
+ "limits": {
+  "max_alerts": 256,
+  "max_arithmetic_depth": 3,
+  "max_breadth_instruments": 1000,
+  "max_breadth_window_s": 86400,
+  "max_conditions_per_group": 32,
+  "max_consecutive_bars": 50,
+  "max_feature_stages": 8,
+  "max_input_chain_depth": 8,
+  "max_instruments": 1000,
+  "max_per_session": 1000,
+  "max_sequence_within_bars": 500,
+  "max_stages": 64
+ },
+ "operators": {
+  "breaks_prev_high": "break_",
+  "breaks_prev_low": "break_",
+  "crosses_above": "crossing",
+  "crosses_below": "crossing",
+  "falls_pct": "pct",
+  "gt": "level",
+  "gte": "level",
+  "lt": "level",
+  "lte": "level",
+  "rises_pct": "pct",
+  "within": "range"
+ },
+ "universe_index_source_lists": [
+  "Nifty50",
+  "Nifty500",
+  "NiftyBank",
+  "F&O stocks",
+  "My holdings"
+ ],
+ "universe_ref_kinds": [
+  "universe",
+  "index",
+  "watchlist"
+ ]
+}

@@ -27,6 +27,7 @@ from typing import Any, Optional
 
 import yaml
 
+from .watch import WatchError, parse_watch, watch_instrument
 from .models import (
     AlertSpec,
     AttachmentSpec,
@@ -216,6 +217,9 @@ def _condition_yaml(condition: Any) -> dict:
     }
     if getattr(condition, "hysteresis", None) is not None:
         item["hysteresis"] = condition.hysteresis.to_document_dict()
+    for key in ("within_bars", "for_bars"):
+        if getattr(condition, key, None) is not None:
+            item[key] = getattr(condition, key)
     return item
 
 
@@ -254,6 +258,8 @@ def _document_yaml_payload(document: Any) -> dict:
                 conditions["all"] = [_condition_yaml(c) for c in stage.conditions]
             if stage.any_conditions:
                 conditions["any"] = [_condition_yaml(c) for c in stage.any_conditions]
+                if stage.any_at_least is not None:
+                    conditions["at_least"] = stage.any_at_least
             if stage.not_conditions:
                 conditions["not"] = [_condition_yaml(c) for c in stage.not_conditions]
             item["conditions"] = conditions
@@ -470,7 +476,7 @@ def _parse_document(obj: dict) -> WorkflowDocument:
     _check_keys(
         obj,
         {"version", "name", "instruments", "stages", "alerts", "data_policy",
-         "session", "timezone", "universe", "screener"},  # timezone reserved;
+         "session", "timezone", "universe", "screener", "watch"},  # timezone reserved;
         "document",                                        # universe/screener typed below
     )
 
@@ -517,9 +523,16 @@ def _parse_document(obj: dict) -> WorkflowDocument:
 
     screener = (
         _screener_spec(obj["screener"])
-        if "screener" in obj and obj["screener"] not in (None, {})
+        if "screener" in obj and obj["screener"] is not None
         else None
     )
+
+    watch = _watch(obj["watch"]) if obj.get("watch") is not None else None
+    if watch is not None:
+        # The rows that hold this alert are named after what it watches, so the
+        # sender never has to work the name out.
+        exchange, symbol = watch_instrument(watch)
+        instruments = (InstrumentRef(symbol=symbol, exchange=exchange),)
 
     document = WorkflowDocument(
         version=1,
@@ -531,6 +544,7 @@ def _parse_document(obj: dict) -> WorkflowDocument:
         data_policy=data_policy,
         universe=universe,
         screener=screener,
+        watch=watch,
     )
     # Reserved top-level keys are outside the frozen dataclass model but must
     # still reach the compiler so unsupported values fail *validation* (issue
@@ -540,6 +554,13 @@ def _parse_document(obj: dict) -> WorkflowDocument:
     if reserved:
         object.__setattr__(document, "_reserved", reserved)
     return document
+
+
+def _watch(raw: Any) -> dict:
+    try:
+        return parse_watch(raw)
+    except WatchError as exc:
+        raise _fail(f"document.watch.{exc.field}", str(exc)) from None
 
 
 def _universe_ref(raw: Any, path: str) -> UniverseRef:
@@ -620,9 +641,8 @@ def _screener_spec(raw: Any) -> ScreenerSpec:
          "freshness_limit_s"},  # _s is the canonical-JSON (seconds) form
         "document.screener",
     )
-    if "schedule" not in raw:
-        raise _fail("document.screener.schedule", "is required")
-    schedule = _schedule_spec(raw["schedule"])
+    # Without a schedule the scan runs only when somebody asks for it.
+    schedule = _schedule_spec(raw["schedule"]) if raw.get("schedule") is not None else None
 
     rank: Optional[RankSpec] = None
     if raw.get("rank") is not None:
@@ -838,7 +858,7 @@ def _stage(raw: Any, index: int) -> Stage:
             "any", "not", "any_conditions", "not_conditions",
             "function", "params", "stage_params", "source", "source_field",
             # Phase 4 F10
-            "consecutive_bars", "sequence", "breadth",
+            "consecutive_bars", "sequence", "breadth", "any_at_least",
         },
         path,
     )
@@ -878,6 +898,9 @@ def _stage(raw: Any, index: int) -> Stage:
     has_conditions = "conditions" in raw
     has_groups = any(key in raw for key in ("any", "not", "any_conditions", "not_conditions"))
     consecutive_bars = _optional_int(raw, "consecutive_bars", path)
+    any_at_least = _optional_int(raw, "any_at_least", path)
+    if any_at_least is None and isinstance(raw.get("conditions"), dict):
+        any_at_least = _optional_int(raw["conditions"], "at_least", f"{path}.conditions")
     sequence = _sequence(raw.get("sequence"), f"{path}.sequence") if "sequence" in raw else None
     breadth = _breadth(raw.get("breadth"), f"{path}.breadth") if "breadth" in raw else None
     if (
@@ -929,6 +952,7 @@ def _stage(raw: Any, index: int) -> Stage:
         consecutive_bars=consecutive_bars,
         sequence=sequence,
         breadth=breadth,
+        any_at_least=any_at_least,
     )
 
 
@@ -1055,7 +1079,7 @@ def _conditions(raw: Any, path: str, *, group: str = "all") -> tuple[Condition, 
     """
     if isinstance(raw, dict):
         for key in raw:
-            if not isinstance(key, str) or key not in ("all", "any", "not"):
+            if not isinstance(key, str) or key not in ("all", "any", "not", "at_least"):
                 raise _unknown_field(path, key)
         if not raw:
             raise _fail(path, "must name at least one of 'all'/'any'/'not'")
@@ -1094,15 +1118,13 @@ def _condition_groups_from_block(raw: Any, path: str) -> dict:
 def _condition_list(items: Any, path: str) -> tuple[Condition, ...]:
     if not isinstance(items, list):
         raise _fail(path, "must be a list of conditions")
-    if len(items) > 1 and path.endswith(".not"):
-        raise _fail(path, "a 'not' group takes exactly one condition")
     return tuple(_condition(item, f"{path}[{i}]") for i, item in enumerate(items))
 
 
 def _condition(raw: Any, path: str) -> Condition:
     if not isinstance(raw, dict):
         raise _fail(path, f"condition must be a mapping, got {raw!r}")
-    _check_keys(raw, {"left", "op", "right", "field", "value", "hysteresis"}, path)
+    _check_keys(raw, {"left", "op", "right", "field", "value", "hysteresis", "within_bars", "for_bars"}, path)
 
     if "op" not in raw:
         raise _fail(f"{path}.op", "condition requires an operator 'op'")
@@ -1112,6 +1134,7 @@ def _condition(raw: Any, path: str) -> Condition:
         if "hysteresis" in raw
         else None
     )
+    spans = {key: _optional_int(raw, key, path) for key in ("within_bars", "for_bars")}
 
     if "left" in raw or "right" in raw:
         if "left" not in raw or "right" not in raw:
@@ -1121,6 +1144,7 @@ def _condition(raw: Any, path: str) -> Condition:
             op=op,
             right=_operand(raw["right"], f"{path}.right"),
             hysteresis=hysteresis,
+            **spans,
         )
 
     if "field" in raw:
@@ -1134,6 +1158,7 @@ def _condition(raw: Any, path: str) -> Condition:
             op=op,
             right=value_operand,
             hysteresis=hysteresis,
+            **spans,
         )
 
     raise _fail(path, "condition must define either left/op/right or field/op/value")

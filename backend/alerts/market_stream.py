@@ -134,6 +134,9 @@ class StreamLimits:
 #: window cannot be consulted.
 SESSION_WINDOWS: Dict[str, tuple] = {
     "NSE": (time(9, 15), time(15, 30)),
+    "BSE": (time(9, 15), time(15, 30)),
+    "NFO": (time(9, 15), time(15, 30)),
+    "BFO": (time(9, 15), time(15, 30)),
     "MCX": (time(9, 0), time(23, 30)),
     "CDS": (time(9, 0), time(17, 0)),
     "BCD": (time(9, 0), time(17, 0)),
@@ -142,6 +145,9 @@ SESSION_WINDOWS: Dict[str, tuple] = {
 #: Exchange → the session policy name the rest of the platform uses.
 SESSION_BY_EXCHANGE: Dict[str, str] = {
     "NSE": "nse_equity",
+    "BSE": "nse_equity",
+    "NFO": "nse_equity",
+    "BFO": "nse_equity",
     "MCX": "mcx_commodity",
     "CDS": "currency",
     "BCD": "currency",

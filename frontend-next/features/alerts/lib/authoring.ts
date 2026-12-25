@@ -11,6 +11,7 @@
  * hard-coded copy.
  */
 
+import { watchRuleKind, type WatchSpec } from "@/features/alerts/lib/watch";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 
 export type Operand =
@@ -39,6 +40,14 @@ export function indicatorOperand(name: string, features: AlertsCapabilities["fea
   if (!bounds) return { kind: "indicator", name };
   const period = features[name]?.defaults?.period ?? COMMON_PERIODS[name] ?? 20;
   return { kind: "indicator", name, period: Math.min(Math.max(period, bounds.min), bounds.max) };
+}
+
+/** Indicators an alert can compare: not list-wide ones, nor yes-or-no shapes. `keep` stays offered. */
+export function alertIndicators(features: AlertsCapabilities["features"], keep?: string): Array<{ name: string; title: string }> {
+  return Object.entries(features)
+    .filter(([name, spec]) => name === keep || !(spec.scan_only || Object.keys(spec.states ?? {}).length))
+    .map(([name, spec]) => ({ name, title: spec.title ?? name.replaceAll("_", " ").toUpperCase() }))
+    .sort((a, b) => a.title.localeCompare(b.title));
 }
 
 /** The document's shorthand operand form (handoff §11). */
@@ -207,7 +216,7 @@ export function sessionForExchange(
 
 /** Human labels for the canonical session names (values are unchanged). */
 export const SESSION_LABELS: Record<string, string> = {
-  nse_equity: "NSE equities",
+  nse_equity: "NSE and BSE",
   mcx_commodity: "MCX commodities",
   currency: "Currency (CDS/BCD)",
 };
@@ -350,7 +359,10 @@ export type AlertTriggerDraft = {
   max_per_session: number | null;
 };
 
-export type AlertTargeting = "instruments" | "universe";
+export type AlertTargeting = "instruments" | "universe" | "options" | "position";
+
+/** Whether the alert follows a calculated number instead of a traded price. */
+export const watchesNumber = (targeting: AlertTargeting) => targeting === "options" || targeting === "position";
 
 export type AlertDraft = {
   name: string;
@@ -360,6 +372,8 @@ export type AlertDraft = {
   targeting: AlertTargeting;
   instruments: string[];
   universe: UniverseDraft;
+  /** The calculated number to follow; null until enough has been chosen. */
+  watch?: WatchSpec | null;
   conditions: Condition[];
   /** OR-combined with three-valued "unknown" propagation. */
   anyConditions: Condition[];
@@ -583,12 +597,17 @@ export function buildDocument(
   const useUniverse =
     draft.targeting === "universe" && draft.universe.union.some((ref) => ref.name.trim() !== "");
 
+  const watch = watchesNumber(draft.targeting) ? draft.watch ?? null : null;
+  // The server names the row itself after what a calculated number stands for.
+  const instruments = useUniverse || watch ? [] : draft.instruments;
+
   if (!base) {
     return {
       version: 1,
       name: draft.name,
       session: draft.session,
-      instruments: useUniverse ? [] : draft.instruments,
+      ...(watch ? { watch } : {}),
+      instruments,
       universe: useUniverse ? universeToDocument(draft.universe) : null,
       stages: [stageToDocument(draft)],
       alerts: [alertToDocument(draft.alert, draft.stageId || "px")],
@@ -599,7 +618,8 @@ export function buildDocument(
   document.version = typeof base.version === "number" ? base.version : 1;
   document.name = draft.name;
   document.session = draft.session;
-  document.instruments = useUniverse ? [] : draft.instruments;
+  document.instruments = instruments;
+  applyOptional(document, "watch", watch);
   document.universe = useUniverse ? universeToDocument(draft.universe) : null;
 
   const stages = Array.isArray(document.stages)
@@ -893,6 +913,12 @@ export function documentToDraft(document: Record<string, unknown> | null): Draft
     ? document.instruments.map(instrumentKeyFromDocument).filter((key) => key !== "")
     : [];
 
+  const watch = (document.watch ?? null) as WatchSpec | null;
+  if (watch && (conditions.length > 1 || anyConditions.length || notConditions.length || consecutiveBars ||
+      !watchRuleKind(watch, conditions[0]))) {
+    return { ok: false, reason: "This alert has more rules on a calculated number than the form can show." };
+  }
+
   return {
     ok: true,
     draft: {
@@ -900,8 +926,9 @@ export function documentToDraft(document: Record<string, unknown> | null): Draft
       session: String(document.session ?? ""),
       clock: stage.clock != null ? String(stage.clock) : "candle_close",
       timeframe: stage.timeframe != null ? String(stage.timeframe) : "",
-      targeting,
-      instruments,
+      targeting: !watch ? targeting : watch.kind === "legs" || watch.kind === "atm" ? "options" : "position",
+      instruments: watch ? [] : instruments,
+      ...(watch ? { watch } : {}),
       universe: {
         union: union.length > 0 ? union : emptyUniverseDraft().union,
         exclude,

@@ -265,8 +265,8 @@ class ScreenerScheduler:
             )
             return False
         screener = document.screener
-        if screener is None:
-            return False
+        if screener is None or screener.schedule is None:
+            return False  # without a schedule it runs only when asked
         bucket = self._latest_bucket(screener.schedule, now, revision.activated_at)
         if bucket is None or not self._still_active(workflow.id, revision.id):
             return False

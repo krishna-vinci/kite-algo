@@ -20,10 +20,10 @@ import { cn } from "@/lib/utils";
 
 /** Opens the alert form with this share chosen. Alerts cannot watch BSE prices yet. */
 function AlertLink({ row }: Readonly<{ row: PortfolioHolding }>) {
-  if (row.exchange !== "NSE") return null;
+  if (row.exchange !== "NSE" && row.exchange !== "BSE") return null;
   return (
     <Link
-      href={alertSeedHref({ instrument: `NSE:${row.symbol}` })}
+      href={alertSeedHref({ instrument: `${row.exchange}:${row.symbol}` })}
       aria-label={`New alert for ${row.symbol}`}
       className="text-sm font-normal text-muted-foreground underline underline-offset-2 hover:text-foreground"
     >

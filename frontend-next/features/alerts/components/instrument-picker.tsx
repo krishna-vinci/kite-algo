@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { searchAlertsInstruments } from "@/features/alerts/api";
 import { exchangeOf } from "@/features/alerts/lib/authoring";
+import { describeInstrument } from "@/features/alerts/lib/plain-language";
 import { cn } from "@/lib/utils";
 
 type InstrumentPickerProps = Readonly<{
@@ -60,7 +61,7 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
         <Input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search symbol or company name"
+          placeholder="Search a stock, index, future or option"
           aria-label="Search instruments"
           className="pl-9"
         />
@@ -106,7 +107,7 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
               {searchQuery.error instanceof Error ? searchQuery.error.message : "Search failed"}
             </p>
           ) : results.length === 0 ? (
-            <p className="p-3 text-sm text-muted-foreground">No matches.</p>
+            <p className="p-3 text-sm text-muted-foreground">No matches. For an option, type it like NIFTY 24000 CE.</p>
           ) : (
             <ul className="divide-y divide-border/50">
               {results.map((result) => {
@@ -124,8 +125,7 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
                       <span className="min-w-0">
                         <span className="block truncate font-mono text-sm">{result.public_key}</span>
                         <span className="block truncate text-xs text-muted-foreground">
-                          {result.name ?? result.symbol}
-                          {result.expiry ? ` · exp ${result.expiry}` : ""}
+                          {describeInstrument(result)}
                         </span>
                       </span>
                       <span className="flex shrink-0 items-center gap-2">

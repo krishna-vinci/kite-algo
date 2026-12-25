@@ -64,6 +64,7 @@ from backend.workflows.compiler import (
     collect_warnings,
     compile_document,
 )
+from backend.workflows.watch import summary_of
 from backend.workflows.parser import (
     WorkflowParseError,
     document_to_yaml,
@@ -149,6 +150,7 @@ async def list_scopes(
 async def operator_capabilities(
     request: Request,
     scope: str = Depends(require_operator_scope),
+    session_factory: Any = Depends(_alerts_db),
 ):
     """Everything the UI may offer, straight from the platform registry.
 
@@ -159,7 +161,7 @@ async def operator_capabilities(
     (it renders from these capabilities).
     """
     _ = (request, scope)
-    return {"ok": True, "capabilities": capabilities_payload()}
+    return {"ok": True, "capabilities": capabilities_payload(session_factory)}
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +244,7 @@ def _rule_text(document: Any) -> str:
         stage for stage in document.stages
         if stage.type != "feature" and (stage.id in fired or not fired or stage.type == "filter")
     ]
-    return "; ".join(text for text in map(describe_stage, stages) if text)
+    return "; ".join(text for stage in stages if (text := describe_stage(stage, summary_of(document.watch))))
 
 
 def _enrich_workflow(
@@ -306,6 +308,10 @@ def _enrich_workflow(
     summary["instruments"] = keys
     summary["session"] = document.session
     summary["has_universe"] = document.universe is not None
+    if document.watch is not None:
+        summary["watch"] = {
+            **document.watch, **summary_of(document.watch), **_last_value(session, active or latest),
+        }
     summary["instrument_summary"] = _instrument_summary(keys, document)
     summary["alerts"] = [
         {
@@ -325,7 +331,8 @@ def _enrich_workflow(
     summary["rule"] = _rule_summary(document)
     summary["rule_text"] = _rule_text(document)
     if document.screener is not None:
-        summary["schedule"] = document.screener.schedule.to_document_dict()
+        schedule = document.screener.schedule
+        summary["schedule"] = schedule.to_document_dict() if schedule is not None else None
     summary["channels"] = sorted(
         {name for alert in document.alerts for name in (alert.channels or ())}
     )
@@ -343,6 +350,19 @@ def _enrich_workflow(
         summary["warnings"] = []
 
     return summary
+
+
+def _last_value(session: Any, revision: WorkflowRevision) -> Dict[str, Any]:
+    """The calculated number as the worker last saw it, with its time."""
+    from backend.workflows.repository import AlertSubscription, EvaluationCheckpoint
+
+    state = session.execute(
+        select(EvaluationCheckpoint.state)
+        .join(AlertSubscription, AlertSubscription.id == EvaluationCheckpoint.subscription_id)
+        .where(AlertSubscription.revision_id == revision.id)
+        .order_by(EvaluationCheckpoint.updated_at.desc())
+    ).scalars().first() or {}
+    return {"value": state.get("last_value"), "value_at": state.get("last_tick_ts")}
 
 
 def _empty_freshness() -> Dict[str, Any]:
@@ -429,6 +449,8 @@ def _activity_for_workflows(session: Any, workflow_ids: List[str]) -> Dict[str, 
         select(SignalEvent.workflow_id, func.max(SignalEvent.fired_at))
         .where(SignalEvent.workflow_id.in_(workflow_ids))
         .where(SignalEvent.occurrence_key.notlike("correction:%"))
+        .where(SignalEvent.occurrence_key.notlike("contract_expired:%"))
+        .where(SignalEvent.occurrence_key.notlike("position_closed:%"))
         .group_by(SignalEvent.workflow_id)
     ).all():
         result.setdefault(str(workflow_id), {})["last_fired_at"] = _iso(fired_at)
@@ -478,12 +500,14 @@ def _instrument_summary(keys: List[str], document: Any) -> str:
     """A short, honest description of what this workflow covers."""
     if document.universe is not None:
         refs = [
-            f"{ref.kind}:{ref.name}" for ref in list(document.universe.refs or ())
+            ref.name for ref in list(document.universe.refs or ())
         ]
-        base = f"universe ({', '.join(refs)})" if refs else "universe"
+        base = ", ".join(refs) if refs else "A stock list"
         if keys:
             return f"{base} + {len(keys)} instrument(s)"
         return base
+    if document.watch is not None:
+        return keys[0].partition(":")[2].partition(" #")[0]
     if not keys:
         return "no instruments"
     if len(keys) <= 3:

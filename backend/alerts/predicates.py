@@ -57,14 +57,17 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional, Sequence
 
 from backend.alerts.types import Condition, Operand, Stage
 from backend.workflows import registry
 
-__all__ = ["Observation", "PredicateResult", "evaluate_condition", "evaluate_stage"]
+__all__ = [
+    "Observation", "PredicateResult", "evaluate_condition", "evaluate_stage",
+    "state_at_previous_close", "with_extremes",
+]
 
 # Feature-stage ids referenced by operand kind "indicator" with name set to
 # a stage id ("stage:" prefix disambiguates from inline indicator functions).
@@ -74,6 +77,8 @@ _OBSERVATION_FIELDS = ("ltp", "open", "high", "low", "close", "volume")
 
 # Previous-day levels resolved from the caller-supplied context mapping.
 _CONTEXT_FIELDS = ("prev_day_high", "prev_day_low")
+
+_EXTREME_FIELDS = ("fall_from_high", "fall_from_high_pct", "rise_from_low", "rise_from_low_pct")
 
 # Epoch-scoped state keys: cleared when an observation opens a new epoch.
 # These live inside each condition's own sub-dict.
@@ -120,6 +125,13 @@ class Observation:
     # observations, in which case no receipt-based freshness claim is made.
     received_at: Optional[datetime] = None
     last_trade_time: Optional[datetime] = None
+    # The previous session's close as the exchange sends it with each tick.
+    prev_close: Optional[float] = None
+    # What a calculated value currently describes, such as one strike.
+    series: Optional[str] = None
+    # Highest and lowest value since the alert was switched on.
+    peak: Optional[float] = None
+    trough: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +280,10 @@ def _resolve_operand(
                 if isinstance(snapshot_value, (int, float)) and not isinstance(snapshot_value, bool):
                     return float(snapshot_value)
             return None
+        if operand.name == "change_pct" and getattr(obs, "prev_close", None):
+            return None if obs.ltp is None else (obs.ltp - obs.prev_close) / obs.prev_close * 100.0
+        if operand.name in _EXTREME_FIELDS:
+            return _from_extreme(operand.name, obs)
         if operand.name in _CONTEXT_FIELDS and context:
             value = context.get(operand.name)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -314,6 +330,38 @@ def _resolve_operand(
         operand,
         lambda child: _resolve_operand(child, obs, context, features),
     )
+
+
+def _from_extreme(name: str, obs: Observation) -> Optional[float]:
+    """Distance of the live value from its high or low, as points or a percent."""
+    start = obs.peak if name.startswith("fall") else obs.trough
+    if start is None or obs.ltp is None:
+        return None
+    moved = start - obs.ltp if name.startswith("fall") else obs.ltp - start
+    if not name.endswith("_pct"):
+        return moved
+    return moved / start * 100.0 if start > 0 else None
+
+
+def with_extremes(stage: Stage, obs: Observation, state: dict, since: str) -> tuple:
+    """``(observation, state)`` carrying the high and low the rule asks about.
+
+    They start again when the alert is switched on again and when the watched
+    value becomes something else.
+    """
+    conditions = (*stage.conditions, *stage.any_conditions, *stage.not_conditions)
+    if obs.ltp is None or not any(
+        side.kind == "field" and side.name in _EXTREME_FIELDS
+        for cond in conditions for side in (cond.left, cond.right)
+    ):
+        return obs, state
+    seen = state.get("extremes") or {}
+    if (seen.get("since"), seen.get("series")) != (since, obs.series):
+        seen = {}
+    peak = max(obs.ltp, seen.get("peak", obs.ltp))
+    trough = min(obs.ltp, seen.get("trough", obs.ltp))
+    kept = {"since": since, "series": obs.series, "peak": peak, "trough": trough}
+    return replace(obs, peak=peak, trough=trough), {**state, "extremes": kept}
 
 
 def _left_key(operand: Operand) -> str:
@@ -588,6 +636,40 @@ def evaluate_condition(
     )
 
 
+def _known_at_previous_close(cond: Condition) -> bool:
+    """Whether both sides of a condition have a value at the previous close."""
+    left, right = cond.left, cond.right
+    if left.kind != "field" or left.name not in ("ltp", "change_pct"):
+        return False
+    if _op_family(cond.op) not in ("level", "cross", "within", "break"):
+        return False
+    return right.kind == "value" or (
+        right.kind == "field" and right.name in _CONTEXT_FIELDS and left.name == "ltp"
+    )
+
+
+def state_at_previous_close(
+    stage: Stage, obs: Observation, state: dict, context: Optional[dict] = None
+) -> Optional[dict]:
+    """The rule's state as of the previous close, for the first tick of a day.
+
+    The market is shut overnight, so the previous close and the first price of
+    the day are neighbours: a price that opens past a level has crossed it.
+    Both values come from the exchange with the tick. None means this rule or
+    this tick cannot say where things stood, and the day starts without a
+    comparison as before.
+    """
+    if stage.clock != "ltp" or not obs.prev_close or stage.sequence is not None:
+        return None
+    if stage.breadth is not None or (stage.consecutive_bars or 1) > 1:
+        return None
+    conditions = (*stage.conditions, *stage.any_conditions, *stage.not_conditions)
+    if not conditions or not all(map(_known_at_previous_close, conditions)):
+        return None
+    start = {key: value for key, value in state.items() if key != "conds"}
+    return evaluate_stage(stage, replace(obs, ltp=obs.prev_close), start, context).state
+
+
 def _combine_all(matched_list):
     """Three-valued AND: False dominates, then unknown, else True."""
     if any(m is False for m in matched_list):
@@ -607,13 +689,16 @@ def _combine_any(matched_list):
 
 
 def _combine_not(matched_list):
-    """Three-valued NOT over a single-condition group."""
-    if not matched_list:
+    """Three-valued "none of these": one match refutes it, then unknown."""
+    matched = _combine_any(matched_list)
+    return None if matched is None else not matched
+
+
+def _combine_at_least(matched_list, count):
+    """Three-valued "at least ``count`` of these"."""
+    if sum(m is True for m in matched_list) >= count:
         return True
-    m = matched_list[0]
-    if m is None:
-        return None
-    return not m
+    return None if sum(m is not False for m in matched_list) >= count else False
 
 
 def _evaluate_groups(
@@ -674,8 +759,38 @@ class ScanPoint:
 def scan_depth(stage: Stage) -> int:
     """How many trailing bars a scan needs to decide this stage."""
     conditions = (*stage.conditions, *stage.any_conditions, *stage.not_conditions)
-    needs_previous = any(_op_family(cond.op) in _EVENT_FAMILIES for cond in conditions)
-    return (stage.consecutive_bars or 1) + int(needs_previous)
+    reach = max((_span(cond) + int(_op_family(cond.op) in _EVENT_FAMILIES) for cond in conditions), default=1)
+    return (stage.consecutive_bars or 1) - 1 + reach
+
+
+def _span(cond: Condition) -> int:
+    return cond.within_bars or cond.for_bars or 1
+
+
+def _scan_span(cond: Condition, points: Sequence[ScanPoint], index: int) -> tuple:
+    """Match one condition at ``index`` with its "within" or "in a row" span.
+
+    Returns the result and the bar that decided it, newest first."""
+    flags = []
+    for at in range(index, index - _span(cond), -1):
+        flag = _scan_condition(cond, points[at], points[at - 1] if at else None) if at >= 0 else None
+        if cond.within_bars and flag is True:
+            return True, at
+        if not cond.within_bars and flag is False:
+            return False, at
+        flags.append(flag)
+    return (_combine_any(flags) if cond.within_bars else _combine_all(flags)), index
+
+
+def scan_checks(stage: Stage, points: Sequence[ScanPoint]) -> list:
+    """Each condition on the newest bar: ``(group, condition, met, value, level, point)``."""
+    rows = []
+    for group in ("conditions", "any_conditions", "not_conditions"):
+        for cond in getattr(stage, group):
+            met, at = _scan_span(cond, points, len(points) - 1)
+            point = points[at]
+            rows.append((group, cond, met, _scan_value(cond.left, point), _scan_value(cond.right, point), point))
+    return rows
 
 
 def _scan_value(operand: Operand, point: Optional[ScanPoint]) -> Optional[float]:
@@ -731,14 +846,13 @@ def evaluate_scan_stage(stage: Stage, points: Sequence[ScanPoint]) -> Optional[b
         if index < 0:
             flags.append(None)
             break
-        previous = points[index - 1] if index else None
 
         def _flags(conditions):
-            return [_scan_condition(cond, points[index], previous) for cond in conditions]
+            return [_scan_span(cond, points, index)[0] for cond in conditions]
 
         groups = [_combine_all(_flags(stage.conditions))]
         if stage.any_conditions:
-            groups.append(_combine_any(_flags(stage.any_conditions)))
+            groups.append(_combine_at_least(_flags(stage.any_conditions), stage.any_at_least or 1))
         if stage.not_conditions:
             groups.append(_combine_not(_flags(stage.not_conditions)))
         flags.append(_combine_all(groups))

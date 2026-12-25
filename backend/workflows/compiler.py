@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from . import registry
+from .watch import WATCH_EXCHANGES
 from .models import (
     BreadthSpec,
     Condition,
@@ -228,6 +229,9 @@ def _validate(doc: WorkflowDocument, issues: list[ValidationIssue]) -> None:
     _validate_alerts(doc.alerts, alert_ids, stage_ids, issues)
     _validate_screener(doc, stage_ids, issues)
     _validate_screener_only_fields(doc, issues)
+    _validate_rule_reach(doc, issues)
+    _validate_live_only_fields(doc, issues)
+    _validate_watch(doc, issues)
     _validate_breadth_referenced(doc, issues)
     _warn_level_only_rules(doc, issues)
 
@@ -327,8 +331,9 @@ def _validate_breadth_referenced(
 
 
 def _validate_screener_only_fields(doc: WorkflowDocument, issues: list[ValidationIssue]) -> None:
-    """``change_pct``/``turnover`` exist only on the screener stored-data
-    path; in an alert document they would silently never resolve."""
+    """``turnover`` and the weekly change exist only on the screener stored-data
+    path; in an alert document they would silently never resolve. ``change_pct``
+    also exists on the live price, where the tick carries the previous close."""
     if doc.screener is not None:
         return
     screener_only = {
@@ -342,10 +347,21 @@ def _validate_screener_only_fields(doc: WorkflowDocument, issues: list[Validatio
         for group in (stage.conditions, stage.any_conditions, stage.not_conditions):
             for cond in group:
                 for operand in (cond.left, cond.right):
-                    if (
-                        getattr(operand, "kind", None) == "field"
-                        and getattr(operand, "name", None) in screener_only
-                    ):
+                    name = getattr(operand, "name", None)
+                    if getattr(operand, "kind", None) == "field" and name in screener_only:
+                        live_clock = registry.FIELDS[name].get("alert_clock")
+                        if live_clock and stage.clock == live_clock:
+                            continue
+                        if live_clock:
+                            issues.append(
+                                ValidationIssue(
+                                    f"stages.{stage.id}.conditions",
+                                    "unknown_capability",
+                                    f"field '{name}' can be watched only on the live "
+                                    f"price; use 'clock: {live_clock}'",
+                                )
+                            )
+                            continue
                         issues.append(
                             ValidationIssue(
                                 f"stages.{stage.id}.conditions",
@@ -355,6 +371,144 @@ def _validate_screener_only_fields(doc: WorkflowDocument, issues: list[Validatio
                             )
                         )
 
+
+
+def _named_functions(operand: Optional[Operand], depth: int = 0) -> list[Operand]:
+    """Indicator references of an operand, through its arithmetic."""
+    if operand is None or operand.kind != "indicator" or depth > registry.MAX_ARITHMETIC_DEPTH:
+        return []
+    if operand.name:
+        return [operand] if operand.name in registry.FEATURE_FUNCTIONS else []
+    return [
+        found
+        for args in (operand.params or {}).values() if isinstance(args, list)
+        for arg in args
+        for found in _named_functions(_coerce_expression_arg(arg), depth + 1)
+    ]
+
+
+def _validate_rule_reach(doc: WorkflowDocument, issues: list[ValidationIssue]) -> None:
+    """Refuse a rule whose data this kind of document never has.
+
+    Scans read stored daily candles and may look back, combine and compare
+    stocks. An alert sees one instrument's own candles, up to the bounded window
+    the worker keeps. Anything outside that would silently never match."""
+    scan = doc.screener is not None
+
+    def refuse(where: str, message: str) -> None:
+        issues.append(ValidationIssue(where, "unknown_capability", message))
+
+    rank = doc.screener.rank if scan else None
+    places = [(f"stages.{stage.id}.conditions", stage, operand)
+              for stage in doc.stages for operand in _stage_operands(stage)]
+    if rank is not None:
+        places.append(("document.screener.rank.by", None, rank.by))
+    for where, stage, operand in places:
+        for used in _named_functions(operand):
+            spec, params = registry.FEATURE_FUNCTIONS[used.name], used.params or {}
+            title = spec["title"]
+            if not scan:
+                if spec.get("scan_only"):
+                    refuse(where, f"'{title}' compares a stock with others, so only a screener has it")
+                    continue
+                if params.get("candles"):
+                    refuse(where, "weekly and monthly candles are available in screeners only")
+                    continue
+                if spec.get("daily_only") and stage.timeframe != "day":
+                    refuse(where, f"'{title}' needs daily candles")
+                    continue
+            if spec.get("scan_only") and params.get("candles"):
+                refuse(where, f"'{title}' is measured on daily candles")
+                continue
+            try:
+                least, _wanted = registry.feature_history(used.name, params, used.offset or 0)
+            except (KeyError, TypeError, ValueError):
+                continue  # a missing or wrong setting is reported where it is checked
+            limit = registry.MAX_SCAN_BARS if scan else registry.MAX_KEPT_BARS
+            if least > limit:
+                unit = "trading days" if scan else "candles"
+                refuse(where, f"'{title}' with these settings needs {least} {unit} of history; at most {limit} are kept")
+    for stage in doc.stages:
+        where = f"stages.{stage.id}.conditions"
+        conditions = [*stage.conditions, *stage.any_conditions, *stage.not_conditions]
+        if scan:
+            if stage.timeframe not in (None, "day"):
+                refuse(f"stages.{stage.id}.timeframe", "a screener reads completed daily candles")
+        elif stage.any_at_least is not None or any(c.within_bars or c.for_bars for c in conditions):
+            refuse(where, "'at least', 'within the last' and 'in a row' on one rule are available in screeners only")
+        if not scan and len(stage.not_conditions) > 1:
+            refuse(where, "a 'not' group takes exactly one condition in an alert")
+        if stage.any_at_least is not None and not 1 <= stage.any_at_least <= len(stage.any_conditions):
+            issues.append(ValidationIssue(
+                f"stages.{stage.id}.any_at_least", "bad_value",
+                f"must be between 1 and the number of rules in the group ({len(stage.any_conditions)})",
+            ))
+        for condition in conditions:
+            if condition.within_bars and condition.for_bars:
+                issues.append(ValidationIssue(where, "bad_value", "use 'within the last' or 'in a row' on a rule, not both"))
+            for count in (condition.within_bars, condition.for_bars):
+                if count is not None and not 1 <= count <= registry.MAX_CONDITION_BARS:
+                    issues.append(ValidationIssue(
+                        where, "bad_value", f"a rule can look back 1 to {registry.MAX_CONDITION_BARS} candles"))
+
+
+def _choice_issue(name: str, value: Any, spec: dict, where: str) -> Optional[ValidationIssue]:
+    """Check ``output`` and ``candles``, the two settings that are a word."""
+    allowed = spec.get("outputs", ()) if name == "output" else tuple(registry.CANDLE_SIZES)
+    if value in allowed:
+        return None
+    return ValidationIssue(f"{where}.params.{name}", "bad_value", f"'{name}' must be one of {list(allowed)}, got {value!r}")
+
+
+def _stage_operands(stage: Stage) -> list:
+    groups = (stage.conditions, stage.any_conditions, stage.not_conditions)
+    return [side for group in groups for cond in group for side in (cond.left, cond.right)]
+
+
+def _validate_live_only_fields(doc: WorkflowDocument, issues: list[ValidationIssue]) -> None:
+    """Distance from the high or low is followed tick by tick by one alert."""
+    for stage in doc.stages:
+        if stage.clock == "ltp" and doc.screener is None:
+            continue
+        for operand in _stage_operands(stage):
+            if operand.kind == "field" and (registry.FIELDS.get(operand.name) or {}).get("live_only"):
+                issues.append(ValidationIssue(
+                    f"stages.{stage.id}.conditions", "unknown_capability",
+                    f"field '{operand.name}' can be watched only by an alert on the live price",
+                ))
+
+
+_WATCH_FIELDS = {"ltp", "change_pct", "fall_from_high", "fall_from_high_pct", "rise_from_low", "rise_from_low_pct"}
+
+
+def _validate_watch(doc: WorkflowDocument, issues: list[ValidationIssue]) -> None:
+    """A calculated number has a live value and nothing else: no candles, no
+    volume, no fundamentals. Anything more would silently never fire."""
+    if doc.watch is None:
+        for index, instrument in enumerate(doc.instruments):
+            if instrument.exchange.upper() in WATCH_EXCHANGES:
+                issues.append(ValidationIssue(
+                    f"document.instruments[{index}]", "missing_reference",
+                    "this name stands for a calculated number and needs its 'watch' block",
+                ))
+        return
+
+    def refuse(where: str, message: str) -> None:
+        issues.append(ValidationIssue(where, "unknown_capability", message))
+
+    if doc.universe is not None or doc.screener is not None:
+        refuse("document.watch", "a calculated number cannot be combined with a stock list or a screener")
+    for stage in doc.stages:
+        where = f"stages.{stage.id}"
+        if stage.clock != "ltp" or stage.sequence is not None or stage.breadth is not None or stage.type == "feature":
+            refuse(where, "a calculated number is checked on its live value only")
+            continue
+        for operand in _stage_operands(stage):
+            if operand.kind == "value" or (operand.kind == "field" and operand.name in _WATCH_FIELDS):
+                continue
+            refuse(f"{where}.conditions", "compare a calculated number with a fixed level, not with an indicator")
+        if doc.watch["kind"] != "legs" and any(o.name == "change_pct" for o in _stage_operands(stage)):
+            refuse(f"{where}.conditions", "today's change needs fixed contracts, because it uses their previous close")
 
 
 def _validate_screener(doc: WorkflowDocument, stage_ids: set[str], issues: list[ValidationIssue]) -> None:
@@ -656,6 +810,11 @@ def _validate_feature_stage(stage: Stage, where: str, issues: list[ValidationIss
     spec = registry.FEATURE_FUNCTIONS[stage.function]
     params = dict(spec.get("defaults", {}))
     for name, value in (stage.stage_params or {}).items():
+        if name in ("output", "candles"):
+            problem = _choice_issue(name, value, spec, where)
+            if problem is not None:
+                _add(problem)
+            continue
         if name not in spec["params"]:
             _add(
                 ValidationIssue(
@@ -1330,6 +1489,11 @@ def _validate_indicator_operand(
             for name, value in (operand.params or {}).items():
                 if name in registry.ARITHMETIC_OPS:
                     continue  # expression keys handled below
+                if name in ("output", "candles"):
+                    problem = _choice_issue(name, value, spec, where)
+                    if problem is not None:
+                        _add(problem)
+                    continue
                 if name not in spec["params"]:
                     _add(
                         ValidationIssue(
@@ -1341,6 +1505,11 @@ def _validate_indicator_operand(
                     )
                     continue
                 defaults[name] = value
+            for name in spec["params"]:
+                if name not in defaults:
+                    _add(ValidationIssue(
+                        f"{where}.params.{name}", "bad_value", f"indicator '{operand.name}' needs a '{name}'",
+                    ))
             for name, value in defaults.items():
                 low, high = spec["params"][name]
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not (low <= value <= high):
@@ -1368,7 +1537,7 @@ def _validate_indicator_operand(
             _add(ValidationIssue(f"{where}.offset", "bad_value", f"offset must be an integer in [0, 100], got {offset!r}"))
         # any leftover param keys that are neither spec params nor expression ops
         if operand.name in registry.FEATURE_FUNCTIONS:
-            known = set(registry.FEATURE_FUNCTIONS[operand.name]["params"]) | set(registry.ARITHMETIC_OPS)
+            known = {*registry.FEATURE_FUNCTIONS[operand.name]["params"], *registry.ARITHMETIC_OPS, "output", "candles"}
             for key in (operand.params or {}):
                 if key not in known:
                     _add(

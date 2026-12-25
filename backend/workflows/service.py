@@ -52,7 +52,7 @@ import inspect
 import json
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
@@ -62,7 +62,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.alerts.engine import decide
-from backend.alerts.predicates import Observation, PredicateResult, evaluate_stage
+from backend.alerts.predicates import (
+    Observation,
+    PredicateResult,
+    evaluate_stage,
+    state_at_previous_close,
+    with_extremes,
+)
 from backend.workflows import advanced_repository, breadth
 from backend.workflows.models import (
     AlertSpec,
@@ -81,6 +87,8 @@ from backend.workflows.repository import (
     SqlAlchemyWorkflowRepository,
     pause_held,
 )
+from backend.workflows.trading_time import is_session_break, watching_since_open, weekend
+from backend.workflows.watch import static_keys, summary_of
 
 __all__ = ["HandleResult", "EvaluationService"]
 
@@ -127,6 +135,11 @@ class HandleResult:
 
 
 _NOOP = HandleResult(fired=False, emitted=False, suppression_reason=None, rule_completed=False)
+
+
+def _ist_day(raw: Any) -> Optional[str]:
+    moment = _parse_ts(raw)
+    return None if moment is None else moment.astimezone(_IST).date().isoformat()
 
 
 def _parse_ts(raw: Any) -> Optional[datetime]:
@@ -217,6 +230,7 @@ class EvaluationService:
         *,
         clock: Optional[Callable[[], datetime]] = None,
         channel_resolver: Optional[ChannelResolver] = None,
+        closed_on: Callable[[str, Any], bool] = weekend,
         session_provider: Optional[SessionProvider] = None,
         owner_id: Optional[str] = None,
         ownership_lease_s: float = 120.0,
@@ -229,6 +243,8 @@ class EvaluationService:
         self.session_factory = session_factory
         self.clock = clock
         self.channel_resolver = channel_resolver
+        # Which days the market is shut; the worker supplies the real calendar.
+        self.closed_on = closed_on
         self.session_provider = session_provider
         self._session_provider_with_context = self._supports_session_context(session_provider)
         self.owner_id = owner_id or f"evaluation-worker:{uuid.uuid4()}"
@@ -314,6 +330,8 @@ class EvaluationService:
                                 rebound += 1
                         continue
                     config = self._alert_config(alert)
+                    if document.watch is not None:
+                        config["watch_keys"] = static_keys(document.watch)
                     binding = self._resolve_catalog_binding(instrument.key(), session)
                     if binding is not None:
                         config["instrument_binding"] = binding
@@ -437,6 +455,7 @@ class EvaluationService:
                         if row is not None and row.config.get("universe_departed"):
                             config = dict(row.config or {})
                             config.pop("universe_departed", None)
+                            config["watching_since"] = datetime.now(timezone.utc).isoformat()
                             if universe_revision is not None:
                                 config["universe_revision"] = universe_revision
                             if not self._move_live_subscription(
@@ -769,7 +788,13 @@ class EvaluationService:
 
             gap = False
             if stage.clock == "candle_close":
-                gap = self._detect_gap(stage, state, obs)
+                gap = self._detect_gap(stage, state, obs) and not is_session_break(
+                    sub.instrument_exchange,
+                    _parse_ts(state["last_bar_ts"]),
+                    obs.ts,
+                    TIMEFRAME_SECONDS.get(stage.timeframe or "", 60),
+                    self.closed_on,
+                )
                 if gap:
                     state = self._reset_observation_state(state)
 
@@ -796,7 +821,25 @@ class EvaluationService:
 
             session_active, session_id = self._resolve_session(sub, document, obs)
 
+            # First price of a trading day: compare it with the previous close,
+            # so a price that opens past the level is not missed.
+            opening = None
+            if stage.clock == "ltp" and session_active:
+                day = self._fallback_session_id(obs)
+                checked = state.get("day") or _ist_day(state.get("last_tick_ts"))
+                if checked != day and watching_since_open(sub, obs.ts):
+                    opening = state_at_previous_close(stage, obs, state, context)
+                state = {**(state if opening is None else opening), "day": day}
+
+            if stage.clock == "ltp" and session_active:
+                since = (sub.config or {}).get("watching_since") or str(sub.created_at)
+                obs, state = with_extremes(stage, obs, state, since)
             pred = evaluate_stage(stage, obs, state, context, features)
+            opened_past = opening is not None and pred.fired
+            if opened_past:
+                pred = replace(
+                    pred, evidence={**pred.evidence, "opened_from_close": obs.prev_close}
+                )
             for layer_stage, layer_features in layers or ():
                 layer_result = evaluate_stage(
                     layer_stage, obs, pred.state, context, layer_features
@@ -821,6 +864,10 @@ class EvaluationService:
                 # activation guard without erasing fired_once/last_session or
                 # other durable trigger bookkeeping.
                 engine_state.pop("initialized", None)
+            if opened_past:
+                # A crossing since the previous close, not a level that was
+                # already true when the alert started.
+                engine_state["initialized"] = True
             now = self.clock() if self.clock is not None else obs.ts
             # The engine chains on the predicate's OUTPUT state (pred.state
             # carries per-condition prev/baseline/... for this observation).
@@ -835,7 +882,8 @@ class EvaluationService:
                 current_value=_stage_current_value(stage, obs),
                 already_true=(
                     pred.matched
-                    if observation_epoch_changed or not state.get("initialized")
+                    if not opened_past
+                    and (observation_epoch_changed or not state.get("initialized"))
                     else None
                 ),
                 session_id=session_id,
@@ -855,6 +903,13 @@ class EvaluationService:
                 "stage_id": sub.stage_id,
                 "timeframe": stage.timeframe,
             }
+            if document.watch is not None:
+                evidence["watch"] = {
+                    **summary_of(document.watch),
+                    **({"series": obs.series} if document.watch["kind"] == "atm" else {}),
+                }
+            if obs.peak is not None:
+                evidence["extremes"] = {"high": obs.peak, "low": obs.trough}
             # C6: every event carries the binding in force at evaluation time.
             # Rebinding later must not overwrite the meaning of old events —
             # this snapshot is copied into the immutable event row.
@@ -1058,6 +1113,9 @@ class EvaluationService:
                 # been silent WITHOUT waiting for another tick to arrive.
                 new_state["last_tick_received_at"] = obs.received_at.isoformat()
                 new_state["last_tick_ts"] = obs.ts.isoformat()
+                if document.watch is not None:
+                    # There is no market quote for it, so the pages show this.
+                    new_state["last_value"] = obs.ltp
             if obs.final:
                 prior_bar_state = dict(state)
                 prior_bar_state.pop("last_bar_state", None)

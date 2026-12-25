@@ -43,7 +43,8 @@ import {
   useAlertsWorkflowRevisions,
 } from "@/features/alerts/hooks/use-alerts-queries";
 import { alertsErrorMessage, isNotFound } from "@/features/alerts/lib/errors";
-import { formatTimestamp } from "@/features/alerts/lib/format";
+import { formatTimestamp, istClock } from "@/features/alerts/lib/format";
+import { formatAmount } from "@/features/alerts/lib/watch";
 import type { AlertsIssue, AlertsWorkflowDetailResponse } from "@/features/alerts/types";
 
 function RevisionPicker({
@@ -156,11 +157,12 @@ function AlertLiveHeader({
   lifecycle: string;
 }) {
   const rule = workflow.rule ?? null;
-  const single = !workflow.has_universe && workflow.instruments.length === 1;
+  const watch = workflow.watch ?? null;
+  const single = !watch && !workflow.has_universe && workflow.instruments.length === 1;
   const instrumentKey = single ? workflow.instruments[0] : null;
   const { quote, status } = useMarketQuote(instrumentKey);
   const presentation = useQuotePresentation(quote, status);
-  const target = rule
+  const target = rule && rule.field !== "change_pct"
     ? describeTarget(rule.value, presentation.price, rule.operator)
     : null;
   const view = describeAlertState({
@@ -172,7 +174,21 @@ function AlertLiveHeader({
     lastEvaluatedAt: workflow.freshness.last_evaluated_at ?? null,
     quote,
     alreadyBeyond: Boolean(target?.alreadyBeyond),
+    calculatedAgeS: watch ? workflow.freshness.evaluation_age_s ?? null : undefined,
   });
+
+  if (watch) {
+    return (
+      <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border/60 bg-card/40 px-3 py-2">
+        <span className="text-lg font-semibold tabular-nums">{formatAmount(watch.value, watch.unit)}</span>
+        <span className="text-xs text-muted-foreground first-letter:uppercase">
+          {watch.quantity}{watch.value_at ? `, as of ${istClock(watch.value_at)} IST` : ""}
+        </span>
+        <StatusBadge tone={view.tone}>{view.label}</StatusBadge>
+        <span className="text-xs text-muted-foreground">{view.hint}</span>
+      </div>
+    );
+  }
 
   if (!single) {
     return (
@@ -192,7 +208,9 @@ function AlertLiveHeader({
       {rule ? (
         <span className="text-xs text-muted-foreground">
           watching {workflow.instrument_summary ?? instrumentKey}{" "}
-          {OPERATOR_LABELS[rule.operator] ?? rule.operator} {formatPrice(rule.value)}
+          {rule.field === "change_pct" ? "change today " : ""}
+          {OPERATOR_LABELS[rule.operator] ?? rule.operator}{" "}
+          {rule.field === "change_pct" ? `${rule.value}%` : formatPrice(rule.value)}
         </span>
       ) : null}
       {target ? <span className="text-xs text-muted-foreground">{target.sentence}</span> : null}
@@ -323,7 +341,7 @@ export function WorkflowDetailPage({
           <RevisionPicker workflowId={workflowId} scope={scope} activeRevision={activeRevision} />
 
           <Tabs defaultValue="definition">
-            <TabsList variant="line">
+            <TabsList variant="line" className="max-w-full justify-start overflow-x-auto">
               <TabsTrigger value="definition">Definition</TabsTrigger>
               <TabsTrigger value="yaml">YAML</TabsTrigger>
               <TabsTrigger value="health">Health</TabsTrigger>

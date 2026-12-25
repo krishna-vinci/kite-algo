@@ -80,6 +80,12 @@ export function isPriceLevel(condition: { left: Operand; op?: string }) {
     !CANDLE_ONLY_OPERATORS.has(condition.op ?? "");
 }
 
+/** Today's change against a number: a percentage, never a price. */
+export function isTodaysChange(condition: { left: Operand; right: Operand }): boolean {
+  return condition.left.kind === "field" && condition.left.name === "change_pct" &&
+    condition.right.kind === "constant";
+}
+
 /** Whether this definition needs a timeframe control at all. */
 export function needsTimeframe(draft: Pick<AlertDraft, "clock" | "conditions">): boolean {
   if (draft.clock === "candle_close") return true;
@@ -365,6 +371,12 @@ export function describeCondition(
   target: number | null | undefined,
 ): string {
   if (condition.right.kind === "constant") {
+    if (isTodaysChange(condition)) {
+      const { value } = condition.right;
+      if (condition.op === "crosses_above" && value > 0) return `${instrumentLabel} is up ${value}% today`.trim();
+      if (condition.op === "crosses_below" && value < 0) return `${instrumentLabel} is down ${-value}% today`.trim();
+      return `${instrumentLabel} change today ${operatorLabel} ${value}%`.trim();
+    }
     if (isPriceLevel(condition)) return describeRule(instrumentLabel, operatorLabel, target);
     if (CANDLE_ONLY_OPERATORS.has(condition.op ?? "")) {
       return `${instrumentLabel} ${condition.op?.startsWith("rise") ? "rises" : "falls"} ${condition.right.value}%`.trim();
@@ -390,6 +402,32 @@ export function suggestName(
   }
   const target = value === null || value === undefined ? "" : formatPrice(value).replace("₹", "");
   return `${symbol} ${operatorLabel} ${target}`.replace(/\s+/g, " ").trim();
+}
+
+/** The name after the exchange. A calculated number also carries a code nobody needs to read. */
+export function instrumentName(key: string): string {
+  return (key.split(":").slice(1).join(":") || key).split(" #")[0];
+}
+
+/** "NIFTY 24,000 call, expires 29 Dec 2026", or the name as it is listed. */
+export function describeInstrument(item: {
+  symbol: string;
+  name?: string | null;
+  expiry?: string | null;
+  strike?: number | null;
+  option_type?: string | null;
+  instrument_type?: string | null;
+  underlying?: string | null;
+}): string {
+  if (!item.expiry) return item.name ?? item.symbol;
+  const kind = (item.option_type || item.instrument_type || "").toUpperCase();
+  const what = kind === "CE" || kind === "PE"
+    ? `${(item.strike ?? 0).toLocaleString("en-IN")} ${kind === "CE" ? "call" : "put"}`
+    : "future";
+  const day = new Date(`${item.expiry.slice(0, 10)}T00:00:00Z`).toLocaleDateString("en-GB", {
+    day: "numeric", month: "short", year: "numeric", timeZone: "UTC",
+  });
+  return `${item.underlying || item.name || item.symbol} ${what}, expires ${day}`;
 }
 
 /** What the alert will do, in one sentence, exactly as it will be saved. */

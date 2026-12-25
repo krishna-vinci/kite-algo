@@ -1,7 +1,7 @@
 # Master plan: screeners, alerts and AI
 
 **Date:** 25 December 2026
-**Status:** Approved with changes for engineering on 25 December 2026. Stage 1 rule fixes and the Alerts pages from stage 3 are built locally on 25 December, not committed or deployed. The live-session check, the review of saved rules and stages 2 and 4 to 8 remain. See the decision below.
+**Status:** Approved with changes for engineering on 25 December 2026. Stage 1 rule fixes and the Alerts pages from stage 3 are committed locally (`78b7344`). Market alerts (stage 3), position and combined-premium alerts (stage 4) and the full screener (stage 5) are built locally and not committed. Nothing is deployed. Both faulty saved scans are archived: see the [review](../research/2026-12-25-alerts-screeners-ai-review.md#saved-production-scans). The live-session checks for stages 3 and 4, the assistant half of stage 2 and stages 6 to 8 remain. IV and OI work reuses the existing five-minute NIFTY archive. See the decision below.
 **Evidence:** [review of 25 December](../research/2026-12-25-alerts-screeners-ai-review.md)
 
 ## 1. Engineering decision

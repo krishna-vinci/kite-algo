@@ -124,6 +124,8 @@ class WarmMember:
     bars: int = 0
     required_bars: int = DEFAULT_REQUIRED_BARS
     detail: Optional[str] = None
+    # The provider's own history starts inside the window: there is no more.
+    recently_listed: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -133,6 +135,7 @@ class WarmMember:
             "bars": self.bars,
             "required_bars": self.required_bars,
             "detail": self.detail,
+            **({"recently_listed": True} if self.recently_listed else {}),
         }
 
 
@@ -215,6 +218,8 @@ class ScreenerCandleWarmer:
         self._catalog = catalog
         self._ingestion_factory = ingestion_factory
         self._clock = clock
+        # Stocks whose whole history is already stored: key -> its first day.
+        self._whole_history: dict[str, date] = {}
 
     # -- read-only view -------------------------------------------------
 
@@ -229,11 +234,13 @@ class ScreenerCandleWarmer:
         """Resolve the catalog identity (and its CURRENT broker token)."""
         return self._catalog_client().resolve_public_key(instrument_key)
 
-    def _final_bars(self, instrument_key: str, *, session: str, as_of: datetime) -> list:
+    def _final_bars(
+        self, instrument_key: str, *, session: str, as_of: datetime, required: Optional[int] = None
+    ) -> list:
         """Stored daily bars the run may consume (bounded, final, <= as_of)."""
         try:
             recent = self.candle_history.recent_bars(
-                instrument_key, self.interval, self.required_bars + 5
+                instrument_key, self.interval, (required or self.required_bars) + 5
             )
         except Exception as exc:  # unreadable history is "unknown", not empty
             logger.warning("candle history read failed for %s: %s", instrument_key, exc)
@@ -253,22 +260,28 @@ class ScreenerCandleWarmer:
         return consumed
 
     def data_status(
-        self, members: Sequence[str], *, session: str, as_of: Optional[datetime] = None
+        self,
+        members: Sequence[str],
+        *,
+        session: str,
+        as_of: Optional[datetime] = None,
+        required_bars: Optional[int] = None,
     ) -> list[dict]:
         """Per-member candle availability, for operator visibility."""
         moment = as_of or self._clock()
+        required = max(2, int(required_bars or self.required_bars))
         rows = []
         for key in members:
-            bars = self._final_bars(str(key), session=session, as_of=moment)
+            bars = self._final_bars(str(key), session=session, as_of=moment, required=required)
             latest = bars[-1].ts if bars else None
             rows.append(
                 {
                     "instrument_key": str(key),
                     "bars": len(bars),
-                    "required_bars": self.required_bars,
-                    "sufficient": len(bars) >= self.required_bars,
+                    "required_bars": required,
+                    "sufficient": len(bars) >= required,
                     "last_candle_ts": latest.isoformat() if latest is not None else None,
-                    "warming": len(bars) < self.required_bars,
+                    "warming": len(bars) < required,
                 }
             )
         return rows
@@ -297,140 +310,95 @@ class ScreenerCandleWarmer:
         *,
         session: str,
         as_of: Optional[datetime] = None,
+        required_bars: Optional[int] = None,
     ) -> WarmOutcome:
         """Warm the members that need it, bounded by count and by time.
 
-        Idempotent: a member that already holds ``required_bars`` final candles
+        Idempotent: a member that already holds the required final candles
         is untouched, and the fetch itself upserts.
         """
         started = time.monotonic()
         moment = as_of or self._clock()
+        required = max(2, int(required_bars or self.required_bars))
         ordered = sorted({str(m) for m in members if str(m).strip()})
-        selected = ordered[: self.max_members]
-        overflow = ordered[self.max_members :]
 
-        results: list[WarmMember] = [
-            WarmMember(
-                instrument_key=key,
-                status=STATUS_SKIPPED,
-                required_bars=self.required_bars,
-                detail="member cap reached; run again to continue warming",
-            )
-            for key in overflow
-        ]
+        results: list[WarmMember] = []
+
+        def report(key: str, status: str, **extra: Any) -> None:
+            results.append(WarmMember(instrument_key=key, status=status, required_bars=required, **extra))
 
         generation: Optional[str] = None
-        warmed = fresh = unavailable = expired = 0
+        warmed = fresh = unavailable = expired = fetches = 0
         budget_exhausted = False
 
-        for index, key in enumerate(selected):
+        for index, key in enumerate(ordered):
             if time.monotonic() - started > self.deadline_s:
                 budget_exhausted = True
-                for remaining in selected[index:]:
-                    results.append(
-                        WarmMember(
-                            instrument_key=remaining,
-                            status=STATUS_SKIPPED,
-                            required_bars=self.required_bars,
-                            detail="wall-clock budget reached; run again to continue warming",
-                        )
-                    )
+                for remaining in ordered[index:]:
+                    report(remaining, STATUS_SKIPPED, detail="wall-clock budget reached; run again to continue warming")
                 break
+
+            # Stored history is read first: only a real fetch uses up the cap, so
+            # a long list keeps making progress past its first members.
+            bars = self._final_bars(key, session=session, as_of=moment, required=required)
+            if len(bars) >= required:
+                fresh += 1
+                report(key, STATUS_FRESH, bars=len(bars))
+                continue
+            if bars and self._whole_history.get(key) == bar_session_date(bars[0].ts):
+                unavailable += 1
+                report(key, STATUS_UNAVAILABLE, bars=len(bars), recently_listed=True,
+                       detail=f"history starts {self._whole_history[key].isoformat()}")
+                continue
+            if fetches >= self.max_members:
+                report(key, STATUS_SKIPPED, bars=len(bars), detail="member cap reached; run again to continue warming")
+                continue
 
             try:
                 descriptor = self._describe(key)
             except Exception as exc:
                 unavailable += 1
-                results.append(
-                    WarmMember(
-                        instrument_key=key,
-                        status=STATUS_UNAVAILABLE,
-                        required_bars=self.required_bars,
-                        detail=f"catalog resolution failed: {type(exc).__name__}",
-                    )
-                )
+                report(key, STATUS_UNAVAILABLE, detail=f"catalog resolution failed: {type(exc).__name__}")
                 continue
 
             generation = getattr(descriptor, "catalog_generation", None) or generation
             token = int(getattr(descriptor, "broker_token", 0) or 0)
             lifecycle = str(getattr(descriptor, "lifecycle_status", "") or "").lower()
 
-            bars = self._final_bars(key, session=session, as_of=moment)
-            if len(bars) >= self.required_bars:
-                fresh += 1
-                results.append(
-                    WarmMember(
-                        instrument_key=key,
-                        status=STATUS_FRESH,
-                        broker_token=token,
-                        bars=len(bars),
-                        required_bars=self.required_bars,
-                    )
-                )
-                continue
-
             if lifecycle and lifecycle != "active":
                 # An expired/delisted contract must never be silently bound to a
                 # token that may already belong to something else.
                 expired += 1
-                results.append(
-                    WarmMember(
-                        instrument_key=key,
-                        status=STATUS_EXPIRED,
-                        broker_token=token,
-                        bars=len(bars),
-                        required_bars=self.required_bars,
-                        detail=f"catalog lifecycle is {lifecycle!r}; not warming",
-                    )
-                )
+                report(key, STATUS_EXPIRED, broker_token=token, bars=len(bars),
+                       detail=f"catalog lifecycle is {lifecycle!r}; not warming")
                 continue
 
+            fetches += 1
+            lookback = max(self.lookback_days, int(required * 1.5) + 15)
             try:
-                fetched = self._ingest(token, moment)
+                fetched = self._ingest(token, moment, lookback)
             except Exception as exc:
                 unavailable += 1
-                results.append(
-                    WarmMember(
-                        instrument_key=key,
-                        status=STATUS_UNAVAILABLE,
-                        broker_token=token,
-                        bars=len(bars),
-                        required_bars=self.required_bars,
-                        detail=f"{type(exc).__name__}: {str(exc)[:160]}",
-                    )
-                )
+                report(key, STATUS_UNAVAILABLE, broker_token=token, bars=len(bars),
+                       detail=f"{type(exc).__name__}: {str(exc)[:160]}")
                 continue
 
-            after = self._final_bars(key, session=session, as_of=moment)
-            if len(after) >= self.required_bars:
+            outcome = str(fetched.get("status")) if isinstance(fetched, dict) else None
+            after = self._final_bars(key, session=session, as_of=moment, required=required)
+            if len(after) >= required:
                 warmed += 1
-                results.append(
-                    WarmMember(
-                        instrument_key=key,
-                        status=STATUS_WARMED,
-                        broker_token=token,
-                        bars=len(after),
-                        required_bars=self.required_bars,
-                        detail=str(fetched.get("status")) if isinstance(fetched, dict) else None,
-                    )
-                )
-            else:
-                unavailable += 1
-                results.append(
-                    WarmMember(
-                        instrument_key=key,
-                        status=STATUS_UNAVAILABLE,
-                        broker_token=token,
-                        bars=len(after),
-                        required_bars=self.required_bars,
-                        detail=(
-                            f"broker returned {str(fetched.get('status')) if isinstance(fetched, dict) else 'unknown'}; "
-                            f"{len(after)}/{self.required_bars} final bars"
-                        ),
-                    )
-                )
+                report(key, STATUS_WARMED, broker_token=token, bars=len(after), detail=outcome)
+                continue
+            unavailable += 1
+            asked_from = (_as_utc(moment) - timedelta(days=lookback)).date()
+            first = bar_session_date(after[0].ts) if after else None
+            whole = outcome == "success" and first is not None and first > asked_from + timedelta(days=10)
+            if whole:
+                self._whole_history[key] = first
+            report(key, STATUS_UNAVAILABLE, broker_token=token, bars=len(after), recently_listed=whole,
+                   detail=f"broker returned {outcome or 'unknown'}; {len(after)}/{required} final bars")
 
-        if not selected and not results:
+        if not results:
             status = OUTCOME_UNAVAILABLE
         elif budget_exhausted:
             status = OUTCOME_SKIPPED
@@ -453,16 +421,16 @@ class ScreenerCandleWarmer:
             unavailable=unavailable,
             skipped=sum(1 for m in results if m.status == STATUS_SKIPPED),
             expired=expired,
-            required_bars=self.required_bars,
+            required_bars=required,
             catalog_generation=generation,
             duration_s=time.monotonic() - started,
             budget_exhausted=budget_exhausted,
             members=tuple(results),
         )
 
-    def _ingest(self, broker_token: int, as_of: datetime) -> Any:
+    def _ingest(self, broker_token: int, as_of: datetime, lookback_days: int) -> Any:
         """Fetch the bounded lookback window through the authenticated adapter."""
-        from_dt = _as_utc(as_of) - timedelta(days=self.lookback_days)
+        from_dt = _as_utc(as_of) - timedelta(days=lookback_days)
         ingestion = self._ingestion()
         return _run_sync(
             lambda: ingestion.ingest_historical_data(

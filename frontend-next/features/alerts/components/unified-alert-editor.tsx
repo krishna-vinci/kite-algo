@@ -29,6 +29,7 @@ import { ConditionEditor } from "@/features/alerts/components/condition-editor";
 import { InstrumentPicker } from "@/features/alerts/components/instrument-picker";
 import { Choices, RuleFields, SELECT_CLASS, ruleKind } from "@/features/alerts/components/rule-fields";
 import { UniverseTargetingEditor } from "@/features/alerts/components/universe-targeting-editor";
+import { OptionsPicker, PositionPicker, WatchRuleFields, useWatchablePositions } from "@/features/alerts/components/watch-fields";
 import {
   activateAlertsWorkflow,
   createAlertsWorkflow,
@@ -51,24 +52,28 @@ import {
   buildDocument,
   exchangeOf,
   levelOnlyWarning,
+  watchesNumber,
+  type AlertTargeting,
 } from "@/features/alerts/lib/authoring";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import {
   EVALUATION_OPTIONS,
   FREQUENCY_OPTIONS,
   applyFrequency,
+  describeFrequency,
   describeTarget,
   formatPercent,
   formatPrice,
   frequencyOf,
   inferSession,
-  isPriceLevel,
+  isPriceLevel, isTodaysChange,
   needsTimeframe,
   suggestName,
   summarizeAlert,
   timeframeOptions,
   type FrequencyChoice,
 } from "@/features/alerts/lib/plain-language";
+import { describeWatchRule, findPosition, newWatchRule, watchRuleIssue } from "@/features/alerts/lib/watch";
 import type { LifecycleState } from "@/features/alerts/lib/status";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 import { useDirtyGuard } from "@/features/alerts/lib/use-dirty-guard";
@@ -116,6 +121,9 @@ function rightSideIssue(
   return placeholder || !Number.isFinite(right.value) ? "enter the number it compares with" : null;
 }
 
+/** Exchanges where everything traded is a contract with an expiry date. */
+const DATED_EXCHANGES = new Set(["NFO", "BFO", "MCX", "CDS", "BCD"]);
+
 /** The first rule has its own fields, so what is missing is asked for in their words. */
 function firstRuleIssue(
   condition: Condition,
@@ -131,11 +139,12 @@ function firstRuleIssue(
   const problem = rightSideIssue(condition, placeholder, features);
   if (!problem) {
     const right = condition.right;
+    if (isTodaysChange(condition) && right.kind === "constant" && right.value === 0) return "Enter a number above zero.";
     const positive = isPriceLevel(condition) || condition.op.endsWith("_pct");
     return positive && right.kind === "constant" && right.value <= 0 ? "Enter a number above zero." : null;
   }
   if (condition.right.kind !== "constant") return `Rule: ${problem}.`;
-  if (condition.op.endsWith("_pct")) return "Enter the percentage.";
+  if (condition.op.endsWith("_pct") || isTodaysChange(condition)) return "Enter the percentage.";
   return isPriceLevel(condition) ? "Enter the price." : "Enter the number to compare with.";
 }
 
@@ -206,8 +215,14 @@ export function UnifiedAlertEditor({
   const missingChannels = channels.filter((name) => !enabledChannels.some((channel) => channel.name === name));
 
   const targetingUniverse = draft.targeting === "universe";
-  const primaryInstrument = targetingUniverse ? "" : (draft.instruments[0] ?? "");
-  const single = !targetingUniverse && draft.instruments.length === 1;
+  // A calculated number: options together, or one of the open positions.
+  const numeric = watchesNumber(draft.targeting);
+  const watch = numeric ? draft.watch ?? null : null;
+  const positionsQuery = useWatchablePositions(scope, draft.targeting === "position");
+  const positions = positionsQuery.data?.positions ?? [];
+  const position = findPosition(watch, positions);
+  const primaryInstrument = targetingUniverse || numeric ? "" : (draft.instruments[0] ?? "");
+  const single = !targetingUniverse && !numeric && draft.instruments.length === 1;
 
   // Live price for the instrument being configured. Multi-instrument and
   // universe alerts never pretend one price speaks for the whole definition.
@@ -240,8 +255,9 @@ export function UnifiedAlertEditor({
       }
       return { session: "", exchange: "", error: null };
     }
-    return inferSession(primaryInstrument, capabilities.session_exchanges);
-  }, [capabilities, targetingUniverse, universeProbe.data, primaryInstrument]);
+    // Every contract a calculated number is made of trades in one session.
+    return inferSession(numeric ? "NFO:" : primaryInstrument, capabilities.session_exchanges);
+  }, [capabilities, targetingUniverse, numeric, universeProbe.data, primaryInstrument]);
 
   const instrumentLabel = targetingUniverse
     ? draft.universe.union[0]?.name ?? ""
@@ -274,7 +290,7 @@ export function UnifiedAlertEditor({
   // The level the rest of the page explains. The price ladder, the preview
   // sentence and the rearm direction only mean something when the rule compares
   // against a level, so an operand on the right leaves them nothing to say.
-  const priceRule = firstCondition && isPriceLevel(firstCondition);
+  const priceRule = !numeric && firstCondition && isPriceLevel(firstCondition);
   const targetValue =
     priceRule && firstCondition.right.kind === "constant" &&
     Number.isFinite(firstCondition.right.value) &&
@@ -282,9 +298,11 @@ export function UnifiedAlertEditor({
       ? firstCondition.right.value
       : null;
 
+  const watchRule = watch && firstCondition ? describeWatchRule(watch, firstCondition, position) : "";
   const effectiveName =
     nameTouched && draft.name.trim()
       ? draft.name
+      : numeric ? watchRule.slice(0, 120)
       : suggestName(instrumentLabel, operatorText, targetValue, firstCondition);
 
   const target = describeTarget(targetValue, presentation.price, operator);
@@ -313,6 +331,20 @@ export function UnifiedAlertEditor({
   /** The first rule has its own fields; the others are edited as a list. */
   const simpleRule = ruleKind(firstCondition) !== null;
   const frequency = frequencyOf(draft.alert);
+
+  const setTargeting = (targeting: AlertTargeting) =>
+    setDraft((current) => {
+      if (targeting === current.targeting) return current;
+      const next = { ...current, targeting, watch: null };
+      // A price level means nothing for a premium or a profit, and the reverse.
+      if (watchesNumber(targeting) || watchesNumber(current.targeting)) {
+        return {
+          ...next, clock: "ltp", conditions: [newWatchRule("level")], anyConditions: [], notConditions: [],
+          consecutiveBars: null,
+        };
+      }
+      return next;
+    });
 
   const setClock = (clock: string) =>
     setDraft((current) => {
@@ -405,13 +437,20 @@ export function UnifiedAlertEditor({
   // -- completeness ----------------------------------------------------
 
   const issues: EditorIssue[] = [];
-  if (!targetingUniverse && draft.instruments.length === 0) {
+  if (numeric && !watch) {
+    issues.push({
+      message: draft.targeting === "position" ? "Choose a position." : "Choose the contracts.", anchor: "section-instrument",
+    });
+  } else if (watch) {
+    const problem = watchRuleIssue(watch, firstCondition, position);
+    if (problem) issues.push({ message: problem, anchor: "section-rule" });
+  } else if (!targetingUniverse && draft.instruments.length === 0) {
     issues.push({ message: "Choose what to watch.", anchor: "section-instrument" });
   }
   if (targetingUniverse && draft.universe.union.every((ref) => !ref.name.trim())) {
     issues.push({ message: "Choose a stock list.", anchor: "section-instrument" });
   }
-  draft.conditions.forEach((condition, index) => {
+  if (!numeric) draft.conditions.forEach((condition, index) => {
     const placeholder = isPlaceholderTarget(index, condition.right);
     if (index === 0 && simpleRule) {
       const problem = firstRuleIssue(condition, placeholder, capabilities?.features);
@@ -552,7 +591,25 @@ export function UnifiedAlertEditor({
       ) : (
         <>
           <Section id="section-instrument" title="What to watch">
-            {targetingUniverse ? (
+            <Choices
+              label="What to watch" value={targetingUniverse ? "instruments" : draft.targeting}
+              options={[
+                { value: "instruments", label: "Stock or contract" },
+                { value: "options", label: "Options together" },
+                { value: "position", label: "My position" },
+              ]}
+              onChange={(next) => {
+                if (next !== "instruments" || !targetingUniverse) setTargeting(next as AlertTargeting);
+              }}
+            />
+            {draft.targeting === "options" ? (
+              <OptionsPicker scope={scope} watch={watch} onChange={(next) => setDraft((current) => ({ ...current, watch: next }))} />
+            ) : draft.targeting === "position" ? (
+              <PositionPicker
+                scope={scope} watch={watch}
+                onChange={(next) => setDraft((current) => ({ ...current, watch: next, conditions: [newWatchRule("level")] }))}
+              />
+            ) : targetingUniverse ? (
               <UniverseTargetingEditor
                 scope={scope} value={draft.universe}
                 onChange={(universe) => setDraft({ ...draft, universe })}
@@ -581,21 +638,26 @@ export function UnifiedAlertEditor({
                 )}
               </p>
             ) : null}
-            <button
-              type="button" className="self-start text-xs text-muted-foreground underline underline-offset-2"
-              onClick={() =>
-                setDraft((current) => ({
-                  ...current, targeting: current.targeting === "universe" ? "instruments" : "universe",
-                }))
-              }
-            >
-              {targetingUniverse ? "Choose single stocks instead" : "Watch a stock list instead"}
-            </button>
+            {!targetingUniverse && !numeric && draft.instruments.some((key) => DATED_EXCHANGES.has(exchangeOf(key))) ? (
+              <p className="text-xs text-muted-foreground">
+                The alert ends when the contract expires, and tells you. It does not move to the next contract.
+              </p>
+            ) : null}
+            {numeric ? null : (
+              <button
+                type="button" className="self-start text-xs text-muted-foreground underline underline-offset-2"
+                onClick={() => setTargeting(targetingUniverse ? "instruments" : "universe")}
+              >
+                {targetingUniverse ? "Choose single stocks instead" : "Watch a stock list instead"}
+              </button>
+            )}
             <SectionIssues issues={validation.bySection.instrument} />
           </Section>
 
           <Section id="section-rule" title="Tell me when">
-            {simpleRule ? (
+            {numeric ? (
+              <WatchRuleFields draft={draft} onChange={setDraft} positions={positions} />
+            ) : simpleRule ? (
               <RuleFields
                 draft={draft} onChange={setDraft} capabilities={capabilities}
                 price={single ? presentation.price : null}
@@ -693,20 +755,25 @@ export function UnifiedAlertEditor({
                     }}
                   />
                 </Field>
-                <Field
+                {numeric ? null : <Field
                   id="alert-evaluation" label="Check on"
-                  hint={EVALUATION_OPTIONS.find((option) => option.value === draft.clock)?.hint}
+                  hint={
+                    ruleKind(firstCondition) === "day"
+                      ? "Today’s change is always read from the live price."
+                      : EVALUATION_OPTIONS.find((option) => option.value === draft.clock)?.hint
+                  }
                 >
                   <select
                     id="alert-evaluation" className={SELECT_CLASS} value={draft.clock}
+                    disabled={ruleKind(firstCondition) === "day"}
                     onChange={(event) => setClock(event.target.value)}
                   >
                     {EVALUATION_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>{option.label}</option>
                     ))}
                   </select>
-                </Field>
-                {!simpleRule && needsTimeframe(draft) ? (
+                </Field>}
+                {!numeric && !simpleRule && needsTimeframe(draft) ? (
                   <Field id="alert-timeframe" label="Candle">
                     <select
                       id="alert-timeframe" className={SELECT_CLASS} value={draft.timeframe}
@@ -718,7 +785,7 @@ export function UnifiedAlertEditor({
                     </select>
                   </Field>
                 ) : null}
-                <Field
+                {numeric ? null : <Field
                   id="alert-consecutive" label="Candles in a row"
                   hint="The rule must hold for this many completed candles."
                 >
@@ -726,7 +793,7 @@ export function UnifiedAlertEditor({
                     id="alert-consecutive" placeholder="1" value={draft.consecutiveBars}
                     onChange={(consecutiveBars) => setDraft({ ...draft, consecutiveBars })}
                   />
-                </Field>
+                </Field>}
                 {frequency !== "once" || draft.alert.cooldown_s ? (
                   <Field id="alert-cooldown" label="Wait between messages (minutes)">
                     <OptionalNumber
@@ -744,7 +811,7 @@ export function UnifiedAlertEditor({
                     />
                   </Field>
                 ) : null}
-                {frequency !== "once" || draft.alert.rearm_level !== null ? (
+                {(frequency !== "once" && !numeric) || draft.alert.rearm_level !== null ? (
                   <Field
                     id="alert-rearm" label="Fire again only after the price returns to"
                     hint={
@@ -773,6 +840,7 @@ export function UnifiedAlertEditor({
                 />
                 Tell me straight away if it is already true
               </label>
+              {numeric ? null : <>
               {simpleRule ? (
                 <ConditionEditor
                   title="Only when all of these are true too" allowEmpty startIndex={1}
@@ -792,6 +860,7 @@ export function UnifiedAlertEditor({
                 conditions={draft.notConditions} capabilities={capabilities} operators={alertOperators}
                 onChange={(notConditions) => setDraft((current) => ({ ...current, notConditions }))}
               />
+              </>}
               <SectionIssues issues={validation.bySection.evaluation} />
               <SectionIssues issues={validation.bySection.other} />
               <Button
@@ -813,7 +882,7 @@ export function UnifiedAlertEditor({
               </ul>
             ) : (
               <p data-testid="alert-summary" className="text-sm">
-                {summarizeAlert(draft, instrumentLabel)}{" "}
+                {watch ? describeFrequency(draft.alert, watchRule) : summarizeAlert(draft, instrumentLabel)}{" "}
                 {channels.length ? `Shown in the app and sent to ${channels.join(", ")}.` : "Shown in the app only."}
               </p>
             )}

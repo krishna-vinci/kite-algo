@@ -139,7 +139,13 @@ def test_rank_delta_requires_threshold():
         parse_workflow_dict(_doc(screener))
 
 
-def test_screener_only_fields_rejected_in_alert_documents():
+@pytest.mark.parametrize("field, clock, words", [
+    ("turnover", "ltp", "screener"),
+    ("weekly_change_pct", "ltp", "screener"),
+    ("change_pct", "candle_close", "live price"),
+    ("change_pct", "ltp", None),
+])
+def test_screener_only_fields_in_alert_documents(field, clock, words):
     doc = {
         "version": 1,
         "name": "alert-doc",
@@ -148,15 +154,19 @@ def test_screener_only_fields_rejected_in_alert_documents():
             {
                 "id": "px",
                 "type": "signal",
-                "clock": "ltp",
-                "conditions": {"all": [{"left": {"field": "change_pct"}, "op": "gt", "right": {"value": 1}}]},
+                "clock": clock,
+                **({"timeframe": "day"} if clock == "candle_close" else {}),
+                "conditions": {"all": [{"left": {"field": field}, "op": "crosses_above", "right": {"value": 1}}]},
             }
         ],
         "alerts": [{"id": "a", "source": "px", "channels": ["t"]}],
     }
+    if words is None:
+        compile_document(parse_workflow_dict(doc))
+        return
     with pytest.raises(WorkflowValidationError) as exc:
         compile_document(parse_workflow_dict(doc))
-    assert any("screener" in i.message for i in exc.value.issues)
+    assert any(words in i.message for i in exc.value.issues)
 
 
 def test_screener_only_fields_accepted_in_screener_documents():

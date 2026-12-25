@@ -1,27 +1,28 @@
 "use client";
 
 /**
- * "Tell me when": one rule as a price level, a percentage move or an indicator.
+ * "Tell me when": one rule as a price level, a percentage move, today's change or an indicator.
  *
  * The side of a crossing is never guessed: a rule without one keeps an empty
  * operator, and the editor asks for it before anything can be saved. A rule that
- * does not fit these three shapes is edited in the full condition editor.
+ * does not fit these shapes is edited in the full condition editor.
  */
 
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { indicatorOperand, type AlertDraft, type Condition, type Operand } from "@/features/alerts/lib/authoring";
+import { alertIndicators, indicatorOperand, type AlertDraft, type Condition, type Operand } from "@/features/alerts/lib/authoring";
 import {
-  TARGET_SHORTCUTS, candleWords, describeTarget, formatPrice, indicatorName, offsetPrice, timeframeOptions,
+  TARGET_SHORTCUTS, candleWords, describeTarget, formatPrice, isTodaysChange, offsetPrice,
+  timeframeOptions,
 } from "@/features/alerts/lib/plain-language";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 import { cn } from "@/lib/utils";
 
 export const SELECT_CLASS = "h-9 min-w-0 rounded-md border bg-background px-2 text-sm max-sm:h-11";
 
-export type RuleKind = "price" | "move" | "indicator";
+export type RuleKind = "price" | "day" | "move" | "indicator";
 
 const PRICE_FIELDS = new Set(["ltp", "close"]);
 const isPrice = (operand: Operand) => operand.kind === "field" && PRICE_FIELDS.has(operand.name);
@@ -32,6 +33,12 @@ export function ruleKind(condition: Condition | undefined): RuleKind | null {
   const { left, op, right } = condition;
   if (op === "rises_pct" || op === "falls_pct") {
     return left.kind === "field" && left.name === "close" && right.kind === "constant" ? "move" : null;
+  }
+  if (isTodaysChange({ left, right })) {
+    // "Up" is a positive limit and "down" a negative one; other mixes need the full editor.
+    if (op === "") return "day";
+    const value = (right as { value: number }).value;
+    return (op === "crosses_above" && !(value < 0)) || (op === "crosses_below" && !(value > 0)) ? "day" : null;
   }
   if (op !== "" && !(op in LEVEL_WORDS)) return null;
   if (isPrice(left) && right.kind === "constant") return "price";
@@ -50,7 +57,12 @@ const LEVEL_WORDS: Record<string, string> = {
   lt: "Is below",
   lte: "Is at or below",
 };
+const DAY_WORDS: Record<string, string> = { crosses_above: "Up by", crosses_below: "Down by" };
 const MOVE_WORDS: Record<string, string> = { rises_pct: "Rises by", falls_pct: "Falls by" };
+
+/** The stored limit: a fall is a negative change. */
+const signedChange = (op: string, percent: number) =>
+  op === "crosses_below" ? -Math.abs(percent) : Math.abs(percent);
 
 /** One row of choices, for two to four short options. */
 export function Choices({
@@ -82,7 +94,7 @@ export function Choices({
   );
 }
 
-function NumberInput({
+export function NumberInput({
   label, value, onChange, prefix, suffix,
 }: Readonly<{ label: string; value: number; onChange: (next: number) => void; prefix?: string; suffix?: string }>) {
   return (
@@ -122,8 +134,8 @@ function Side({
       >
         {allowNumber ? <option value="number">a number</option> : null}
         <option value="price">Price</option>
-        {Object.keys(capabilities.features).sort().map((name) => (
-          <option key={name} value={`i:${name}`}>{indicatorName(name)}</option>
+        {alertIndicators(capabilities.features, value.kind === "indicator" ? value.name : undefined).map(({ name, title }) => (
+          <option key={name} value={`i:${name}`}>{title}</option>
         ))}
       </select>
       {value.kind === "constant" ? (
@@ -169,6 +181,7 @@ export function RuleFields({
     const op = first.op.startsWith("crosses") && next !== "move" ? first.op : "";
     const right: Operand = { kind: "constant", value: Number.NaN };
     if (next === "price") patch({ left: { kind: "field", name: "ltp" }, op, right }, { clock: "ltp" });
+    if (next === "day") patch({ left: { kind: "field", name: "change_pct" }, op, right }, { clock: "ltp" });
     if (next === "move") patch({ left: { kind: "field", name: "close" }, op, right }, { clock: "candle_close" });
     if (next === "indicator") {
       const name = "rsi" in capabilities.features ? "rsi" : Object.keys(capabilities.features).sort()[0];
@@ -176,14 +189,18 @@ export function RuleFields({
     }
   };
 
-  const words = kind === "move" ? MOVE_WORDS : LEVEL_WORDS;
+  const constant = first.right.kind === "constant" ? first.right.value : Number.NaN;
+  const words = kind === "move" ? MOVE_WORDS : kind === "day" ? DAY_WORDS : LEVEL_WORDS;
   // Crossings are offered. A stored "is above" rule still shows what it is.
   const offered = Object.keys(words).filter(
-    (op) => kind === "move" || op.startsWith("crosses") || op === first.op,
+    (op) => kind === "move" || kind === "day" || op.startsWith("crosses") || op === first.op,
   );
   const direction = (
     <Choices
-      label="Direction" value={first.op} onChange={(op) => patch({ op })}
+      label="Direction" value={first.op}
+      onChange={(op) =>
+        patch(kind === "day" ? { op, right: { kind: "constant", value: signedChange(op, constant) } } : { op })
+      }
       options={offered.map((op) => ({ value: op, label: words[op] }))}
     />
   );
@@ -200,7 +217,6 @@ export function RuleFields({
       </select>
     </label>
   );
-  const constant = first.right.kind === "constant" ? first.right.value : Number.NaN;
   const target = kind === "price" ? describeTarget(constant, price, first.op) : null;
 
   return (
@@ -209,7 +225,8 @@ export function RuleFields({
         label="Kind of rule" value={kind} onChange={switchTo}
         options={[
           { value: "price", label: "Price" },
-          { value: "move", label: "% move" },
+          { value: "day", label: "% today" },
+          { value: "move", label: "% in one candle" },
           { value: "indicator", label: "Indicator" },
         ]}
       />
@@ -241,6 +258,21 @@ export function RuleFields({
             {draft.clock === "candle_close" ? ` Checked when each ${candleWords(draft.timeframe)} candle closes.` : ""}
           </p>
           {draft.clock === "candle_close" ? timeframe : null}
+        </>
+      ) : null}
+
+      {kind === "day" ? (
+        <>
+          <div className="flex flex-wrap items-center gap-3">
+            {direction}
+            <NumberInput
+              label="Percent" suffix="%" value={Math.abs(constant)}
+              onChange={(value) => patch({ right: { kind: "constant", value: signedChange(first.op, value) } })}
+            />
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Compares the live price with the previous day’s close, as your broker shows it.
+          </p>
         </>
       ) : null}
 

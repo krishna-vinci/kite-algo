@@ -306,7 +306,7 @@ def test_worker_merges_fundamentals_for_fundamentals_stages(session_factory):
     assert len(service.calls) == 1
     ctx = service.calls[0]["context"]
     assert ctx["fundamentals.pe_ratio"] == 31.4
-    assert ctx["prev_day_high"] == 100.0
+    assert "prev_day_high" not in ctx  # this rule does not read it, so no query
     assert worker.health["fundamentals_hits"] == 1
     assert worker.health["fundamentals_misses"] == 0
 

@@ -183,6 +183,8 @@ def _seed_workflow(session_factory, document, owner=OPERATOR_SCOPE, name=None):
 # ---------------------------------------------------------------------------
 
 MUTATIONS = [
+    ("POST", f"{BASE}/screeners/preview", {"document": {}}),
+    ("POST", f"{BASE}/screeners/past-results", {"document": {}}),
     ("POST", f"{BASE}/universes", {"name": "u", "kind": "explicit", "source_config": {"members": ["NSE:RELIANCE"]}}),
     ("POST", f"{BASE}/universes/preview", {"kind": "explicit", "source_config": {}}),
     ("POST", f"{BASE}/universes/u/resolve", None),
@@ -207,6 +209,8 @@ READS = [
     f"{BASE}/signals/producers/p/credentials",
     f"{BASE}/signals/values?producer=p",
     f"{BASE}/signals/health",
+    f"{BASE}/watchable/positions",
+    f"{BASE}/watchable/options/NIFTY",
 ]
 
 
@@ -634,7 +638,7 @@ class _FakeWarmer:
         self.rows = rows or []
         self.warmed_calls = []
 
-    def data_status(self, members, *, session, as_of=None):
+    def data_status(self, members, *, session, as_of=None, required_bars=None):
         self.status_calls = (sorted(members), session)
         return [
             {
@@ -648,7 +652,7 @@ class _FakeWarmer:
             for key in sorted(members)
         ]
 
-    def ensure_members(self, members, *, session, as_of=None):
+    def ensure_members(self, members, *, session, as_of=None, required_bars=None):
         self.warmed_calls.append((sorted(members), session))
         payload = {
             "status": "complete",
@@ -687,7 +691,8 @@ def test_screener_data_status_reports_which_members_need_candles(session_factory
     assert body["status"] == "warming"
     assert body["members_needing_candles"] == 2
     assert {row["instrument_key"] for row in body["members"]} == {"NSE:RELIANCE", "NSE:TCS"}
-    assert body["required_bars"] == 30
+    # What this scan needs, not a fixed number.
+    assert body["required_bars"] == 120
     assert "FINAL daily candles" in body["note"]
 
 
@@ -920,3 +925,62 @@ def test_keep_reminding_uses_the_trigger_that_repeats(session_factory, monkeypat
     assert _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=5))[0].emitted
     assert not _tick(session_factory, 102.0, FEED_T0 + timedelta(seconds=30))[0].emitted
     assert _tick(session_factory, 102.0, FEED_T0 + timedelta(seconds=70))[0].emitted
+
+
+# ---------------------------------------------------------------------------
+# trying a scan before saving it
+# ---------------------------------------------------------------------------
+
+
+def _install_history(monkeypatch, closes):
+    from datetime import datetime, timedelta, timezone
+    from backend.api.routers import worker_screeners
+
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    class History:
+        def recent_bars(self, key, timeframe, limit):
+            values = closes.get(key, [])
+            return [SimpleNamespace(ts=today - timedelta(days=len(values) - i), epoch_id="candle", open=c, high=c, low=c,
+                                    close=c, ltp=c, volume=10.0, final=True) for i, c in enumerate(values)][-limit:]
+
+    monkeypatch.setattr(worker_screeners, "_candle_history", lambda request: History())
+    monkeypatch.setattr(worker_screeners, "_fundamentals_loader", lambda request: None)
+
+
+def test_a_scan_can_be_tried_without_saving_anything(session_factory, monkeypatch):
+    from backend.workflows.repository import Workflow
+    from backend.workflows.screener_repository import ScreenerRun
+
+    client = _app(session_factory, monkeypatch)
+    _install_fake_warmer(monkeypatch, warmer := _FakeWarmer())
+    _install_history(monkeypatch, {"NSE:RELIANCE": [1, 1, 1, 1, 5, 6], "NSE:TCS": [1] * 6})
+    document = {**SCREENER_DOCUMENT, "screener": {"rank": {"by": {"field": "close"}}, "top_n": 10}}
+    document["stages"] = [{**document["stages"][0], "conditions": {"all": [
+        {"left": {"field": "close"}, "op": "gt", "right": {"value": 2}}]}}]
+
+    today = client.post(f"{BASE}/screeners/preview", json={"document": document})
+    assert today.status_code == 200, today.text
+    assert [m["instrument_key"] for m in today.json()["members"]] == ["NSE:RELIANCE"]
+    assert today.json()["members"][0]["values"]["checks"][0]["rule"] == "close is above 2"
+
+    past = client.post(f"{BASE}/screeners/past-results", json={"document": document, "sessions": 5})
+    assert past.status_code == 200, past.text
+    assert (past.json()["matches"], past.json()["latest"][0]["after"]["1"]["return_pct"]) == (1, pytest.approx(20.0))
+
+    assert warmer.warmed_calls == []
+    with session_factory() as session:
+        assert session.query(Workflow).count() == 0 and session.query(ScreenerRun).count() == 0
+
+
+def test_a_scan_that_cannot_run_says_why(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch)
+    _install_history(monkeypatch, {})
+    broken = {**SCREENER_DOCUMENT, "stages": [{**SCREENER_DOCUMENT["stages"][0], "conditions": {"all": [
+        {"left": {"indicator": "sma"}, "op": "gt", "right": {"value": 2}}]}}]}
+    response = client.post(f"{BASE}/screeners/preview", json={"document": broken})
+    assert response.status_code == 422 and "needs a 'period'" in response.text
+    company = {**SCREENER_DOCUMENT, "stages": [{**SCREENER_DOCUMENT["stages"][0], "conditions": {"all": [
+        {"left": {"field": "fundamentals.pe_ratio"}, "op": "lt", "right": {"value": 20}}]}}]}
+    response = client.post(f"{BASE}/screeners/past-results", json={"document": company})
+    assert response.status_code == 422 and "looking ahead" in response.text

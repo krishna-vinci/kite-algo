@@ -162,7 +162,21 @@ def _set_live_subscriptions(session: Any, revision_id: str, state: str) -> int:
         .values(state=state)
         .execution_options(synchronize_session="fetch")
     )
+    if state == "active":
+        _mark_watching_since(session, ids)
     return int(result.rowcount or 0)
+
+
+def _mark_watching_since(session: Any, ids: Sequence[str]) -> None:
+    """Record when these alerts started watching again.
+
+    What the price did while an alert was paused or finished must not fire it.
+    """
+    now = _utcnow().isoformat()
+    for row in session.execute(
+        select(AlertSubscription).where(AlertSubscription.id.in_(ids))
+    ).scalars():
+        row.config = {**(row.config or {}), "watching_since": now}
 
 
 # ---------------------------------------------------------------------------
@@ -677,8 +691,17 @@ class SqlAlchemyWorkflowRepository:
             .values(state="active")
             .execution_options(synchronize_session="fetch")
         )
+        _mark_watching_since(db, ids)
         db.flush()
         return len(ids)
+
+    def set_watch_keys(self, subscription_id: str, keys: Sequence[str]) -> None:
+        """Instruments a moving strike needs prices for now."""
+        with self._session() as session:
+            row = session.get(AlertSubscription, subscription_id)
+            if row is not None:
+                row.config = {**(row.config or {}), "watch_keys": list(keys)}
+                session.commit()
 
     def archive_workflow(
         self, workflow_id: str, *, db: Session, now: Optional[datetime] = None

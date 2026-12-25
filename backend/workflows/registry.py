@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 from typing import Mapping
 
+from backend.workflows.watch import WATCH_EXCHANGES
+
 # Phase 1 operators. "kind" describes evaluation semantics:
 #   level    — matched from current values only
 #   crossing — needs two valid observations in one continuous epoch
@@ -48,7 +50,15 @@ FIELDS: Mapping[str, dict] = {
     # previous close and traded turnover (close x volume). Rejected for
     # regular alert documents, which have no stored-scan data path.
     "weekly_change_pct": {"unit": "percent", "warmup_bars": 10, "screener_only": True},
-    "change_pct": {"unit": "percent", "warmup_bars": 2, "screener_only": True},
+    # An alert may also watch it, but only on the live price: it is then the
+    # move from the previous close that the exchange sends with each tick.
+    "change_pct": {"unit": "percent", "warmup_bars": 2, "screener_only": True, "alert_clock": "ltp"},
+    # How far the live value is from the highest or lowest it has been since the
+    # alert was switched on.
+    "fall_from_high": {"unit": "price", "warmup_bars": 0, "live_only": True},
+    "fall_from_high_pct": {"unit": "percent", "warmup_bars": 0, "live_only": True},
+    "rise_from_low": {"unit": "price", "warmup_bars": 0, "live_only": True},
+    "rise_from_low_pct": {"unit": "percent", "warmup_bars": 0, "live_only": True},
     "turnover": {"unit": "currency_volume", "warmup_bars": 1, "screener_only": True},
 }
 
@@ -86,6 +96,15 @@ FUNDAMENTALS_COLUMN_MAP: Mapping[str, str] = {
     "fundamentals.latest_roce_pct": "latest_roce_pct",
     "fundamentals.pe_ratio": "stock_pe",
     "fundamentals.market_cap": "market_cap_cr",
+    "fundamentals.quarterly_profit_yoy_pct": "quarterly_profit_yoy_pct",
+    "fundamentals.latest_roe_pct": "latest_roe_pct",
+    "fundamentals.dividend_yield_pct": "dividend_yield_pct",
+    "fundamentals.promoter_holding_pct": "promoter_holding_pct",
+    "fundamentals.promoter_holding_change_1y_pct": "promoter_holding_change_1y_pct",
+    "fundamentals.fii_holding_change_1y_pct": "fii_holding_change_1y_pct",
+    "fundamentals.fii_holding_pct": "fii_holding_pct",
+    "fundamentals.dii_holding_pct": "dii_holding_pct",
+    "fundamentals.dii_holding_change_1y_pct": "dii_holding_change_1y_pct",
 }
 
 
@@ -107,6 +126,26 @@ def operand_uses_fundamentals(operand: object, depth: int = 0) -> bool:
                 if operand_uses_fundamentals(_coerce_expression_arg(arg), depth + 1):
                     return True
     return False
+
+
+def stage_uses_previous_day(stage: object) -> bool:
+    """True when a condition reads the previous day's high or low."""
+    sequence = getattr(stage, "sequence", None)
+    breadth = getattr(stage, "breadth", None)
+    groups = [
+        getattr(stage, "conditions", ()),
+        getattr(stage, "any_conditions", ()),
+        getattr(stage, "not_conditions", ()),
+        *(group.conditions for group in getattr(sequence, "first", ()) or ()),
+        *(group.conditions for group in getattr(sequence, "then", ()) or ()),
+        *(group.conditions for group in getattr(breadth, "condition", ()) or ()),
+    ]
+    return any(
+        "prev_day_" in repr(operand)
+        for group in groups
+        for cond in group
+        for operand in (cond.left, cond.right)
+    )
 
 
 def stage_uses_fundamentals(stage: object) -> bool:
@@ -138,7 +177,9 @@ TIMEFRAMES: frozenset[str] = frozenset(
 # Calendar/session implementations wired by the Phase 1 runtime. New names
 # must be added with a real provider; the compiler rejects unknown settings.
 SESSION_EXCHANGES: Mapping[str, frozenset[str]] = {
-    "nse_equity": frozenset({"NSE"}),
+    # NSE and BSE shares, indices, futures and options keep the same hours and
+    # holidays, so one policy (and one verified calendar) covers them.
+    "nse_equity": frozenset({"NSE", "BSE", "NFO", "BFO", *WATCH_EXCHANGES}),
     "mcx_commodity": frozenset({"MCX"}),
     "currency": frozenset({"CDS", "BCD"}),
 }
@@ -149,34 +190,212 @@ SESSIONS: frozenset[str] = frozenset(SESSION_EXCHANGES)
 # parameters with bounds; "inputs" names the bar fields the function needs.
 # Numerics live in backend/alerts/features.py and match SDK fixtures.
 # ---------------------------------------------------------------------------
+_OHLC = ("open", "high", "low", "close")
+_HLC = ("high", "low", "close")
+_BARS = (2, 500)
+
+
+def _rule(group: str, title: str, label: str, inputs: tuple, *, history=None, settles=False, **extra) -> dict:
+    """One rule a person can pick.
+
+    ``title`` names it in a list. ``label`` names it with its settings filled in:
+    ``{period}`` is "20 days" and ``{size}`` is "20-day". ``history(params)`` is
+    the fewest candles that give a value. ``settles`` marks averages that start
+    from a rough first value and need more history than that to be accurate.
+    ``states`` words the values of a shape, and then the rule is a yes or no.
+    """
+    return {"params": {}, "inputs": inputs, "group": group, "title": title, "label": label,
+            "history": history or (lambda p: int(p.get("period", 1))), "settles": settles, **extra}
+
+
+def _after(extra: int):
+    return lambda p: int(p.get("period", 1)) + extra
+
+
 FEATURE_FUNCTIONS: Mapping[str, dict] = {
-    "sma": {"params": {"period": (2, 500)}, "inputs": ("close",)},
-    "ema": {"params": {"period": (2, 500)}, "inputs": ("close",)},
-    "wma": {"params": {"period": (2, 500)}, "inputs": ("close",)},
-    "rsi": {"params": {"period": (2, 500)}, "inputs": ("close",)},
-    "macd": {
-        "params": {"fast": (2, 200), "slow": (3, 400), "signal": (2, 200)},
-        "defaults": {"fast": 12, "slow": 26, "signal": 9},
-        "inputs": ("close",),
-        "outputs": ("macd", "signal", "hist"),
-    },
-    "atr": {"params": {"period": (2, 500)}, "inputs": ("high", "low", "close")},
-    "bollinger": {
-        "params": {"period": (2, 500), "num_std": (0.1, 10.0)},
-        "defaults": {"num_std": 2.0},
-        "inputs": ("close",),
-        "outputs": ("mid", "upper", "lower"),
-    },
-    "supertrend": {
-        "params": {"period": (2, 500), "multiplier": (0.5, 20.0)},
-        "defaults": {"multiplier": 3.0},
-        "inputs": ("high", "low", "close"),
-        "outputs": ("value", "direction"),
-    },
-    "vwap_session": {"params": {}, "inputs": ("high", "low", "close", "volume")},
-    "volume_sma": {"params": {"period": (2, 500)}, "inputs": ("volume",)},
-    "volume_ratio": {"params": {"period": (2, 500), "offset": (0, 100)}, "defaults": {"offset": 0}, "inputs": ("volume",)},
+    # -- price
+    "change_over": _rule("Price", "Change over some days", "change over {period}", ("close",),
+                         params={"period": (1, 480)}, defaults={"period": 5}, unit="percent", history=_after(1)),
+    "gap": _rule("Price", "Gap at the open", "opening gap", ("open", "close"), unit="percent", history=lambda p: 2),
+    "below_high": _rule("Price", "Distance below the high", "distance below the {size} high", ("high", "close"),
+                        params={"period": (2, 480)}, defaults={"period": 252}, unit="percent"),
+    "above_low": _rule("Price", "Distance above the low", "distance above the {size} low", ("low", "close"),
+                       params={"period": (2, 480)}, defaults={"period": 252}, unit="percent"),
+    # -- breakout levels: the current candle is left out, so price can pass them
+    "highest": _rule("Breakout", "High of earlier days", "previous {size} high", ("high",),
+                     params={"period": (1, 480)}, defaults={"period": 20}, unit="price", history=_after(1)),
+    "lowest": _rule("Breakout", "Low of earlier days", "previous {size} low", ("low",),
+                    params={"period": (1, 480)}, defaults={"period": 20}, unit="price", history=_after(1)),
+    "week_high": _rule("Breakout", "Last week's high", "last week's high", ("high",), unit="price", history=lambda p: 11, daily_only=True),
+    "week_low": _rule("Breakout", "Last week's low", "last week's low", ("low",), unit="price", history=lambda p: 11, daily_only=True),
+    # -- trend
+    "sma": _rule("Trend", "Simple average (SMA)", "SMA {n}", ("close",), params={"period": _BARS}, unit="price"),
+    "ema": _rule("Trend", "Exponential average (EMA)", "EMA {n}", ("close",), params={"period": _BARS},
+                 unit="price", settles=True),
+    "wma": _rule("Trend", "Weighted average (WMA)", "WMA {n}", ("close",), params={"period": _BARS}, unit="price"),
+    "average_slope": _rule("Trend", "Slope of the average", "change of the SMA {n} over {over}", ("close",),
+                           params={"period": _BARS, "over": (1, 100)}, defaults={"period": 50, "over": 10},
+                           unit="percent", history=lambda p: int(p["period"]) + int(p["over"])),
+    "adx": _rule("Trend", "Trend strength (ADX)", "ADX {n}", _HLC, params={"period": (2, 100)},
+                 defaults={"period": 14}, history=lambda p: 2 * int(p["period"]) - 1, settles=True),
+    "plus_di": _rule("Trend", "Upward pressure (+DI)", "+DI {n}", _HLC, params={"period": (2, 100)},
+                     defaults={"period": 14}, settles=True),
+    "minus_di": _rule("Trend", "Downward pressure (−DI)", "−DI {n}", _HLC, params={"period": (2, 100)},
+                      defaults={"period": 14}, settles=True),
+    "macd": _rule(
+        "Trend", "MACD", "MACD {fast}/{slow}/{signal}", ("close",),
+        params={"fast": (2, 200), "slow": (3, 400), "signal": (2, 200)},
+        defaults={"fast": 12, "slow": 26, "signal": 9},
+        outputs=("macd", "signal", "hist"),
+        output_labels={"macd": "line", "signal": "signal line", "hist": "histogram"},
+        history=lambda p: int(p["slow"]) + int(p["signal"]) - 1, settles=True,
+    ),
+    "supertrend": _rule(
+        "Trend", "Supertrend", "Supertrend {n}/{multiplier}", _HLC,
+        params={"period": _BARS, "multiplier": (0.5, 20.0)},
+        defaults={"period": 10, "multiplier": 3.0},
+        outputs=("value", "direction"),
+        output_labels={"value": "line", "direction": "direction"},
+        output_states={"direction": {1: "Supertrend {n}/{multiplier} points up", -1: "Supertrend {n}/{multiplier} points down"}},
+        settles=True,
+    ),
+    "structure": _rule(
+        "Trend", "Higher highs or lower lows", "price structure over {period}", ("high", "low"),
+        params={"period": (2, 200)}, defaults={"period": 20}, history=lambda p: 2 * int(p["period"]),
+        states={1: "higher high and higher low than the {period} before", -1: "lower high and lower low than the {period} before"},
+    ),
+    # -- momentum
+    "rsi": _rule("Momentum", "RSI", "RSI {n}", ("close",), params={"period": _BARS}, defaults={"period": 14}, history=_after(1), settles=True),
+    "stochastic": _rule(
+        "Momentum", "Stochastic", "Stochastic {n}/{smooth}", _HLC,
+        params={"period": (2, 200), "smooth": (1, 50)}, defaults={"period": 14, "smooth": 3},
+        outputs=("k", "d"), output_labels={"k": "%K", "d": "%D"},
+        history=lambda p: int(p["period"]) + int(p["smooth"]) - 1,
+    ),
+    "rsi_divergence": _rule(
+        "Momentum", "RSI divergence", "RSI {n} divergence over {over}", _HLC,
+        params={"period": (2, 100), "over": (6, 100)}, defaults={"period": 14, "over": 20},
+        history=lambda p: int(p["period"]) + int(p["over"]), settles=True,
+        states={1: "price made a lower low but RSI {n} did not, within {over}",
+                -1: "price made a higher high but RSI {n} did not, within {over}"},
+    ),
+    # -- volatility
+    "atr": _rule("Volatility", "Average range (ATR)", "ATR {n}", _HLC, params={"period": _BARS}, defaults={"period": 14}, unit="price", settles=True),
+    "atr_percent": _rule("Volatility", "Average range, % of price", "ATR {n} as % of price", _HLC,
+                         params={"period": _BARS}, defaults={"period": 14}, unit="percent", settles=True),
+    "bollinger": _rule(
+        "Volatility", "Bollinger band", "Bollinger {n}/{num_std}", ("close",),
+        params={"period": _BARS, "num_std": (0.1, 10.0)},
+        defaults={"period": 20, "num_std": 2.0},
+        outputs=("mid", "upper", "lower"),
+        output_labels={"mid": "middle band", "upper": "upper band", "lower": "lower band"},
+        unit="price",
+    ),
+    "bollinger_width": _rule("Volatility", "Bollinger band width", "Bollinger {n}/{num_std} width", ("close",),
+                             params={"period": _BARS, "num_std": (0.1, 10.0)}, defaults={"period": 20, "num_std": 2.0},
+                             unit="percent"),
+    "squeeze": _rule("Volatility", "Squeeze", "squeeze {n}", _HLC, params={"period": _BARS}, defaults={"period": 20},
+                     states={1: "Bollinger {n} is inside Keltner {n} (squeeze)"}, settles=True),
+    "narrow_range": _rule("Volatility", "Narrowest range (NR7)", "narrow range {n}", ("high", "low"),
+                          params={"period": (2, 100)}, defaults={"period": 7},
+                          states={1: "narrowest range of the last {period}"}),
+    "inside_bar": _rule("Volatility", "Inside bar", "inside bar", ("high", "low"), history=lambda p: 2,
+                        states={1: "range is inside the previous candle"}),
+    # -- volume
+    "volume_surge": _rule("Volume", "Volume against its average", "volume against its previous {size} average", ("volume",),
+                          params={"period": _BARS}, defaults={"period": 20}, unit="times", history=_after(1)),
+    "volume_sma": _rule("Volume", "Average volume", "{size} average volume", ("volume",), params={"period": _BARS}, unit="shares"),
+    "volume_ratio": _rule("Volume", "Volume ratio", "volume ratio {n}", ("volume",),
+                          params={"period": _BARS, "offset": (0, 100)}, defaults={"offset": 0}, unit="times",
+                          history=lambda p: int(p["period"]) + int(p.get("offset", 0)), listed=False),
+    "average_turnover": _rule("Volume", "Average money traded", "{size} average turnover", ("close", "volume"),
+                              params={"period": _BARS}, defaults={"period": 20}, unit="rupees"),
+    "vwap_session": _rule("Volume", "VWAP of the day", "VWAP", ("high", "low", "close", "volume"), unit="price", listed=False),
+    "vwap_over": _rule("Volume", "Average price by volume (VWAP)", "{size} VWAP", (*_HLC, "volume"),
+                       params={"period": _BARS}, defaults={"period": 20}, unit="price"),
+    "obv_change": _rule("Volume", "Buying against selling volume (OBV)", "OBV change over {period}", ("close", "volume"),
+                        params={"period": _BARS}, defaults={"period": 20}, unit="percent", history=_after(1)),
+    # -- candle shapes
+    "engulfing": _rule("Candles", "Engulfing candle", "engulfing candle", ("open", "close"), history=lambda p: 2,
+                       states={1: "bullish engulfing candle", -1: "bearish engulfing candle"}),
+    "hammer": _rule("Candles", "Hammer or shooting star", "hammer", _OHLC,
+                    states={1: "hammer candle", -1: "shooting star candle"}),
+    "doji": _rule("Candles", "Doji", "doji", _OHLC, states={1: "doji candle"}),
+    "close_position": _rule("Candles", "Close within the day's range", "close within the candle's range", _HLC, unit="percent"),
+    # -- strength: compared with other stocks, so only a scan has them
+    "vs_nifty": _rule("Strength", "Return minus NIFTY 50", "return minus NIFTY 50 over {period}", ("close",),
+                      params={"period": (1, 480)}, defaults={"period": 63}, unit="percent", history=_after(1), scan_only=True),
+    "vs_sector": _rule("Strength", "Return minus its sector", "return minus its sector's average over {period}", ("close",),
+                       params={"period": (1, 480)}, defaults={"period": 63}, unit="percent", history=_after(1), scan_only=True),
+    "strength_rank": _rule("Strength", "Strength rank in this list", "strength rank over {period}", ("close",),
+                           params={"period": (1, 480)}, defaults={"period": 126}, history=_after(1), scan_only=True),
 }
+
+# A scan can read finished weekly or monthly candles, joined from daily ones.
+CANDLE_SIZES: Mapping[str, dict] = {
+    "week": {"bars": 5, "word": "week", "adjective": "weekly"},
+    "month": {"bars": 23, "word": "month", "adjective": "monthly"},
+}
+# Daily sessions a scan may look back. The verified exchange calendar starts in
+# January 2025, and a scan never reads across days it cannot verify.
+MAX_SCAN_BARS = 480
+# Completed candles the alert worker keeps for each instrument and candle size.
+MAX_KEPT_BARS = 400
+
+
+def feature_params(name: str, params: Mapping[str, object] | None) -> dict:
+    """Settings with the defaults filled in, without ``output`` and ``candles``."""
+    spec = FEATURE_FUNCTIONS[name]
+    given = {k: v for k, v in (params or {}).items() if k in spec["params"]}
+    return {**spec.get("defaults", {}), **given}
+
+
+def feature_history(name: str, params: Mapping[str, object] | None, offset: int = 0) -> tuple[int, int]:
+    """Daily candles for a first value, and for an accurate one."""
+    spec = FEATURE_FUNCTIONS[name]
+    least = max(1, int(spec["history"](feature_params(name, params)))) + int(offset or 0)
+    wanted = 4 * least if spec["settles"] else least
+    size = CANDLE_SIZES.get(str((params or {}).get("candles") or ""))
+    if size:  # one more, because the first may be incomplete
+        least, wanted = (size["bars"] * (count + 1) for count in (least, wanted))
+    return least, wanted
+
+
+def feature_states(name: str, params: Mapping[str, object] | None) -> dict:
+    """What 1 and -1 mean, when this value is a yes-or-no shape."""
+    spec = FEATURE_FUNCTIONS.get(name) or {}
+    output = str((params or {}).get("output") or "")
+    return dict(spec.get("states") or (spec.get("output_states") or {}).get(output) or {})
+
+
+def feature_text(
+    name: str, params: Mapping[str, object] | None, template: str | None = None, *, candle: str = "day",
+) -> str:
+    """``previous 20-day high``, ``weekly RSI 14``: a rule named with its settings.
+
+    ``candle`` is what one bar is called when no longer candle was asked for."""
+    spec = FEATURE_FUNCTIONS[name]
+    values = feature_params(name, params)
+    size = CANDLE_SIZES.get(str((params or {}).get("candles") or ""))
+    word = size["word"] if size else candle
+
+    def count(key: str) -> str:
+        number = values.get(key)
+        return f"{number:g} {word}{'' if number == 1 else 's'}" if isinstance(number, (int, float)) else ""
+
+    period = values.get("period")
+    plain = {key: f"{value:g}" if isinstance(value, (int, float)) else str(value) for key, value in values.items()}
+    text = (template or spec["label"]).format_map({
+        **plain, "n": plain.get("period", ""), "period": count("period"), "over": count("over"),
+        "size": f"{period:g}-{word}" if isinstance(period, (int, float)) else "",
+    })
+    output = str((params or {}).get("output") or "")
+    if template is None and output:
+        text += f" {(spec.get('output_labels') or {}).get(output, output)}"
+    # "20-week high" says its candle already; "RSI 14" does not.
+    used = template or spec["label"]
+    return f"{size['adjective']} {text}" if size and not any(k in used for k in ("{size}", "{period}")) else text
+
 
 # Bounded arithmetic operators for layered operands (spec F8): bounded depth
 # and width; division by zero/unknown denominators is unknown, never an error.
@@ -253,6 +472,7 @@ PAIR_MAX_SKEW_BARS = 2  # 0 = exact head alignment (default)
 # Advanced-condition bounds.
 MAX_CONSECUTIVE_BARS = 50
 MIN_CONSECUTIVE_BARS = 1
+MAX_CONDITION_BARS = 60  # "within the last N" and "for N in a row" of one scan rule
 MAX_SEQUENCE_WITHIN_BARS = 500
 MIN_SEQUENCE_WITHIN_BARS = 1
 MAX_SEQUENCE_WITHIN_S = 30 * 24 * 3600
@@ -282,14 +502,7 @@ HYSTERESIS_OPS: frozenset[str] = frozenset({"gt", "gte", "lt", "lte"})
 
 # Fundamentals observation fields (latest snapshot with acquisition metadata).
 # Values are carried as context; replay never treats them as historical truth.
-FUNDAMENTALS_FIELDS: frozenset[str] = frozenset(
-    {
-        "fundamentals.quarterly_revenue_yoy_pct",
-        "fundamentals.latest_roce_pct",
-        "fundamentals.pe_ratio",
-        "fundamentals.market_cap",
-    }
-)
+FUNDAMENTALS_FIELDS: frozenset[str] = frozenset(FUNDAMENTALS_COLUMN_MAP)
 
 CAPABILITIES: Mapping[str, object] = {
     "operators": OPERATORS,

@@ -58,7 +58,7 @@ export function sectionForIssue(issue: AlertsIssue): IssueSection {
   if (where.startsWith("document.session") || where.startsWith("document.instruments")) {
     return "instrument";
   }
-  if (where.startsWith("document.universe")) return "instrument";
+  if (where.startsWith("document.universe") || where.startsWith("document.watch")) return "instrument";
   if (where.startsWith("stages") && where.includes("clock")) return "evaluation";
   if (where.startsWith("stages")) return "rule";
   if (where.startsWith("alerts")) {

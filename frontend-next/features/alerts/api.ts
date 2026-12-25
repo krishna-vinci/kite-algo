@@ -11,6 +11,7 @@
  * need to add CSRF headers themselves.
  */
 
+import type { OptionChain, WatchablePosition } from "@/features/alerts/lib/watch";
 import { apiFetch } from "@/lib/api/client";
 import type {
   AlertsCanvasLayoutResponse,
@@ -50,6 +51,8 @@ import type {
   AlertsWorkflowListResponse,
   AlertsWorkflowMutationResponse,
   AlertsWorkflowRevisionsResponse,
+  ScanPastResults,
+  ScanPreview,
 } from "@/features/alerts/types";
 
 const BASE = "/api/alerts";
@@ -90,6 +93,16 @@ export async function searchAlertsInstruments(params: {
   return apiFetch<AlertsInstrumentSearchResponse>(
     withQuery(`${BASE}/instruments/search`, { ...params }),
   );
+}
+
+/** Open positions and running option strategies an alert can follow. */
+export async function fetchWatchablePositions(scope?: string | null): Promise<{ positions: WatchablePosition[] }> {
+  return apiFetch(`${BASE}/watchable/positions${scopeQuery(scope)}`);
+}
+
+/** Expiries and strikes of one underlying. */
+export async function fetchOptionChain(underlying: string, scope?: string | null): Promise<OptionChain> {
+  return apiFetch(`${BASE}/watchable/options/${encodeURIComponent(underlying)}${scopeQuery(scope)}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +556,16 @@ export async function triggerAlertsScreenerRun(
     }),
     { method: "POST" },
   );
+}
+
+/** Runs a scan that need not be saved. Nothing is stored or sent. */
+export async function previewScan(document: Record<string, unknown>, scope?: string | null): Promise<ScanPreview> {
+  return apiFetch<ScanPreview>(`${BASE}/screeners/preview${scopeQuery(scope)}`, { method: "POST", json: { document } });
+}
+
+/** What a scan would have listed on earlier days, and what followed. Nothing is stored. */
+export async function fetchScanPastResults(document: Record<string, unknown>, sessions: number, scope?: string | null): Promise<ScanPastResults> {
+  return apiFetch<ScanPastResults>(`${BASE}/screeners/past-results${scopeQuery(scope)}`, { method: "POST", json: { document, sessions } });
 }
 
 export async function fetchAlertsScreenerAttachments(

@@ -10,7 +10,7 @@ import type { ReactElement } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AlertDraft } from "@/features/alerts/lib/authoring";
-import { emptyDraft } from "@/features/alerts/lib/authoring";
+import { documentToDraft, emptyDraft } from "@/features/alerts/lib/authoring";
 
 vi.mock("@/features/alerts/api", () => ({
   fetchAlertsCapabilities: vi.fn(),
@@ -23,6 +23,8 @@ vi.mock("@/features/alerts/api", () => ({
   previewAlertsWorkflow: vi.fn(),
   fetchAlertsWorkflow: vi.fn(),
   watchAlertsWorkflowAgain: vi.fn(),
+  fetchWatchablePositions: vi.fn(),
+  fetchOptionChain: vi.fn(),
 }));
 
 vi.mock("@/features/alerts/components/advanced-definition-editor", () => ({
@@ -91,6 +93,8 @@ import {
   fetchAlertsCapabilities,
   fetchAlertsChannels,
   fetchAlertsWorkflow,
+  fetchOptionChain,
+  fetchWatchablePositions,
   patchAlertsWorkflow,
   previewAlertsWorkflow,
   validateAlertsWorkflow,
@@ -121,7 +125,7 @@ function capabilities() {
       triggers: ["once", "on_transition"],
       timeframes: ["minute", "5minute", "15minute", "day"],
       sessions: ["nse_equity", "mcx_commodity"],
-      session_exchanges: { nse_equity: ["NSE"], mcx_commodity: ["MCX"] },
+      session_exchanges: { nse_equity: ["NSE", "NFO"], mcx_commodity: ["MCX"] },
       features: {
         rsi: { params: { period: { min: 2, max: 500 } }, inputs: ["close"], outputs: ["rsi"] },
         ema: {
@@ -261,7 +265,7 @@ describe("the alert form", () => {
   it("measures a percentage move between completed candles and says so", async () => {
     vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
     create();
-    fireEvent.click(await screen.findByRole("radio", { name: "% move" }));
+    fireEvent.click(await screen.findByRole("radio", { name: "% in one candle" }));
     // The typed price never becomes a percentage.
     expect(screen.getByLabelText("Percent")).toHaveValue(null);
     fireEvent.click(screen.getByRole("radio", { name: "Falls by" }));
@@ -273,6 +277,27 @@ describe("the alert form", () => {
       clock: "candle_close", timeframe: "15minute",
       conditions: { all: [{ left: { field: "close" }, op: "falls_pct", right: 2 }] },
     });
+  });
+
+  it("watches today's change on the live price, with a fall stored as a negative limit", async () => {
+    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "% today" }));
+    fireEvent.change(screen.getByLabelText("Percent"), { target: { value: "2" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Down by" }));
+    expect(screen.getByLabelText("Percent")).toHaveValue(2);
+    expect(screen.getByTestId("alert-summary")).toHaveTextContent(/is down 2% today/);
+    expect(screen.getByText(/previous day’s close/)).toBeInTheDocument();
+    fireEvent.click(button("Save as draft"));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalled());
+    expect(savedDocument().stages[0]).toMatchObject({
+      clock: "ltp", conditions: { all: [{ left: { field: "change_pct" }, op: "crosses_below", right: -2 }] },
+    });
+  });
+
+  it("says that an alert on a contract ends when the contract expires", async () => {
+    create({ ...draftWithInstrument(), instruments: ["MCX:GOLD27FEBFUT"] });
+    expect(await screen.findByText(/ends when the contract expires/)).toBeInTheDocument();
   });
 
   it("compares one indicator with another and keeps levels free of rupee signs", async () => {
@@ -356,6 +381,108 @@ describe("the alert form", () => {
     fireEvent.click(button("Create alert"));
     expect(await screen.findByText("Could not save.")).toBeInTheDocument();
     expect(screen.getByLabelText("Price level")).toHaveValue(130000);
+  });
+});
+
+describe("calculated numbers", () => {
+  const strike = (at: number) => ({ strike: at, CE: `NFO:N${at}CE`, PE: `NFO:N${at}PE` });
+  const share = { kind: "position", book: "paper", account: "p", instrument: "NSE:INFY", product: "CNC" };
+  const saved = async () => {
+    fireEvent.click(button("Save as draft"));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalled());
+    return savedDocument() as unknown as { watch: Record<string, unknown>; instruments: unknown[]; session: string; stages: Array<Record<string, unknown>> };
+  };
+
+  beforeEach(() => {
+    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
+    vi.mocked(fetchOptionChain).mockResolvedValue({
+      underlying: "NIFTY", spot: "NSE:NIFTY 50",
+      expiries: [{ expiry: "2026-12-29", strikes: [strike(23950), strike(24000), strike(24050)] }],
+    });
+    vi.mocked(fetchWatchablePositions).mockResolvedValue({ positions: [
+      { watch: { kind: "run", run_id: "r1" }, label: "NIFTY iron condor", book: "live", legs: ["A", "B"], pnl: -900,
+        rules: [{ key: "stop_loss", label: "Stop loss", unit: "rupees", level: -1500, distance: 600 }] },
+      { watch: share, label: "INFY", book: "paper", quantity: 10, average: 1000, stop: null, target: 1100, rules: [] },
+    ] } as never);
+  });
+
+  it("adds a call and a put of one strike into one number", async () => {
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "Options together" }));
+    // The old price rule never becomes a premium rule.
+    expect(screen.getByText("Choose the contracts.")).toBeInTheDocument();
+    fireEvent.change(await screen.findByLabelText("Strike price"), { target: { value: await screen.findByText("24,000").then(() => "24000") } });
+    fireEvent.click(screen.getByRole("radio", { name: "Goes above" }));
+    fireEvent.change(screen.getByLabelText("Level"), { target: { value: "250" } });
+    expect(screen.getByTestId("alert-summary")).toHaveTextContent("NIFTY 24000 straddle 29 Dec premium goes above 250 points");
+    expect(await saved()).toMatchObject({
+      watch: { kind: "legs", legs: [{ instrument: "NFO:N24000CE", weight: 1 }, { instrument: "NFO:N24000PE", weight: 1 }] },
+      instruments: [], session: "nse_equity",
+      stages: [{ clock: "ltp", conditions: { all: [{ left: { field: "ltp" }, op: "crosses_above", right: 250 }] } }],
+    });
+  });
+
+  it("follows the money without asking for a strike, and says what a strike change does", async () => {
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "Options together" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Follow the money" }));
+    expect(screen.getByText(/the change itself never fires/)).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "% today" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "Falls from its high" }));
+    fireEvent.click(screen.getByRole("radio", { name: "%" }));
+    fireEvent.change(screen.getByLabelText("Move"), { target: { value: "20" } });
+    expect(await saved()).toMatchObject({
+      watch: { kind: "atm", underlying: "NIFTY", shape: "straddle", width: 0, expiry: "nearest" },
+      stages: [{ conditions: { all: [{ left: { field: "fall_from_high_pct" }, op: "crosses_above", right: 20 }] } }],
+    });
+  });
+
+  it("measures the distance to a strategy's own stop in its own unit", async () => {
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "My position" }));
+    fireEvent.click(await screen.findByRole("radio", { name: /NIFTY iron condor/ }));
+    fireEvent.click(screen.getByRole("radio", { name: "Near Stop loss" }));
+    expect(screen.getByText(/Set at -₹1,500, ₹600 away now/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Distance"), { target: { value: "300" } });
+    expect(screen.getByTestId("alert-summary")).toHaveTextContent("NIFTY iron condor is within ₹300 of Stop loss");
+    expect(await saved()).toMatchObject({
+      watch: { kind: "run", run_id: "r1", measure: "rule", rule: "stop_loss", unit: "rupees" },
+      stages: [{ conditions: { all: [{ op: "crosses_below", right: 300 }] } }],
+    });
+  });
+
+  it("asks for a stop the app does not know, and follows a target it does", async () => {
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "My position" }));
+    fireEvent.click(await screen.findByRole("radio", { name: /INFY/ }));
+    fireEvent.click(screen.getByRole("radio", { name: "Near the target" }));
+    expect(screen.getByText(/target is at ₹1,100. The alert follows it/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "Near the stop" }));
+    fireEvent.change(screen.getByLabelText("Distance"), { target: { value: "20" } });
+    expect(screen.getByText("Enter the stop price.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Stop price"), { target: { value: "950" } });
+    expect(await saved()).toMatchObject({ watch: { ...share, measure: "stop", level: 950, unit: "points" } });
+    // Back on profit, nothing of the stop is left behind.
+    fireEvent.click(screen.getByRole("radio", { name: "Profit or loss" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Goes below" }));
+    fireEvent.change(screen.getByLabelText("Level"), { target: { value: "-1500" } });
+    vi.mocked(createAlertsWorkflow).mockClear();
+    expect((await saved()).watch).toEqual({ ...share, label: "INFY", measure: "pnl" });
+  });
+
+  it("opens a saved one as it is, and refuses to trim a rule it cannot show", () => {
+    const document = {
+      version: 1, name: "x", session: "nse_equity", watch: { ...share, label: "INFY", measure: "stop", unit: "points", level: 950 },
+      instruments: [{ exchange: "POSITION", symbol: "INFY #1234abcd" }],
+      stages: [{ id: "s", type: "signal", clock: "ltp", timeframe: "day", conditions: [
+        { left: { kind: "field", name: "ltp" }, op: "crosses_below", right: { kind: "value", value: 20 } }] }],
+      alerts: [{ id: "a", source: "s", trigger: "once", channels: [] }],
+    };
+    const opened = documentToDraft(document);
+    expect(opened).toMatchObject({ ok: true, draft: { targeting: "position", watch: document.watch, instruments: [] } });
+    const odd = structuredClone(document);
+    odd.stages[0].conditions[0].op = "crosses_above";
+    expect(documentToDraft(odd)).toMatchObject({ ok: false });
   });
 });
 

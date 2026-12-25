@@ -768,3 +768,49 @@ def test_rejected_tick_counters_surface_in_health(session_factory):
     snapshot = worker.health_snapshot()
     assert snapshot["rejected_ticks"]["stale_tick"] == 1
     asyncio.run(worker.stop())
+
+
+def test_quiet_instruments_do_not_delay_a_busy_one(session_factory):
+    """One open read per feed: a silent feed never holds up the others."""
+
+    class Feed:
+        def __init__(self, ticks):
+            self.queue = asyncio.Queue()
+            for tick in ticks:
+                self.queue.put_nowait(tick)
+
+        async def next_observation(self):
+            return await self.queue.get()
+
+        async def start(self):
+            return None
+
+        async def stop(self):
+            return None
+
+    async def go():
+        worker = _worker(session_factory, tick_source_factory=lambda key: None)
+        seen = []
+        worker._remember_accepted_tick = lambda key, obs: seen.append(obs)
+        ticks = [Observation(ts=T0, epoch_id="e", ltp=float(n)) for n in range(5)]
+        worker._tick_sources = {f"NSE:QUIET{n}": Feed([]) for n in range(20)} | {"NSE:BUSY": Feed(ticks)}
+        started = asyncio.get_running_loop().time()
+        while len(seen) < 5:
+            await worker.poll_once()
+        took = asyncio.get_running_loop().time() - started
+        await worker.stop()
+        return [obs.ltp for obs in seen], took
+
+    prices, took = asyncio.run(asyncio.wait_for(go(), 10))
+    assert prices == [0, 1, 2, 3, 4]
+    assert took < 0.9  # one wait on a quiet feed alone was a full second
+
+
+def test_fanout_gives_each_feed_only_its_own_instruments():
+    from backend.workflows.runtime import _interested, _retarget
+
+    one, other, everything = object(), object(), object()
+    queues = {one: frozenset({1}), other: frozenset({2}), everything: None}
+    assert _interested(queues, {"instrument_token": 1}) == [one, everything]
+    _retarget(queues, other, {1, 3})
+    assert _interested(queues, {"instrument_token": 1}) == [one, other, everything]

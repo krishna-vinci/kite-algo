@@ -357,9 +357,9 @@ class _RecordingWarmer:
         self.payload = outcome_payload
         self.calls = []
 
-    def ensure_members(self, members, *, session, as_of):
+    def ensure_members(self, members, *, session, as_of, required_bars=None):
         self.calls.append((sorted(members), session))
-        return SimpleNamespace(to_coverage=lambda: self.payload)
+        return SimpleNamespace(to_coverage=lambda: self.payload, members=())
 
 
 def _bars_for(days: list[date], close: float = 100.0):
@@ -441,7 +441,7 @@ def test_pipeline_warming_failure_never_fails_the_run():
     from backend.workflows.parser import parse_workflow_dict
 
     class ExplodingWarmer:
-        def ensure_members(self, members, *, session, as_of):
+        def ensure_members(self, members, *, session, as_of, required_bars=None):
             raise RuntimeError("broker down")
 
     days = _trading_days(35, through=date(2026, 9, 14))

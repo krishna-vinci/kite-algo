@@ -132,6 +132,12 @@ def warn_if_no_instruments(tokens: Dict[str, int]) -> None:
         )
 
 
+def _contract_expiries(instrument_keys: set[str], session_factory: Callable[[], Any]):
+    from backend.broker_api.instruments.catalog import InstrumentCatalog
+
+    return InstrumentCatalog(db=session_factory).expiries(instrument_keys)
+
+
 def resolve_catalog_instrument_tokens(
     instrument_keys: set[str],
     session_factory: Callable[[], Any],
@@ -288,10 +294,13 @@ def resolve_catalog_instrument_tokens(
 
 
 def _active_instrument_keys(workflow_repo: Any) -> set[str]:
+    from backend.workflows.watch import needed_keys
+
     return {
-        str(sub.instrument_key).strip().upper()
+        str(key).strip().upper()
         for sub in workflow_repo.list_active_subscriptions()
-        if str(sub.instrument_key).strip()
+        for key in needed_keys(sub)
+        if str(key).strip()
     }
 
 
@@ -1003,6 +1012,10 @@ async def build_alerts_components(
         RedisTickSource,
         build_market_session_provider,
     )
+    from backend.workflows.trading_time import closed_on
+    from backend.workflows.watch_sources import (
+        OptionChains, PositionBook, RunSource, formula_for, watched_source,
+    )
 
     if engine is None:
         engine = create_engine(database_url, pool_pre_ping=True)
@@ -1115,15 +1128,23 @@ async def build_alerts_components(
         mapping = {token: instrument_key} if token is not None else {}
         # each call returns a NEW source (fresh uuid epoch): the worker
         # relies on that to re-initialize ltp rules after a feed outage (D2)
-        source_class = EmbeddedTickSource if embedded_fanout is not None else RedisTickSource
-        transport = embedded_fanout if embedded_fanout is not None else redis_client
-        return source_class(
-            transport,
-            mapping,
-            max_tick_age_s=ltp_max_tick_age_s or None,
-            max_future_skew_s=ltp_max_future_skew_s or None,
-            lag_recorder=tick_lag,
-        )
+        return source_class(transport, mapping, **tick_options)
+
+    source_class = EmbeddedTickSource if embedded_fanout is not None else RedisTickSource
+    transport = embedded_fanout if embedded_fanout is not None else redis_client
+    tick_options = {
+        "max_tick_age_s": ltp_max_tick_age_s or None,
+        "max_future_skew_s": ltp_max_future_skew_s or None,
+        "lag_recorder": tick_lag,
+    }
+    watched_class = watched_source(source_class)
+    option_chains = OptionChains(session_factory, lambda: datetime.now(timezone.utc))
+    position_book = PositionBook(session_factory)
+
+    def watch_source_factory(_instrument_key: str, spec: dict):
+        if spec["kind"] == "run":
+            return RunSource(spec, position_book, lambda: datetime.now(timezone.utc), str(uuid.uuid4()))
+        return watched_class(transport, formula_for(spec, option_chains, position_book), **tick_options)
 
     def candle_source_factory(instrument_key: str, timeframe: str) -> RedisCandleSource:
         token = bindings.get(instrument_key)
@@ -1187,6 +1208,10 @@ async def build_alerts_components(
         renewal_interval_s=renewal_interval_s,
         health_interval_s=float(os.environ.get("ALERTS_HEALTH_INTERVAL_S", "30")),
         session_provider=build_market_session_provider(engine),
+        closed_on=closed_on,
+        contract_expiries=lambda keys: _contract_expiries(keys, session_factory),
+        watch_source_factory=watch_source_factory,
+        position_open=position_book.is_open,
         owner_id=runtime_owner_id,
         ownership_lease_s=lease_ttl_s,
         binding_registry=bindings,

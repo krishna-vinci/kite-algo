@@ -24,20 +24,24 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
-from backend.alerts import features as feature_functions
+from backend.alerts import features as feature_functions, rule_features
 from backend.alerts.predicates import Observation
+from backend.workflows import registry
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "FeatureSpec",
     "FeatureEngine",
+    "feature_series",
+    "required_history",
+    "series_value",
     "DEFAULT_MAX_WINDOW",
     "DEFAULT_MAX_WINDOWS",
     "DEFAULT_MAX_SPECS_PER_WINDOW",
 ]
 
-DEFAULT_MAX_WINDOW = 400  # bounded warmup/computation window per feature
+DEFAULT_MAX_WINDOW = registry.MAX_KEPT_BARS  # bounded warmup/computation window per feature
 DEFAULT_MAX_WINDOWS = 4096  # bounded instrument/timeframe entries per worker
 DEFAULT_MAX_SPECS_PER_WINDOW = 512
 
@@ -46,6 +50,7 @@ _MULTI_OUTPUT = {
     "macd": ("macd", "signal", "hist"),
     "bollinger": ("mid", "upper", "lower"),
     "supertrend": ("value", "direction"),
+    "stochastic": ("k", "d"),
 }
 
 
@@ -277,87 +282,72 @@ class FeatureEngine:
     @staticmethod
     def _compute(spec: FeatureSpec, bars: list[dict]) -> Optional[float]:
         """Compute one feature's scalar value at the requested offset."""
-        closes = [bar.get("close") for bar in bars]
-        volumes = [bar.get("volume") or 0.0 for bar in bars]
-        fn: Optional[dict] = None
-        params = dict(spec.params)
-        output = spec.output
-        try:
-            if spec.function == "sma":
-                series = feature_functions.sma(closes, int(params.get("period", 0)))
-            elif spec.function == "ema":
-                series = feature_functions.ema(closes, int(params.get("period", 0)))
-            elif spec.function == "wma":
-                series = feature_functions.wma(closes, int(params.get("period", 0)))
-            elif spec.function == "rsi":
-                series = feature_functions.rsi(closes, int(params.get("period", 14)))
-            elif spec.function == "volume_sma":
-                series = feature_functions.volume_sma(volumes, int(params.get("period", 0)))
-            elif spec.function == "volume_ratio":
-                series = feature_functions.volume_ratio(
-                    volumes, int(params.get("period", 0)), int(params.get("offset", spec.offset))
-                )
-            elif spec.function in ("macd", "bollinger", "supertrend", "atr", "vwap_session"):
-                fn = feature_functions.__dict__.get(spec.function)
-            else:
-                return None
-            if fn is not None:
-                if spec.function == "macd":
-                    payload = feature_functions.macd(
-                        closes,
-                        fast=int(params.get("fast", 12)),
-                        slow=int(params.get("slow", 26)),
-                        signal=int(params.get("signal", 9)),
-                    )
-                    output = output or _MULTI_OUTPUT["macd"][0]
-                elif spec.function == "bollinger":
-                    payload = feature_functions.bollinger(
-                        closes,
-                        period=int(params.get("period", 20)),
-                        num_std=float(params.get("num_std", 2.0)),
-                    )
-                    output = output or _MULTI_OUTPUT["bollinger"][0]
-                elif spec.function == "supertrend":
-                    payload = feature_functions.supertrend(
-                        [
-                            {
-                                "high": bar.get("high"),
-                                "low": bar.get("low"),
-                                "close": bar.get("close"),
-                            }
-                            for bar in bars
-                        ],
-                        period=int(params.get("period", 10)),
-                        multiplier=float(params.get("multiplier", 3.0)),
-                    )
-                    output = output or _MULTI_OUTPUT["supertrend"][0]
-                elif spec.function == "atr":
-                    payload = feature_functions.atr(
-                        [
-                            {
-                                "high": bar.get("high"),
-                                "low": bar.get("low"),
-                                "close": bar.get("close"),
-                            }
-                            for bar in bars
-                        ],
-                        period=int(params.get("period", 14)),
-                    )
-                    output = None
-                else:  # vwap_session
-                    payload = feature_functions.vwap_session(bars, ["s"] * len(bars))
-                    output = None
-                series = payload.get(output) if isinstance(payload, dict) and output else payload
-        except (TypeError, ValueError):
-            return None
+        return series_value(feature_series(spec, bars), len(bars) - 1 - max(0, int(spec.offset)))
 
-        if not isinstance(series, list):
+
+def series_value(series: Optional[list], index: int) -> Optional[float]:
+    """One value of a series, or None when it is unknown."""
+    if series is None or index < 0 or index >= len(series):
+        return None
+    value = series[index]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def feature_series(spec: FeatureSpec, bars: list[dict]) -> Optional[list]:
+    """The feature at every bar, each from that bar and earlier ones only.
+
+    A scan reads any past bar from one pass. ``candles: week|month`` computes on
+    finished longer candles and holds each value until the next one finishes.
+    """
+    size = spec.params.get("candles")
+    if size:
+        joined, final_at = rule_features.longer_candles(bars, str(size))
+        values = _series(spec, joined)
+        if values is None:
             return None
-        index = len(series) - 1 - max(0, int(spec.offset))
-        if index < 0 or index >= len(series):
-            return None
-        value = series[index]
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        value = float(value)
-        return value if math.isfinite(value) else None
+        out: list = [None] * len(bars)
+        for position, start in enumerate(final_at):
+            end = final_at[position + 1] if position + 1 < len(final_at) else len(bars)
+            out[start:end] = [values[position]] * (end - start)
+        return out
+    return _series(spec, bars)
+
+
+def _series(spec: FeatureSpec, bars: list[dict]) -> Optional[list]:
+    name = spec.function
+    if name not in registry.FEATURE_FUNCTIONS or name in rule_features.CROSS_SECTION:
+        return None
+    params = registry.feature_params(name, spec.params)
+    output = spec.output or spec.params.get("output") or (_MULTI_OUTPUT[name][0] if name in _MULTI_OUTPUT else None)
+    try:
+        if name in rule_features.NAMES:
+            whole = {key: value if key == "num_std" else int(value) for key, value in params.items()}
+            series = rule_features.compute(name, bars, whole)
+        elif name in ("sma", "ema", "wma", "rsi", "macd", "bollinger"):
+            closes = [bar.get("close") for bar in bars]
+            series = getattr(feature_functions, name)(closes, **params)
+        elif name in ("volume_sma", "volume_ratio"):
+            volumes = [bar.get("volume") or 0.0 for bar in bars]
+            if name == "volume_ratio" and "offset" not in spec.params:
+                params["offset"] = spec.offset
+            series = getattr(feature_functions, name)(volumes, **params)
+        elif name in ("supertrend", "atr"):
+            series = getattr(feature_functions, name)(bars, **params)
+        else:  # vwap_session: starts again every trading day
+            days = [rule_features.session_day(bar) for bar in bars]
+            series = feature_functions.vwap_session(bars, days)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(series, dict):
+        series = series.get(output)
+    return series if isinstance(series, list) else None
+
+
+def required_history(specs) -> tuple[int, int]:
+    """Daily candles a set of features needs: for a first value, for a settled one."""
+    pairs = [registry.feature_history(spec.function, spec.params, spec.offset)
+             for spec in specs if spec.function in registry.FEATURE_FUNCTIONS]
+    return max((least for least, _ in pairs), default=1), max((wanted for _, wanted in pairs), default=1)

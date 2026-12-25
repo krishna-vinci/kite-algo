@@ -11,10 +11,10 @@ import { useAlertsLifecycle, useAlertsTriggers } from "@/features/alerts/hooks/u
 import { deriveLifecycle } from "@/features/alerts/lib/status";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import { istClock, istDay } from "@/features/alerts/lib/format";
-import { formatPercent, formatPrice } from "@/features/alerts/lib/plain-language";
+import { formatPercent, formatPrice, instrumentName } from "@/features/alerts/lib/plain-language";
 import type { AlertsTrigger, AlertsTriggerMember, AlertsWorkflowSummary } from "@/features/alerts/types";
 
-const symbolOf = (key: string | null) => key?.split(":").slice(1).join(":") || key || "";
+const symbolOf = (key: string | null) => (key ? instrumentName(key) : "");
 
 const ACTIONS: Record<string, string> = { entry: "Entered", exit: "Left", rank_change: "Rank changed" };
 

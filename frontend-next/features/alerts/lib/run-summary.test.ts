@@ -15,7 +15,7 @@ describe("readScreenerRun", () => {
     });
     expect(reading.ranked).toBe(true);
     expect(reading.dataLimited).toBe(false);
-    expect(reading.summary).toContain("5 qualified");
+    expect(reading.summary).toContain("5 match");
   });
 
   it("distinguishes zero matches WITH data from zero evaluated WITHOUT data", () => {
@@ -23,7 +23,7 @@ describe("readScreenerRun", () => {
       status: "complete",
       coverage: { expected: 4, evaluated: 4, qualifying: 0, unavailable: 0 },
     });
-    expect(noMatches.summary).toContain("none met the qualification");
+    expect(noMatches.summary).toContain("None match");
     expect(noMatches.dataLimited).toBe(false);
 
     const noData = readScreenerRun({
@@ -38,7 +38,7 @@ describe("readScreenerRun", () => {
     });
     expect(noData.dataLimited).toBe(true);
     expect(noData.summary).toContain("missing data, not a market result");
-    expect(noData.summary).toContain("without daily candles");
+    expect(noData.summary).toContain("no usable daily candles");
   });
 
   it("reports symbols still warming as such, not as unavailable", () => {
@@ -52,7 +52,7 @@ describe("readScreenerRun", () => {
       },
     });
     expect(reading.dataLimited).toBe(true);
-    expect(reading.summary).toContain("10 symbol(s) still warming");
+    expect(reading.summary).toContain("10 stocks have no usable daily candles");
   });
 
   it("explains a partial run without pretending it is complete", () => {
@@ -60,8 +60,8 @@ describe("readScreenerRun", () => {
       status: "partial",
       coverage: { expected: 10, evaluated: 7, qualifying: 3, unavailable: 3 },
     });
-    expect(reading.summary).toContain("Scanned 7 of 10");
-    expect(reading.summary).toContain("not a");
+    expect(reading.summary).toContain("Checked 7 of 10");
+    expect(reading.summary).toContain("may be incomplete");
     expect(reading.dataLimited).toBe(true);
   });
 

@@ -41,6 +41,8 @@ export type AlertStateInput = {
   quote?: MarketQuote | undefined;
   /** True when the price is already past the level a crossing rule waits for. */
   alreadyBeyond?: boolean;
+  /** For a calculated number, which has no market quote: seconds since it was last worked out. */
+  calculatedAgeS?: number | null;
 };
 
 export function describeAlertState(input: AlertStateInput): AlertStateView {
@@ -124,7 +126,13 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
       hint: "Turned on recently. Nothing has been checked yet, and turning it on sends no message.",
     };
   }
-  if (freshness === "LIVE" || freshness === "DELAYED") {
+  if (input.calculatedAgeS !== undefined && !(input.calculatedAgeS !== null && input.calculatedAgeS < 120)) {
+    return {
+      state: "stale", label: "Waiting for prices", tone: "neutral",
+      hint: "Nothing is checked until every price it needs is live again, during market hours.",
+    };
+  }
+  if (input.calculatedAgeS !== undefined || freshness === "LIVE" || freshness === "DELAYED") {
     return {
       state: "watching",
       label: "Watching",

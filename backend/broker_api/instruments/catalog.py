@@ -15,7 +15,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence
 
 import psycopg2
 import psycopg2.extras
@@ -907,6 +907,21 @@ class InstrumentCatalog:
         return str(_row_value(rows[0], "lifecycle_status") or "").lower() or None
 
 
+    def expiries(self, public_keys: Iterable[str]) -> Dict[str, date]:
+        """Expiry date of every dated contract among ``public_keys``."""
+        keys = sorted({str(key or "").strip().upper() for key in public_keys} - {""})
+        if not keys:
+            return {}
+        rows = self._query(
+            """
+            SELECT public_key, expiry
+            FROM public.instrument_catalog_records
+            WHERE public_key = ANY(:keys) AND expiry IS NOT NULL
+            """,
+            {"keys": keys},
+        )
+        return {str(_row_value(row, "public_key")): _row_value(row, "expiry") for row in rows}
+
     def resolve_broker_token(self, broker_token: int, *, broker: Optional[str] = None) -> InstrumentDescriptor:
         try:
             token = int(broker_token)
@@ -937,16 +952,27 @@ class InstrumentCatalog:
         if not normalized_query:
             return []
         safe_limit = max(1, min(int(limit or 20), 100))
+        # Every word must appear, so "NIFTY 24000 CE" finds the contracts.
+        words = normalized_query.split()[:6]
+        matches = " AND ".join(
+            f"(upper(tradingsymbol) LIKE :word{i} OR upper(coalesce(name, '')) LIKE :word{i})"
+            for i in range(len(words))
+        )
         rows = self._query(
             f"""
             SELECT * FROM {self.VIEW}
             WHERE broker = :broker
               AND (:exchange IS NULL OR exchange = :exchange)
               AND (:segment IS NULL OR segment = :segment)
-              AND (upper(tradingsymbol) LIKE :query OR upper(coalesce(name, '')) LIKE :query)
+              AND {matches}
             ORDER BY
               CASE WHEN public_key = :exact_query THEN 0
                    WHEN upper(tradingsymbol) = :exact_symbol THEN 1 ELSE 2 END,
+              CASE WHEN expiry IS NULL THEN 0 WHEN strike IS NULL OR strike = 0 THEN 1 ELSE 2 END,
+              CASE WHEN upper(tradingsymbol) LIKE :starts THEN 0 ELSE 1 END,
+              expiry ASC NULLS FIRST,
+              CASE WHEN exchange IN ('NSE', 'NFO') THEN 0 ELSE 1 END,
+              strike ASC NULLS FIRST,
               public_key ASC
             LIMIT :limit
             """,
@@ -954,7 +980,8 @@ class InstrumentCatalog:
                 "broker": self.broker,
                 "exchange": str(exchange or "").strip().upper() or None,
                 "segment": str(segment or "").strip().upper() or None,
-                "query": f"%{normalized_query}%",
+                **{f"word{i}": f"%{word}%" for i, word in enumerate(words)},
+                "starts": f"{words[0]}%",
                 "exact_query": normalized_query,
                 "exact_symbol": normalized_query,
                 "limit": safe_limit,

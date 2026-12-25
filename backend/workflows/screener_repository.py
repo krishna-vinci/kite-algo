@@ -591,6 +591,62 @@ class ScreenerRunRepository:
         finally:
             session.close()
 
+    def list_changes(self, run: ScreenerRun, *, reach: int = 120) -> Optional[dict]:
+        """Who joined, stayed or left, against earlier trading days.
+
+        Only complete runs of the same rules are compared, one for each day of
+        candles, so running a scan twice in a day changes nothing. ``None`` when
+        there is no earlier day to compare with.
+        """
+        with self._sessions() as session:
+            rows = session.execute(
+                select(ScreenerRun.id, ScreenerRun.scheduled_for, ScreenerRun.data_freshness)
+                .where(
+                    ScreenerRun.workflow_id == run.workflow_id,
+                    ScreenerRun.workflow_revision_id == run.workflow_revision_id,
+                    ScreenerRun.status == "complete",
+                    ScreenerRun.scheduled_for < run.scheduled_for,
+                )
+                .order_by(ScreenerRun.scheduled_for.desc())
+                .limit(max(1, int(reach)))
+            ).all()
+            today = _candle_day(run.data_freshness, run.scheduled_for)
+            by_day: Dict[str, str] = {}
+            for run_id, scheduled_for, freshness in rows:
+                day = _candle_day(freshness, scheduled_for)
+                if day < today:
+                    by_day.setdefault(day, str(run_id))
+            if not by_day:
+                return None
+            passed: Dict[str, set] = {}
+            for run_id, key in session.execute(
+                select(ScreenerRunMember.run_id, ScreenerRunMember.instrument_key).where(
+                    ScreenerRunMember.run_id.in_(list(by_day.values())), ScreenerRunMember.passed.is_(True))
+            ):
+                passed.setdefault(str(run_id), set()).add(key)
+            current = {
+                key: (bool(listed), reason) for key, listed, reason in session.execute(
+                    select(ScreenerRunMember.instrument_key, ScreenerRunMember.passed, ScreenerRunMember.exclusion_reason)
+                    .where(ScreenerRunMember.run_id == run.id))
+            }
+        days = sorted(by_day, reverse=True)
+        lists = [passed.get(by_day[day], set()) for day in days]
+        members = {}
+        for key, (listed, _reason) in current.items():
+            if not listed:
+                continue
+            stayed = next((index for index, names in enumerate(lists) if key not in names), len(lists))
+            members[key] = {
+                "change": "continuing" if stayed else "new",
+                "days_listed": stayed + 1,
+                "listed_since": days[stayed - 1] if stayed else today,
+            }
+        dropped = [
+            {"instrument_key": key, "reason": current[key][1] if key in current else "left_the_stock_list"}
+            for key in sorted(lists[0]) if key not in members
+        ]
+        return {"compared_with": days[0], "members": members, "dropped": dropped}
+
     # -- attachment state ----------------------------------------------------
 
     def attachment_states(
@@ -608,6 +664,14 @@ class ScreenerRunRepository:
             )
         finally:
             session.close()
+
+
+def _candle_day(freshness: Any, scheduled_for: datetime) -> str:
+    """The trading day whose candles a run used."""
+    dates = (freshness or {}).get("candle_dates") if isinstance(freshness, dict) else None
+    if dates:
+        return str(max(dates))
+    return _as_utc(scheduled_for).astimezone(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
 
 
 def _scheduled_revision_withdrawn(session: Session, run_id: str) -> bool:

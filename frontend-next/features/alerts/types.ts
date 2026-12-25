@@ -8,6 +8,8 @@
  * UI must render the difference (see the handoff, §8).
  */
 
+import type { WatchSpec } from "@/features/alerts/lib/watch";
+
 // ---------------------------------------------------------------------------
 // scopes and discovery
 // ---------------------------------------------------------------------------
@@ -31,6 +33,19 @@ export type FeatureCapability = {
   defaults: Record<string, number>;
   inputs: string[];
   outputs: string[];
+  /** Wording for a rule list. Absent on servers from before the full screener. */
+  title?: string;
+  label?: string;
+  group?: string;
+  unit?: string | null;
+  output_labels?: Record<string, string>;
+  /** Yes-or-no shapes: 1 or -1 in words. */
+  states?: Record<string, string>;
+  output_states?: Record<string, Record<string, string>>;
+  /** Needs the whole stock list, so only a scan can use it. */
+  scan_only?: boolean;
+  daily_only?: boolean;
+  listed?: boolean;
 };
 
 export type PairCapability = {
@@ -192,6 +207,8 @@ export type AlertsWorkflowSummary = {
     clock: string;
     timeframe: string;
   } | null;
+  /** Set when the alert follows a calculated number, with the value last seen. */
+  watch?: (WatchSpec & { quantity: string; unit: string; value: number | null; value_at: string | null }) | null;
   /** The whole rule in plain words, whatever it is made of. */
   rule_text?: string;
   /** Screeners only: when the scan runs. */
@@ -661,6 +678,10 @@ export type AlertsScreenerRunMember = {
   rank: number | null;
   score: number | null;
   values: Record<string, unknown>;
+  /** Against the trading day before, when the scan ran then too. */
+  change?: "new" | "continuing";
+  days_listed?: number;
+  listed_since?: string;
 };
 
 export type AlertsScreenerRunResponse = {
@@ -670,6 +691,46 @@ export type AlertsScreenerRunResponse = {
   member_count: number;
   limit: number;
   offset: number;
+  /** The earlier trading day this run is compared with, or null. */
+  compared_with?: string | null;
+  dropped?: Array<{ instrument_key: string; reason: string | null }>;
+};
+
+/** Today's result of a scan that need not be saved. */
+export type ScanPreview = {
+  ok: boolean;
+  status: string;
+  coverage: Record<string, unknown>;
+  data_freshness: Record<string, unknown>;
+  /** Why some stocks could not be checked, with counts. */
+  not_checked: Record<string, number>;
+  members: AlertsScreenerRunMember[];
+};
+
+export type ScanOutcome = {
+  sessions: number;
+  matches: number;
+  average_pct: number | null;
+  median_pct: number | null;
+  rose_pct: number | null;
+  nifty_average_pct: number | null;
+  beat_nifty_pct: number | null;
+};
+
+export type ScanPastResults = {
+  ok: boolean;
+  sessions: number;
+  from: string | null;
+  to: string | null;
+  stocks: number;
+  stocks_with_history: number;
+  average_list_size: number;
+  matches: number;
+  after: ScanOutcome[];
+  latest: Array<{
+    instrument_key: string; date: string; close: number | null;
+    after: Record<string, { return_pct: number; nifty_pct?: number }>;
+  }>;
 };
 
 export type AlertsScreenerAttachmentMember = {

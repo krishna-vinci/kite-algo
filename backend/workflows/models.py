@@ -57,6 +57,9 @@ class Condition:
     op: str
     right: Operand
     hysteresis: Optional[HysteresisSpec] = None
+    # Scans only: met on any of the last N candles, or on every one of them.
+    within_bars: Optional[int] = None
+    for_bars: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +140,7 @@ class Stage:
     consecutive_bars: Optional[int] = None  # Phase 4: N consecutive barred matches
     sequence: Optional[SequenceSpec] = None  # Phase 4: bounded A-then-B
     breadth: Optional[BreadthSpec] = None  # Phase 4: windowed distinct-symbol count
+    any_at_least: Optional[int] = None  # scans only: how many of any_conditions, not just one
 
 
 @dataclass(frozen=True)
@@ -291,7 +295,7 @@ class ScreenerSpec:
     scheduler's; results persist as screener runs.
     """
 
-    schedule: ScheduleSpec
+    schedule: Optional[ScheduleSpec] = None  # none: it runs only when asked
     rank: Optional[RankSpec] = None
     top_n: Optional[int] = None
     attachments: tuple[AttachmentSpec, ...] = ()
@@ -299,9 +303,10 @@ class ScreenerSpec:
 
     def to_document_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "schedule": self.schedule.to_document_dict(),
             "freshness_limit_s": self.freshness_limit_s,
         }
+        if self.schedule is not None:
+            payload["schedule"] = self.schedule.to_document_dict()
         if self.rank is not None:
             payload["rank"] = self.rank.to_document_dict()
         if self.top_n is not None:
@@ -324,6 +329,8 @@ class WorkflowDocument:
     session: str = "nse_equity"
     universe: Optional[UniverseSpec] = None
     screener: Optional[ScreenerSpec] = None
+    #: A calculated number to watch instead of an instrument (see ``watch.py``).
+    watch: Optional[dict] = None
 
     def to_document_dict(self) -> dict[str, Any]:
         """Full-fidelity plain-dict form.
@@ -358,6 +365,8 @@ class WorkflowDocument:
             payload["universe"] = self.universe.to_document_dict()
         if self.screener is not None:
             payload["screener"] = self.screener.to_document_dict()
+        if self.watch is not None:
+            payload["watch"] = dict(self.watch)
         return payload
 
 
@@ -384,6 +393,8 @@ def _stage_dict(stage: Stage) -> dict[str, Any]:
     }
     if stage.consecutive_bars is not None:
         payload["consecutive_bars"] = stage.consecutive_bars
+    if stage.any_at_least is not None:
+        payload["any_at_least"] = stage.any_at_least
     if stage.sequence is not None:
         payload["sequence"] = stage.sequence.to_document_dict()
     if stage.breadth is not None:
@@ -428,6 +439,9 @@ def _conditions_dict(conditions: tuple[Condition, ...]) -> list[dict[str, Any]]:
         }
         if cond.hysteresis is not None:
             item["hysteresis"] = cond.hysteresis.to_document_dict()
+        for key in ("within_bars", "for_bars"):
+            if getattr(cond, key) is not None:
+                item[key] = getattr(cond, key)
         payload.append(item)
     return payload
 

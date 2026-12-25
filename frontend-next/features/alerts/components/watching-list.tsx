@@ -17,8 +17,9 @@ import { useInViewport, useMarketQuote, useQuotePresentation } from "@/features/
 import { describeAlertState, describeLastChecked } from "@/features/alerts/lib/alert-state";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import { istClock, istDay, summarizeList } from "@/features/alerts/lib/format";
-import { FREQUENCY_OPTIONS, formatDuration, formatPrice, frequencyOf } from "@/features/alerts/lib/plain-language";
+import { FREQUENCY_OPTIONS, formatDuration, formatPercent, formatPrice, frequencyOf, instrumentName } from "@/features/alerts/lib/plain-language";
 import { deriveLifecycle } from "@/features/alerts/lib/status";
+import { formatAmount } from "@/features/alerts/lib/watch";
 import type { AlertsWorkflowSummary } from "@/features/alerts/types";
 
 const PRICE_FIELDS = new Set(["ltp", "close", "open", "high", "low"]);
@@ -28,7 +29,7 @@ const DOWNWARD = new Set(["crosses_below", "lt", "lte"]);
 export function watchedName(workflow: AlertsWorkflowSummary): string {
   if (workflow.kind === "screener") return workflow.name;
   if (workflow.has_universe) return workflow.name;
-  const names = workflow.instruments.map((key) => key.split(":").slice(1).join(":") || key);
+  const names = workflow.instruments.map(instrumentName);
   return names.length ? summarizeList(names, 2) : workflow.name;
 }
 
@@ -66,7 +67,8 @@ function Row({
   const screener = workflow.kind === "screener";
   const href = `${screener ? "/alerts/screeners" : "/alerts"}/${workflow.workflow_id}${scopeQuery}`;
   const { ref, inViewport } = useInViewport<HTMLLIElement>();
-  const single = !screener && !workflow.has_universe && workflow.instruments.length === 1;
+  const watch = workflow.watch ?? null;
+  const single = !screener && !watch && !workflow.has_universe && workflow.instruments.length === 1;
   const { quote, status } = useMarketQuote(single && inViewport ? workflow.instruments[0] : null);
   const presentation = useQuotePresentation(quote, status);
   const lifecycle = deriveLifecycle(workflow);
@@ -78,6 +80,7 @@ function Row({
     hasWarning: workflow.warnings.length > 0,
     lastEvaluatedAt: workflow.freshness.last_evaluated_at ?? null,
     alreadyBeyond: distance.startsWith("Already past"),
+    calculatedAgeS: watch ? workflow.freshness.evaluation_age_s ?? null : undefined,
   });
   const { pause, resume, watchAgain, setFrequency, remove } = useAlertsLifecycle(workflow.workflow_id, scope);
   const busy = pause.isPending || resume.isPending || watchAgain.isPending;
@@ -105,7 +108,7 @@ function Row({
           {[
             workflow.name !== name ? workflow.name : null,
             screener
-              ? describeSchedule(workflow.schedule)
+              ? describeSchedule(workflow.schedule) || "Runs only when you ask"
               : FREQUENCY_OPTIONS.find((option) => option.value === frequency)?.label,
             workflow.channels.length ? `Sends to ${summarizeList(workflow.channels, 2)}` : screener ? null : "Shown in the app only",
           ].filter(Boolean).join(" · ")}
@@ -132,8 +135,16 @@ function Row({
                 {presentation.price == null ? "no price yet" : presentation.fresh ? "live" : presentation.label}
               </span>
             </p>
+            {workflow.rule?.field === "change_pct" && quote?.change_percent != null ? (
+              <p className="text-xs text-muted-foreground tabular-nums">{formatPercent(quote.change_percent)} today</p>
+            ) : null}
             {distance ? <p className="text-xs text-muted-foreground tabular-nums">{distance}</p> : null}
           </>
+        ) : watch ? (
+          <p className="tabular-nums">
+            {formatAmount(watch.value, watch.unit)}{" "}
+            <span className="text-xs text-muted-foreground">{watch.value == null ? "no value yet" : watch.quantity}</span>
+          </p>
         ) : (
           <p className="text-xs text-muted-foreground">
             {screener || workflow.has_universe ? "A list of stocks" : `${workflow.instruments.length} instruments`}

@@ -105,6 +105,32 @@ def supported_index_source_lists() -> List[str]:
         return list(_DEFAULT_INDEX_SOURCE_LISTS)
 
 
+# Ready lists that are worked out from stored data instead of an index file.
+FNO_LIST = "F&O stocks"
+HOLDINGS_LIST = "My holdings"
+SECTOR_PREFIX = "Sector: "
+_SECTOR_SOURCE = "Nifty500"
+
+
+def ready_lists(session_factory: Any = None) -> List[str]:
+    """Every list a scan can name directly: indexes, F&O, holdings and sectors."""
+    names = [*supported_index_source_lists(), FNO_LIST, HOLDINGS_LIST]
+    if session_factory is None:
+        return names
+    try:
+        with session_factory() as session:
+            rows = session.execute(
+                text(
+                    f"SELECT DISTINCT sector FROM {_qualified_table(session, 'kite_ticker_tickers')} "
+                    "WHERE source_list = :source AND sector IS NOT NULL ORDER BY sector"
+                ),
+                {"source": _SECTOR_SOURCE},
+            ).scalars().all()
+    except Exception:
+        return names  # the other lists still work without sector data
+    return names + [f"{SECTOR_PREFIX}{name}" for name in rows if str(name).strip()]
+
+
 _NAME_MAX_LENGTH = 255
 
 # "EXCHANGE:SYMBOL" — exactly one colon, both parts non-empty. Uppercased by
@@ -345,16 +371,38 @@ class UniverseService:
         Members are exchange-qualified using each row's ``exchange`` column
         (rows without one default to NSE).
         """
+        if source_list == HOLDINGS_LIST:
+            from backend.api.routers.platform import _read_portfolio
+
+            rows = [
+                (item["symbol"], item["exchange"])
+                for item in _read_portfolio(self.session_factory)["holdings"]
+                if item["quantity"]
+            ]
+            return sorted({f"{str(exchange or 'NSE').upper()}:{str(symbol).upper()}" for symbol, exchange in rows})
         session = self.session_factory()
         try:
-            table = _qualified_table(session, "kite_ticker_tickers")
-            rows = session.execute(
-                text(
-                    f"SELECT tradingsymbol, exchange FROM {table} "
-                    "WHERE source_list = :source"
-                ),
-                {"source": source_list},
-            ).all()
+            if source_list == FNO_LIST:
+                table = _qualified_table(session, "instrument_catalog_published_v")
+                rows = session.execute(
+                    text(
+                        f"SELECT DISTINCT stock.tradingsymbol, stock.exchange FROM {table} future "
+                        f"JOIN {table} stock ON stock.exchange = 'NSE' AND stock.instrument_type = 'EQ' "
+                        "AND stock.tradingsymbol = future.underlying "
+                        "WHERE future.exchange = 'NFO' AND future.instrument_type = 'FUT' "
+                        "AND future.lifecycle_status = 'active'"
+                    )
+                ).all()
+            else:
+                table = _qualified_table(session, "kite_ticker_tickers")
+                sector = source_list[len(SECTOR_PREFIX):] if source_list.startswith(SECTOR_PREFIX) else None
+                rows = session.execute(
+                    text(
+                        f"SELECT tradingsymbol, exchange FROM {table} "
+                        "WHERE source_list = :source" + (" AND sector = :sector" if sector else "")
+                    ),
+                    {"source": _SECTOR_SOURCE, "sector": sector} if sector else {"source": source_list},
+                ).all()
         finally:
             session.close()
         keys: List[str] = []
@@ -376,6 +424,8 @@ class UniverseService:
         raw = str(value or "").strip()
         if not raw:
             raise UniverseValidationError("index universes require source_config.source_list")
+        if raw in (FNO_LIST, HOLDINGS_LIST) or (raw.startswith(SECTOR_PREFIX) and raw[len(SECTOR_PREFIX):].strip()):
+            return raw
         supported = self._supported_index_source_lists()
         for name in supported:
             if raw.lower().replace("-", "").replace("_", "") == name.lower().replace("-", "").replace("_", ""):
@@ -846,6 +896,8 @@ class UniverseService:
         ``kite_ticker_tickers.last_refreshed_at``). Missing tables degrade to
         None rather than failing an otherwise-valid resolve.
         """
+        if source_list.startswith(SECTOR_PREFIX):
+            return {**self._index_source_freshness(session, _SECTOR_SOURCE), "source_list": source_list}
         state_at: Optional[Any] = None
         rows_at: Optional[Any] = None
         try:

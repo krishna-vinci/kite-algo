@@ -7,23 +7,13 @@ import { useRef, useState, type Ref } from "react";
 import { flushSync } from "react-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Panel } from "@/components/operator/panel";
 import { StatusBadge } from "@/components/operator/status-badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+import { ScanResults, shortDay } from "@/features/alerts/components/scan-results";
 import { screenerLinks } from "@/features/alerts/lib/screener-links";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import {
-  useAlertsCapabilities,
   useAlertsLifecycle,
   useAlertsScreenerAttachments,
   useAlertsScreenerDataStatus,
@@ -37,8 +27,8 @@ import { alertsErrorMessage, isNotFound } from "@/features/alerts/lib/errors";
 import { formatTimestamp } from "@/features/alerts/lib/format";
 import { describeSchedule } from "@/features/alerts/components/watching-list";
 import { deriveLifecycle } from "@/features/alerts/lib/status";
-import { readScreenerRun } from "@/features/alerts/lib/run-summary";
-import type { AlertsScreenerRun, AlertsScreenerRunMember } from "@/features/alerts/types";
+import { readScreenerRun, reasonText } from "@/features/alerts/lib/run-summary";
+import type { AlertsScreenerRun } from "@/features/alerts/types";
 import { newIdempotencyKey } from "@/lib/ids";
 
 function runStatusTone(status: string): "positive" | "warning" | "danger" | "neutral" {
@@ -59,15 +49,15 @@ function coverageNumber(run: AlertsScreenerRun, key: string): number | null {
 /** What happened, in words. A run with an unknown state or no counts is never read as "nothing matched". */
 function runSummary(run: AlertsScreenerRun): string {
   if (!KNOWN_STATUS.has(run.status)) return `This run is marked “${plainWord(run.status)}”. Its results may not be complete.`;
-  if (hasMatches(run) && coverageNumber(run, "evaluated") == null) return "This run did not say how many symbols it checked.";
+  if (hasMatches(run) && coverageNumber(run, "evaluated") == null) return "This run did not say how many stocks it checked.";
   return readScreenerRun(run).summary;
 }
 
 function emptyText(run: AlertsScreenerRun): string {
   const evaluated = coverageNumber(run, "evaluated");
-  if (evaluated === 0) return "No symbols were checked, so this is not a market result.";
-  if (run.status === "partial") return "No matches among the symbols that could be checked.";
-  return evaluated == null ? "No matches are listed." : "No symbols matched.";
+  if (evaluated === 0) return "No stocks were checked, so this is not a market result.";
+  if (run.status === "partial") return "No matches among the stocks that could be checked.";
+  return evaluated == null ? "No matches are listed." : "No stocks matched.";
 }
 
 /** Newest by creation time. The server's order decides when the times cannot be read. */
@@ -76,52 +66,7 @@ function newestFirst(runs: AlertsScreenerRun[]): AlertsScreenerRun[] {
   return [...runs].sort((a, b) => time(b) - time(a));
 }
 
-function plainValue(value: unknown): string {
-  if (value === null || value === undefined) return "not available";
-  if (typeof value === "number") {
-    return value.toLocaleString("en-IN", { maximumFractionDigits: Math.abs(value) < 1 ? 4 : 2 });
-  }
-  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value)) return formatTimestamp(value) ?? value;
-  return String(value);
-}
-
-/** Computed values, coverage and data times as "name value" pairs. Nested blocks have no short reading. */
-function summarizeRecord(record: Record<string, unknown> | null | undefined): string | null {
-  const entries = Object.entries(record ?? {}).filter(([, value]) => value === null || typeof value !== "object");
-  if (entries.length === 0) return null;
-  return entries.map(([key, value]) => `${key.replaceAll("_", " ")} ${plainValue(value)}`).join(" · ");
-}
-
-function MatchTable({ matches }: Readonly<{ matches: AlertsScreenerRunMember[] }>) {
-  return (
-    <Table aria-label="Matches">
-      <TableHeader>
-        <TableRow>
-          <TableHead className="w-14">Rank</TableHead>
-          <TableHead>Symbol</TableHead>
-          <TableHead className="text-right">Score</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {matches.map((member) => (
-          <TableRow key={member.instrument_key}>
-            <TableCell className="align-top tabular-nums">{member.rank ?? "–"}</TableCell>
-            {/* The values sit under the symbol, so a phone never scrolls sideways to read them. */}
-            <TableCell className="break-words whitespace-normal">
-              <span className="font-medium">{member.instrument_key}</span>
-              <span className="block text-xs text-muted-foreground tabular-nums">{summarizeRecord(member.values)}</span>
-            </TableCell>
-            <TableCell className="text-right align-top tabular-nums">
-              {member.score === null ? "–" : member.score.toFixed(4)}
-            </TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
-  );
-}
-
-function RunMembers({ run: row, scope }: Readonly<{ run: AlertsScreenerRun; scope: string | null }>) {
+function RunMembers({ run: row, scope, name }: Readonly<{ run: AlertsScreenerRun; scope: string | null; name: string }>) {
   const runQuery = useAlertsScreenerRun(row.run_id, scope);
   if (runQuery.isLoading) return <Skeleton className="h-32 w-full rounded-md" />;
   const retry = (
@@ -151,10 +96,10 @@ function RunMembers({ run: row, scope }: Readonly<{ run: AlertsScreenerRun; scop
   const others = usable ? members.filter((member) => !member.passed) : members;
   const qualifying = coverageNumber(run, "qualifying");
   const unlisted = usable && qualifying != null && qualifying > matches.length;
-  const coverage = summarizeRecord(run.coverage);
+  const { compared_with: comparedWith, dropped = [] } = runQuery.data;
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex min-w-0 flex-col gap-3">
       {runQuery.error ? (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-warn">
           Could not refresh these matches. They may be old.
@@ -162,9 +107,7 @@ function RunMembers({ run: row, scope }: Readonly<{ run: AlertsScreenerRun; scop
         </div>
       ) : null}
       {matches.length > 0 ? (
-        <div className="border-y">
-          <MatchTable matches={matches} />
-        </div>
+        <ScanResults members={matches} name={name} scope={scope} compared={Boolean(comparedWith)} />
       ) : usable && !unlisted ? (
         <p className="border-y py-4 text-sm">{emptyText(run)}</p>
       ) : null}
@@ -173,26 +116,28 @@ function RunMembers({ run: row, scope }: Readonly<{ run: AlertsScreenerRun; scop
           The run found {qualifying} matches, but only {matches.length} {matches.length === 1 ? "is" : "are"} listed here.
         </p>
       ) : null}
-      {others.length > 0 || coverage || total > members.length ? (
+      {comparedWith && dropped.length ? (
+        <div className="text-sm">
+          <h3 className="font-medium">Left the list since {shortDay(comparedWith)}</h3>
+          <p className="text-muted-foreground">
+            {dropped.map((item) => `${item.instrument_key.split(":").pop()} (${reasonText(item.reason)})`).join(", ")}
+          </p>
+        </div>
+      ) : null}
+      {others.length > 0 || total > members.length ? (
         <details className="text-sm">
           <summary className="w-fit cursor-pointer py-1 text-muted-foreground hover:text-foreground">
-            {usable ? "Not matched" : "Symbols in this run"} ({others.length}) and coverage
+            {usable ? "Stocks not listed" : "Stocks in this run"} ({total - matches.length})
           </summary>
-          {coverage ? <p className="mt-1 text-xs break-words text-muted-foreground">Coverage: {coverage}</p> : null}
           {total > members.length ? (
-            <p className="mt-1 text-xs text-muted-foreground">
-              Showing {members.length} of {total} symbols in this run.
-            </p>
+            <p className="mt-1 text-xs text-muted-foreground">Showing {members.length} of {total} stocks in this run.</p>
           ) : null}
           <ul className="mt-2 divide-y border-y">
             {others.map((member) => (
               <li key={member.instrument_key} className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 py-2">
-                <span className="min-w-0 break-words">{member.instrument_key}</span>
-                {/* Carried through so the owner sees why, not just that it is missing. */}
+                <span className="min-w-0 break-words">{member.instrument_key.split(":").pop()}</span>
                 <span className="min-w-0 text-xs break-words text-muted-foreground">
-                  {member.exclusion_reason
-                    ? /^\w+$/.test(member.exclusion_reason) ? plainWord(member.exclusion_reason) : member.exclusion_reason
-                    : member.passed ? "Passed" : "No reason given"}
+                  {member.passed ? "matches" : reasonText(member.exclusion_reason)}
                 </span>
               </li>
             ))}
@@ -216,6 +161,7 @@ function RunResult({
   latest,
   lastComplete,
   scope,
+  name,
   headingRef,
   onShow,
 }: Readonly<{
@@ -224,6 +170,7 @@ function RunResult({
   /** An older complete run, offered when the one shown is the latest and has no complete result. */
   lastComplete: AlertsScreenerRun | undefined;
   scope: string | null;
+  name: string;
   headingRef: Ref<HTMLHeadingElement>;
   onShow: (run: AlertsScreenerRun) => void;
 }>) {
@@ -233,7 +180,8 @@ function RunResult({
   const finished = formatTimestamp(run.completed_at);
   const created = formatTimestamp(run.created_at);
   const asOf = formatTimestamp(run.as_of);
-  const freshness = summarizeRecord(run.data_freshness);
+  const dates = Array.isArray(run.data_freshness?.candle_dates) ? (run.data_freshness.candle_dates as string[]) : [];
+  const prices = dates.length ? `Prices up to the ${shortDay([...dates].sort().at(-1)!)} close` : null;
   const time = finished && !running ? `Finished ${finished}` : created ? `Started ${created}` : "Time not reported";
 
   return (
@@ -259,9 +207,7 @@ function RunResult({
           <StatusBadge tone={runStatusTone(run.status)}>{plainWord(run.status)}</StatusBadge>
         </div>
         <p className="mt-1 text-xs break-words text-muted-foreground">
-          {time} · {asOf ? `Data as of ${asOf}` : freshness || running ? null : "Data time not reported"}
-          {freshness ? `${asOf ? " · " : ""}Data freshness: ${freshness}` : null}
-          {running && !asOf && !freshness ? "Data time follows when it finishes" : null}
+          {time} · {prices ?? (asOf ? `Data as of ${asOf}` : running ? "Data time follows when it finishes" : "Data time not reported")}
         </p>
         <p
           role="status"
@@ -269,7 +215,7 @@ function RunResult({
         >
           {summary}
           {/* A partial run is NOT a complete membership replacement. */}
-          {run.status === "partial" ? " A universe built from this screener keeps its last complete list." : null}
+          {run.status === "partial" ? " A stock list built from this scan keeps its last complete result." : null}
           {run.failure_reason && !summary.includes(run.failure_reason) ? ` Reason: ${run.failure_reason}` : null}
         </p>
         {isLatest && lastComplete ? (
@@ -279,7 +225,7 @@ function RunResult({
         ) : null}
       </div>
       {/* The run list already refreshes while a scan is going, so its detail is read once, after it ends. */}
-      {running ? null : <RunMembers key={run.run_id} run={run} scope={scope} />}
+      {running ? null : <RunMembers key={run.run_id} run={run} scope={scope} name={name} />}
     </section>
   );
 }
@@ -327,100 +273,35 @@ function RunHistory({
   );
 }
 
-function AttachmentBaselines({
-  workflowId,
-  scope,
-}: Readonly<{ workflowId: string; scope: string | null }>) {
-  const attachmentsQuery = useAlertsScreenerAttachments(workflowId, scope);
+const MESSAGE_WORDS: Record<string, string> = {
+  entry: "When a stock joins the list", exit: "When a stock leaves the list",
+  top_n: "When a stock enters or leaves the top of the list", rank_delta: "When a stock's rank moves",
+};
 
-  if (attachmentsQuery.isLoading) return <Skeleton className="h-32 w-full rounded-xl" />;
-  if (attachmentsQuery.error || !attachmentsQuery.data) {
-    return (
-      <Alert variant="destructive">
-        <AlertCircleIcon />
-        <AlertTitle>Alerts could not be loaded</AlertTitle>
-        <AlertDescription>
-          {alertsErrorMessage(attachmentsQuery.error, "No data.")}
-        </AlertDescription>
-      </Alert>
-    );
+/** What is sent when the list changes, and what the next run is compared with. */
+function ScanMessages({ workflowId, scope }: Readonly<{ workflowId: string; scope: string | null }>) {
+  const query = useAlertsScreenerAttachments(workflowId, scope);
+  if (query.isLoading) return <Skeleton className="h-20 w-full rounded-md" />;
+  if (query.error || !query.data) {
+    return <p role="alert" className="text-sm text-loss">Could not load the messages. {alertsErrorMessage(query.error, "The request failed.")}</p>;
   }
-
-  const { attachments, note, revision } = attachmentsQuery.data;
-
-  if (attachments.length === 0) {
+  if (query.data.attachments.length === 0) {
     return <p className="text-sm text-muted-foreground">Nothing is sent when this list changes. Use Change rules to add that.</p>;
   }
-
   return (
-    <div className="flex flex-col gap-4">
-      <p className="text-xs text-muted-foreground">
-        Revision r{revision}. {note}
-      </p>
-      {attachments.map((attachment) => (
-        <Panel key={attachment.attachment_id} tone="subtle">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-sm">{attachment.attachment_id}</span>
-            <Badge variant="outline">{attachment.trigger ?? "—"}</Badge>
-            <span className="text-xs text-muted-foreground">
-              channels: {attachment.channels.join(", ") || "none"}
-            </span>
-          </div>
-
-          <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            {attachment.hysteresis.entry_rank !== null ? (
-              <li>entry rank ≤ {attachment.hysteresis.entry_rank}</li>
-            ) : null}
-            {attachment.hysteresis.exit_rank !== null ? (
-              <li>exit rank &gt; {attachment.hysteresis.exit_rank}</li>
-            ) : null}
-            {attachment.hysteresis.exit_after !== null ? (
-              <li>exit after {attachment.hysteresis.exit_after} absent runs</li>
-            ) : null}
-            {attachment.hysteresis.top_n !== null ? <li>top {attachment.hysteresis.top_n}</li> : null}
-            {attachment.hysteresis.rank_delta !== null ? (
-              <li>rank delta {attachment.hysteresis.rank_delta}</li>
-            ) : null}
-            <li>initial match: {attachment.hysteresis.initial_match ? "yes" : "silent baseline"}</li>
-          </ul>
-
-          {attachment.members.length === 0 ? (
-            <p className="mt-3 text-sm text-muted-foreground">
-              No earlier results yet. It starts from the next complete run.
+    <ul className="divide-y border-y text-sm">
+      {query.data.attachments.map((item) => {
+        const present = item.members.filter((member) => member.present).length;
+        return (
+          <li key={item.attachment_id} className="py-3">
+            <p>{MESSAGE_WORDS[item.trigger ?? ""] ?? plainWord(item.trigger ?? "Message")}{item.channels.length ? `, to ${item.channels.join(", ")}` : ". No destination is set"}</p>
+            <p className="text-xs text-muted-foreground">
+              {item.members.length === 0 ? "The next full run records what already matches and sends nothing." : `The next full run is compared with ${present} ${present === 1 ? "stock" : "stocks"}.`}
             </p>
-          ) : (
-            <Table className="mt-3">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Instrument</TableHead>
-                  <TableHead>Present</TableHead>
-                  <TableHead>Last rank</TableHead>
-                  <TableHead>Consecutive absent</TableHead>
-                  <TableHead>Baseline from run</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {attachment.members.map((member) => (
-                  <TableRow key={member.instrument_key}>
-                    <TableCell className="font-mono text-sm">{member.instrument_key}</TableCell>
-                    <TableCell>
-                      <Badge variant={member.present ? "secondary" : "outline"}>
-                        {member.present ? "in" : "out"}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-sm">{member.last_rank ?? "—"}</TableCell>
-                    <TableCell className="text-sm">{member.consecutive_absent}</TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground">
-                      {member.last_complete_run_id ? member.last_complete_run_id.slice(0, 8) : "—"}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </Panel>
-      ))}
-    </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -476,9 +357,9 @@ function CandleData({
               warm.mutate(undefined, {
                 onSuccess: (result) =>
                   onNotice(
-                    `Fetched ${result.warmed} symbol(s); ${result.fresh} already had history` +
+                    `Fetched ${result.warmed} stocks; ${result.fresh} already had history` +
                       (result.unavailable ? `, ${result.unavailable} unavailable` : "") +
-                      (result.skipped ? `, ${result.skipped} left for a follow-up call` : "") +
+                      (result.skipped ? `. ${result.skipped} are left: press it again` : "") +
                       ` (${result.duration_s.toFixed(1)}s).`,
                   ),
               })
@@ -516,7 +397,7 @@ export function ScreenerPage({
   const [candleNotice, setCandleNotice] = useState<string | null>(null);
   // The earlier run being looked at. Null follows the latest run as new ones arrive.
   const [earlier, setEarlier] = useState<AlertsScreenerRun | null>(null);
-  const [tab, setTab] = useState<"runs" | "baselines">("runs");
+  const [tab, setTab] = useState<"runs" | "messages">("runs");
   const resultHeading = useRef<HTMLHeadingElement>(null);
 
   const startRun = () => {
@@ -590,7 +471,7 @@ export function ScreenerPage({
             <h1 className="text-xl font-semibold tracking-tight break-words">{workflow.name}</h1>
             {workflow.rule_text ? <p className="mt-0.5 text-sm break-words">{workflow.rule_text}</p> : null}
             <p className="mt-0.5 text-xs text-muted-foreground">
-              {[workflow.instrument_summary ?? "No stock list", lifecycle === "paused" ? "Paused" : describeSchedule(workflow.schedule)]
+              {[workflow.instrument_summary ?? "No stock list", lifecycle === "paused" ? "Paused" : describeSchedule(workflow.schedule) || "Runs only when you ask"]
                 .filter(Boolean).join(" · ")}
             </p>
           </div>
@@ -628,8 +509,7 @@ export function ScreenerPage({
         ) : null}
         {trigger.data?.status && trigger.data.status !== "already_finalized" ? (
           <p role="status" className="mt-2 text-xs text-muted-foreground">
-            Run {trigger.data.run_id ? trigger.data.run_id.slice(0, 8) : ""} accepted (
-            {plainWord(trigger.data.status)}).
+            {trigger.data.status === "running" ? "The run has started." : "The run has finished."}
           </p>
         ) : null}
       </div>
@@ -662,6 +542,7 @@ export function ScreenerPage({
               latest={latest}
               lastComplete={lastComplete}
               scope={scope}
+              name={workflow.name}
               headingRef={resultHeading}
               onShow={show}
             />
@@ -676,7 +557,7 @@ export function ScreenerPage({
       <div role="tablist" aria-label="Screener sections" className="flex flex-wrap gap-2">
         {([
           ["runs", "Run history"],
-          ["baselines", "Alerts from this scan"],
+          ["messages", "Messages"],
         ] as const).map(([value, label]) => (
           <button
             key={value}
@@ -707,7 +588,7 @@ export function ScreenerPage({
           </p>
         </div>
       ) : (
-        <AttachmentBaselines workflowId={workflowId} scope={scope} />
+        <ScanMessages workflowId={workflowId} scope={scope} />
       )}
     </div>
   );

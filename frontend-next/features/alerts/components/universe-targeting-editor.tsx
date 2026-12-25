@@ -30,7 +30,7 @@ type UniverseTargetingEditorProps = Readonly<{
 
 const KIND_LABELS: Record<UniverseRefKind, string> = {
   universe: "My stock lists",
-  index: "An index",
+  index: "A ready list",
   watchlist: "A watchlist",
 };
 
@@ -118,7 +118,7 @@ function RefRow({
         {options.length > 0 ? (
           <Select value={refValue.name} onValueChange={(name) => onChange({ ...refValue, name })}>
             <SelectTrigger id={`universe-name-${index}`}>
-              <SelectValue placeholder={refValue.kind === "index" ? "Choose an index" : "Choose a list"} />
+              <SelectValue placeholder={refValue.kind === "index" ? "Choose a list" : "Choose one of yours"} />
             </SelectTrigger>
             <SelectContent>
               {options.map((option) => (
@@ -135,7 +135,7 @@ function RefRow({
             value={refValue.name}
             placeholder={
               refValue.kind === "index"
-                ? "No index lists yet"
+                ? "No ready lists yet"
                 : "No saved lists yet"
             }
             onChange={(event) => onChange({ ...refValue, name: event.target.value })}

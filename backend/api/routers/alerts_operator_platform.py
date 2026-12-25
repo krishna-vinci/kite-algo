@@ -17,10 +17,11 @@ concurrency.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from backend.api.routers.worker_workflows import _alerts_db
@@ -42,6 +43,7 @@ from backend.api.schemas.universes import (
     UniverseSummary,
 )
 from backend.api.services.alert_triggers import list_triggers
+from backend.api.services.alert_watchables import list_positions, option_chain
 from backend.api.services.alerts_operator import require_operator_scope
 from backend.api.services.csrf import enforce_same_origin
 from backend.api.routers.worker_signals import (
@@ -80,6 +82,30 @@ def trigger_feed(
         return {"ok": True, "scope": scope, **list_triggers(
             session, scope, limit=limit, before=before, workflow_id=workflow_id
         )}
+
+
+# ---------------------------------------------------------------------------
+# what the form can watch besides single instruments
+# ---------------------------------------------------------------------------
+
+
+@router.get("/watchable/positions")
+def watchable_positions(
+    scope: str = Depends(require_operator_scope),
+    session_factory: Any = Depends(_alerts_db),
+):
+    """Open positions and running option strategies, with their exits."""
+    return {"ok": True, "scope": scope, "positions": list_positions(session_factory)}
+
+
+@router.get("/watchable/options/{underlying}")
+def watchable_options(
+    underlying: str,
+    scope: str = Depends(require_operator_scope),
+    session_factory: Any = Depends(_alerts_db),
+):
+    """Expiries and strikes for a straddle, a strangle or another combination."""
+    return {"ok": True, "scope": scope, **option_chain(session_factory, underlying)}
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +356,8 @@ async def get_screener_run(
         raise HTTPException(status_code=404, detail="screener run not found")
     members = repo.run_members(run.id)
     page = members[offset : offset + limit]
+    changes = repo.list_changes(run) if run.status in ("complete", "partial") else None
+    since = (changes or {}).get("members", {})
     return {
         "ok": True,
         "run": _screener_helper("_run_out")(run).model_dump(),
@@ -341,13 +369,103 @@ async def get_screener_run(
                 "rank": member.rank,
                 "score": member.score,
                 "values": dict(member.values or {}),
+                **since.get(member.instrument_key, {}),
             }
             for member in page
         ],
+        "compared_with": (changes or {}).get("compared_with"),
+        "dropped": (changes or {}).get("dropped", []),
         "member_count": len(members),
         "limit": limit,
         "offset": offset,
     }
+
+
+class ScanTrialRequest(BaseModel):
+    """A scan as the form holds it, saved or not."""
+
+    document: dict[str, Any]
+    sessions: int = Field(60, ge=5, le=250)
+
+
+def _scan_trial(request: Request, scope: str, document: dict):
+    """The compiled scan, its stocks, and a pipeline that fetches nothing."""
+    from backend.screeners.runner import ScreenerPipeline
+    from backend.workflows.compiler import WorkflowValidationError, compile_document
+    from backend.workflows.parser import WorkflowParseError, parse_workflow_dict
+
+    try:
+        compiled = compile_document(parse_workflow_dict(document)).document
+    except WorkflowValidationError as exc:
+        raise HTTPException(status_code=422, detail="; ".join(issue.message for issue in exc.issues)) from exc
+    except WorkflowParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if compiled.screener is None:
+        raise HTTPException(status_code=422, detail="this is not a screener")
+    scheduler = _screener_helper("_scheduler")(request)
+    resolved = scheduler.resolve_members(scope, compiled)
+    members = [str(key) for key in resolved.get("__members__", []) or []]
+    if not resolved.get("__resolution_ok__", True) or not members:
+        raise HTTPException(status_code=409, detail="The stock list has no stocks loaded yet. Refresh it first.")
+    pipeline = ScreenerPipeline(
+        candle_history=scheduler.pipeline.candle_history, window_bars=scheduler.pipeline.window_bars
+    )
+    return compiled, members, pipeline, scheduler
+
+
+@router.post("/screeners/preview")
+async def preview_screener(
+    request: Request, payload: ScanTrialRequest, scope: str = Depends(require_operator_scope)
+):
+    """Today's result of a scan that need not be saved. Stores and sends nothing."""
+    enforce_same_origin(request)
+
+    def run() -> dict:
+        document, members, pipeline, scheduler = _scan_trial(request, scope, payload.document)
+        now = datetime.now(timezone.utc)
+        loader = scheduler.fundamentals_loader
+        outcome = pipeline.evaluate(
+            document, members, as_of=now, context_loader=loader.for_scan(document, now) if loader else None
+        )
+        listed = sorted((m for m in outcome["members"] if m.passed), key=lambda m: (m.rank or 0, m.instrument_key))
+        missing: dict[str, int] = {}
+        for member in outcome["members"]:
+            if member.matched is None:
+                missing[member.exclusion_reason or "unknown"] = missing.get(member.exclusion_reason or "unknown", 0) + 1
+        return {
+            "ok": True,
+            "status": outcome["status"],
+            "coverage": outcome["coverage"],
+            "data_freshness": outcome["data_freshness"],
+            "not_checked": missing,
+            "members": [
+                {"instrument_key": m.instrument_key, "passed": True, "exclusion_reason": None,
+                 "rank": m.rank, "score": m.score, "values": m.values}
+                for m in listed
+            ],
+        }
+
+    return await asyncio.to_thread(run)
+
+
+@router.post("/screeners/past-results")
+async def screener_past_results(
+    request: Request, payload: ScanTrialRequest, scope: str = Depends(require_operator_scope)
+):
+    """What the scan would have listed on earlier days and what followed. Stores nothing."""
+    enforce_same_origin(request)
+
+    def run() -> dict:
+        document, members, pipeline, _scheduler = _scan_trial(request, scope, payload.document)
+        try:
+            found = pipeline.past_results(
+                document, members, as_of=datetime.now(timezone.utc), sessions=payload.sessions
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, **found}
+
+    return await asyncio.to_thread(run)
 
 
 def _screener_warm_context(request: Request, scope: str, workflow_id: str):
@@ -395,8 +513,9 @@ async def screener_data_status(
             "members": [],
             "note": "this deployment has no candle warmer configured",
         }
+    required = scheduler.pipeline.history_bars(document)
     status = warmer.data_status(
-        members, session=str(getattr(document, "session", "") or "")
+        members, session=str(getattr(document, "session", "") or ""), required_bars=required
     )
     needed = [row for row in status if row["warming"]]
     return {
@@ -405,7 +524,7 @@ async def screener_data_status(
         "warming_supported": True,
         "resolution_ok": bool(resolved.get("__resolution_ok__", True)),
         "member_count": len(members),
-        "required_bars": warmer.required_bars,
+        "required_bars": required,
         "members_needing_candles": len(needed),
         "status": (
             "complete"
@@ -442,7 +561,8 @@ async def warm_screener_candles(
             status_code=503, detail="this deployment has no candle warmer configured"
         )
     outcome = await asyncio.to_thread(
-        warmer.ensure_members, members, session=str(getattr(document, "session", "") or "")
+        warmer.ensure_members, members, session=str(getattr(document, "session", "") or ""),
+        required_bars=scheduler.pipeline.history_bars(document),
     )
     return {
         "ok": True,

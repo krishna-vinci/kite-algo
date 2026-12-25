@@ -211,3 +211,16 @@ phone experience with real data.
 
 **Evidence:** `_local/alerts-audit-2512/` has the three probes (`repro.py`, `crossover-probe.py`, `chat.py`). They use
 synthetic prices and contact no service.
+
+## Saved production scans
+
+**Update, 25 December 2026, 17:51 IST:** the owner approved archiving both. Both are archived, with runs, events and versions unchanged. The EMA 9/18 scan will be created again after deployment and a calendar check.
+
+The review below was read-only. Both scans date from 16 September and send to `telegram_test_ops`.
+
+| Scan | What it does | Recommendation |
+|---|---|---|
+| "Nifty50 — value rises_pct 2 (top 20)" | Its rule is "0 rises 2%". It ran 29 times, matched nothing and sent nothing. The new checker refuses it | **Archive.** A correct "close up 2%" scan would match 0 to 12 stocks a day in December |
+| "Nifty50 — value crosses_above (top 10)" | EMA 9 crosses above EMA 18, hourly from 09:30 on daily candles. The deployed version reports stocks that are merely above. It sent 214 messages over 15 December runs. The corrected version finds 8 real crossings in 18 sessions | **Repair with the deployment:** same rule, clear name, once a day after the close, new entries only. Archive it first if deployment is later than 28 December 09:30 |
+
+The count was first reported as 9. The deployed NSE calendar marks the Diwali session of 8 November 2026 as a holiday. With that session included, as NSE circular CMTR/76941 confirms, two separate calculations both give 8.

@@ -604,4 +604,5 @@ def test_predicates_public_surface():
         "PredicateResult",
         "evaluate_condition",
         "evaluate_stage",
+        "state_at_previous_close", "with_extremes",
     }

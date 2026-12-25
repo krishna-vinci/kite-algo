@@ -38,6 +38,7 @@ from backend.workflows.universes import (  # noqa: E402
     UniverseService,
     UniverseSourceUnavailable,
     UniverseValidationError,
+    ready_lists,
 )
 from sqlalchemy import create_engine, func, select, text, update  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
@@ -409,6 +410,44 @@ def test_default_index_loader_reads_ticker_rows_with_exchange_qualification():
     # row exchange wins; missing exchange defaults to NSE; NSE:BAR and BSE:FOO
     # are DIFFERENT instruments and duplicates collapse.
     assert resolved["members"] == ["BSE:FOO", "NSE:BAR", "NSE:REL"]
+
+
+def test_ready_lists_cover_a_sector_fno_stocks_and_holdings(monkeypatch):
+    engine = _engine()
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as session:
+        session.execute(text("ALTER TABLE kite_ticker_tickers ADD COLUMN sector TEXT"))
+        session.execute(
+            text(
+                "CREATE TABLE instrument_catalog_published_v "
+                "(exchange TEXT, tradingsymbol TEXT, instrument_type TEXT, underlying TEXT, lifecycle_status TEXT)"
+            )
+        )
+        for symbol, sector in (("CIPLA", "Healthcare"), ("TCS", "Information Technology")):
+            session.execute(
+                text("INSERT INTO kite_ticker_tickers (tradingsymbol, exchange, source_list, sector) VALUES (:s, 'NSE', 'Nifty500', :g)"),
+                {"s": symbol, "g": sector},
+            )
+        for row in (
+            ("NSE", "CIPLA", "EQ", None, "active"), ("NSE", "TCS", "EQ", None, "active"),
+            ("NFO", "TCS26DECFUT", "FUT", "TCS", "active"), ("NFO", "TCS27JANFUT", "FUT", "TCS", "active"),
+            ("NFO", "CIPLA26NOVFUT", "FUT", "CIPLA", "expired"), ("NFO", "NIFTY26DECFUT", "FUT", "NIFTY", "active"),
+        ):
+            session.execute(
+                text("INSERT INTO instrument_catalog_published_v VALUES (:a, :b, :c, :d, :e)"), dict(zip("abcde", row))
+            )
+        session.commit()
+    service = _service(factory, catalog=FakeCatalog([_descriptor("NSE:CIPLA"), _descriptor("NSE:TCS"), _descriptor("BSE:FOO")]))
+    monkeypatch.setattr(
+        "backend.api.routers.platform._read_portfolio",
+        lambda _factory: {"holdings": [{"symbol": "FOO", "exchange": "BSE", "quantity": 3}, {"symbol": "TCS", "exchange": "NSE", "quantity": 0}]},
+    )
+
+    assert {"F&O stocks", "My holdings", "Sector: Healthcare", "Sector: Information Technology"} <= set(ready_lists(factory))
+    members = lambda name: service.preview_membership(OWNER_A, "index", {"source_list": name})["members"]  # noqa: E731
+    assert members("Sector: Healthcare") == ["NSE:CIPLA"]
+    assert members("F&O stocks") == ["NSE:TCS"]
+    assert members("My holdings") == ["BSE:FOO"]
 
 
 def test_default_index_loader_raises_unavailable_when_empty():

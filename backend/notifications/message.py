@@ -57,10 +57,11 @@ def build_message(
     event_id: Optional[str] = None,
 ) -> Tuple[str, str]:
     """Build (subject, body) for a fired alert occurrence."""
+    instrument_key = instrument_key.partition(" #")[0]
     subject = _cap_subject(f"[Alert] {rule_name}: {instrument_key}")
     ist_str, utc_str = format_event_time(fired_at)
 
-    if template:
+    if template and evidence.get("message_kind") not in ("contract_expired", "position_closed"):
         body = _render_template(
             template,
             rule_name=rule_name,

@@ -59,7 +59,7 @@ def stage_chain(document: WorkflowDocument, stage_id: str) -> List[Stage]:
     return chain
 
 
-def _collect_operand_specs(
+def collect_operand_specs(
     operand, timeframe: str, out: Set[Tuple[str, str, FeatureSpec]], depth: int = 0
 ) -> None:
     """Collect feature specs from one operand, descending arithmetic trees."""
@@ -89,7 +89,7 @@ def _collect_operand_specs(
         if not isinstance(value, list):
             continue
         for arg in value:
-            _collect_operand_specs(_coerce_expression_arg(arg), timeframe, out, depth + 1)
+            collect_operand_specs(_coerce_expression_arg(arg), timeframe, out, depth + 1)
 
 
 def _operand_specs(stage: Stage, out: Set[Tuple[str, str, FeatureSpec]]) -> None:
@@ -102,7 +102,7 @@ def _operand_specs(stage: Stage, out: Set[Tuple[str, str, FeatureSpec]]) -> None
     for group in groups:
         for cond in group:
             for operand in (cond.left, cond.right):
-                _collect_operand_specs(operand, timeframe, out)
+                collect_operand_specs(operand, timeframe, out)
 
 
 def build_subscription_plan(document: WorkflowDocument, stage_id: str) -> SubscriptionPlan:

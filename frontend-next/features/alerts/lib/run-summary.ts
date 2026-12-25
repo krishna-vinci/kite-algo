@@ -7,6 +7,26 @@
  * candle history was never fetched must not read like "no instruments matched".
  */
 
+const REASONS: Record<string, string> = {
+  no_data: "no recent candle",
+  listed_recently: "listed too recently",
+  insufficient_history: "not enough history",
+  fundamentals_unknown: "no company results",
+  condition_unknown: "a value is missing",
+  condition_filter: "does not match",
+  beyond_top_n: "matches, below the cut",
+  left_the_stock_list: "no longer in the stock list",
+  rank_value_missing: "no value to rank by",
+};
+
+/** Why a stock is not on the list, in words. Unknown codes still read as words. */
+export const reasonText = (code: string | null | undefined): string =>
+  code ? (REASONS[code] ?? code.replaceAll("_", " ")) : "no reason given";
+
+/** "12 not enough history, 2 no recent candle". */
+export const notCheckedText = (counts: Record<string, number>): string =>
+  Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([code, count]) => `${count} ${reasonText(code)}`).join(", ");
+
 export type ScreenerRunLike = {
   status: string;
   coverage?: Record<string, unknown> | null;
@@ -68,7 +88,7 @@ export function readScreenerRun(run: ScreenerRunLike): RunReading {
 
   if (run.status === "failed") {
     if (missingData) {
-      const symbols = warming > 0 ? `${warming} symbol(s) still warming` : `${unavailable} symbol(s) without daily candles`;
+      const symbols = `${warming > 0 ? warming : unavailable} stocks have no usable daily candles`;
       return {
         summary:
           `No candle data to scan yet: ${symbols}. This is missing data, not a market result. ` +
@@ -87,9 +107,8 @@ export function readScreenerRun(run: ScreenerRunLike): RunReading {
   if (run.status === "partial") {
     return {
       summary:
-        `Scanned ${evaluated} of ${expected} symbols; ${unavailable + unknown} could not be scored ` +
-        `(missing or insufficient data) and ${qualifying} qualified. Partial results are not a ` +
-        "complete membership replacement.",
+        `Checked ${evaluated} of ${expected} stocks. ${qualifying} ${qualifying === 1 ? "matches" : "match"}. ` +
+        `${unavailable + unknown} could not be checked, so this list may be incomplete.`,
       dataLimited: unavailable > 0,
       ranked: qualifying > 0,
     };
@@ -97,14 +116,14 @@ export function readScreenerRun(run: ScreenerRunLike): RunReading {
 
   if (qualifying === 0) {
     return {
-      summary: `Scanned ${evaluated} of ${expected} symbols with complete data; none met the qualification.`,
+      summary: `Checked ${evaluated} of ${expected} stocks. None match.`,
       dataLimited: false,
       ranked: false,
     };
   }
 
   return {
-    summary: `Scanned ${evaluated} of ${expected} symbols; ${qualifying} qualified and were ranked.`,
+    summary: `Checked ${evaluated} of ${expected} stocks. ${qualifying} ${qualifying === 1 ? "matches" : "match"}.`,
     dataLimited: false,
     ranked: true,
   };
