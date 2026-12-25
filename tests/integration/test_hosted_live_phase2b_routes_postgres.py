@@ -96,7 +96,14 @@ def pg():
         engine = create_engine(dsn, poolclass=NullPool)
         factory = sessionmaker(bind=engine, expire_on_commit=False)
         try:
-            yield {"dsn": dsn, "factory": factory, "engine": engine}
+            # The global session may predate this suite's migrated scratch database.
+            from backend.app import admin_credentials
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(admin_credentials, "_session", factory)
+                admin_credentials.reset_cache()
+                yield {"dsn": dsn, "factory": factory, "engine": engine}
+                admin_credentials.reset_cache()
         finally:
             engine.dispose()
     finally:

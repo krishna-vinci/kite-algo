@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from backend.app import admin_credentials
 from backend.app.auth import ACCESS_COOKIE_NAME, AppUser, auth_exempt_path, create_access_token, get_optional_app_user
 from backend.market.deps import get_market_deps
 from backend.market.router import router, worker_router
@@ -18,9 +19,13 @@ ENVELOPE_KEYS = {"data", "as_of", "source", "stale", "warnings"}
 
 
 @pytest.fixture(autouse=True)
-def _jwt_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+def _jwt_secret(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("APP_JWT_SECRET", "test-app-jwt-secret")
     monkeypatch.setenv("JWT_SECRET", "test-app-jwt-secret")
+    admin_credentials.reset_cache()
+    monkeypatch.setattr(admin_credentials, "read", lambda: admin_credentials.Credential())
+    yield
+    admin_credentials.reset_cache()
 
 
 class _WorkerRepo:
