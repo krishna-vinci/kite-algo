@@ -6,7 +6,34 @@ Run Python strategies on incoming ticks or rebalance a portfolio monthly. Ask AI
 
 [Quick start](#quick-start) · [Self-host](documents/getting-started.md#self-host-the-app) · [User guides](documents/README.md#user-guides) · [Python SDK](sdk/python/README.md) · [Architecture](#architecture-at-a-glance) · [Contribute](CONTRIBUTING.md)
 
-![Illustrative session showing 34 NIFTY 50 advances over one hour and an INFY price alert crossing ₹1,600](documents/assets/kite-algo.png)
+![NIFTY option chain alongside a four-leg iron condor in Practice, with its payoff chart, breakevens, margin and exit rules](documents/assets/options.png)
+
+*Preview a NIFTY iron condor in Practice. The solid line shows the payoff at expiry. The dashed curve estimates it today.*
+
+The screenshots show the actual app with simulated market and account data and an example AI response.
+
+<details>
+<summary><strong>Explore the AI assistant, screeners, alerts and option chain</strong></summary>
+
+<br>
+
+**Which NIFTY 50 IT stocks gained in the last hour but are still down today?** Compare both windows side by side, then save the result to Screeners.
+
+![Assistant table comparing the last hour with the full trading day for Infosys, HCLTech and TCS](documents/assets/assistant.png)
+
+**Why did AXISBANK match?** Expand a screener result to check the price against its 20-day moving average and inspect the chart.
+
+![Screener with seven matches and the AXISBANK row expanded to show indicator values and a candlestick chart](documents/assets/screener.png)
+
+**What triggered the alert?** See the prices on either side of a crossing, or check which stocks joined and left a scan.
+
+![Triggered alerts showing HDFCBANK crossing 100 from 99.40 to 100.20 and changes to a high-volume scan](documents/assets/alerts.png)
+
+**Where is open interest concentrated?** Compare calls and puts by strike alongside the implied volatility curve for the same expiry.
+
+![NIFTY option chain with open interest by strike and the implied volatility smile for 29 December](documents/assets/interest.png)
+
+</details>
 
 ## Trading and investing
 
@@ -22,7 +49,7 @@ Run Python strategies on incoming ticks or rebalance a portfolio monthly. Ask AI
 
 > How many NIFTY 50 stocks gained in the last hour? Which of those are still down today?
 
-In the sample session above, **34 of 50** advanced between 14:30 and 15:30 IST. The [AI assistant](documents/guides/assistant.md) can check the requested window, carry the stock list into a follow-up and look up related news.
+The [AI assistant](documents/guides/assistant.md) can check the requested window, carry the stock list into a follow-up and look up related news. Results show their time and source.
 
 - **Compare 50 charts in one table.** Ask for NIFTY 50 stocks with their 8, 16 and 50-day EMAs, RSI 14 and 30-session returns. Choose **Save to Screeners** to refresh the analysis or compare two runs.
 - **Keep watch.** Preview and confirm a recurring check such as *“Tell me if NIFTY stays green while fewer than 15 stocks advance for two consecutive five-minute checks.”*
