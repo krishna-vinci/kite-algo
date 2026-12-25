@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import select
 
 from backend.alerts.explain import explain_evidence
+from backend.notifications.repository import HELD
 from backend.workflows.repository import AlertSubscription, SignalEvent, Workflow
 
 #: Stocks listed on one screener entry; ``member_count`` carries the total.
@@ -124,12 +125,14 @@ def _delivery_summary(rows: List[Any]) -> List[Dict[str, Any]]:
     """Outcome per destination. ``sent`` means the provider accepted it."""
     channels: Dict[str, Dict[str, Any]] = {}
     for delivery, channel in rows:
+        # Waiting for quiet hours or the daily message, not stuck.
+        held = delivery.status == "pending" and delivery.last_error == HELD and delivery.next_attempt_at is not None
         entry = channels.setdefault(
             str(delivery.channel_id),
             {
                 "channel": getattr(channel, "name", None),
                 "provider": getattr(channel, "provider", None),
-                "total": 0, "sent": 0, "failed": 0, "pending": 0, "error": None,
+                "total": 0, "sent": 0, "failed": 0, "pending": 0, "error": None, "held_until": None,
             },
         )
         entry["total"] += 1
@@ -140,6 +143,8 @@ def _delivery_summary(rows: List[Any]) -> List[Dict[str, Any]]:
             entry["error"] = entry["error"] or delivery.last_error
         else:
             entry["pending"] += 1
+            if held:
+                entry["held_until"] = _utc(delivery.next_attempt_at).isoformat()
     return list(channels.values())
 
 

@@ -7,9 +7,10 @@ when the rule fired. A value that was not recorded is left out, never guessed.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from backend.alerts.types import Condition, Operand, Stage
 from backend.workflows import registry
@@ -43,6 +44,22 @@ _FIELD_LABELS = {
     "fundamentals.fii_holding_pct": "FII holding",
     "fundamentals.dii_holding_pct": "DII holding",
     "fundamentals.dii_holding_change_1y_pct": "1-year change in DII holding",
+    "fundamentals.debt_to_equity": "debt to equity",
+    "event.days_to_results": "days to the results",
+    "event.days_to_dividend": "days to the dividend date",
+    "event.days_to_split_or_bonus": "days to the split or bonus",
+    "option.premium": "premium",
+    "option.premium_change_pct": "premium change today",
+    "option.oi": "open interest",
+    "option.oi_change_pct": "open interest change today",
+    "option.iv": "implied volatility",
+    "option.iv_change": "implied volatility change today",
+    "option.from_spot_pct": "strike's distance from spot",
+    "option.spread_pct": "gap between bid and ask",
+    "option.pcr": "put-call ratio near the money",
+    "option.atm_iv": "at-the-money volatility",
+    "option.straddle_pct": "at-the-money straddle as % of spot",
+    "option.iv_rank": "IV rank",
 }
 
 # What one bar is called: a "20-day high" on daily bars is "20-candle" on others.
@@ -169,6 +186,16 @@ _WORDED = {name for name, spec in registry.FEATURE_FUNCTIONS.items()
            if name not in ("sma", "ema", "wma", "rsi", "atr", "volume_sma", "volume_ratio", "vwap_session")}
 
 
+@contextmanager
+def candle_words(size: Optional[str]) -> Iterator[None]:
+    """Word every rule inside for one candle size: days, or candles within a day."""
+    token = _CANDLE.set("day" if size in (None, "day") else "candle")
+    try:
+        yield
+    finally:
+        _CANDLE.reset(token)
+
+
 def describe_value(operand: Operand) -> str:
     """The name of one side of a rule: ``20-day average turnover``."""
     return _capital(_operand(operand))
@@ -179,6 +206,8 @@ def describe_reading(condition: Condition, value: Any) -> Optional[str]:
     if _state(condition) is not None:
         return None
     left = condition.left
+    if left.kind == "field" and left.name in registry.EVENT_FIELDS and value >= registry.NO_EVENT:
+        return "none announced"
     amounts = _amounts(condition, None)
     if left.kind == "indicator":
         amounts = _UNITS.get((registry.FEATURE_FUNCTIONS.get(left.name) or {}).get("unit"), ("", ""))
@@ -204,6 +233,11 @@ def _amounts(condition: Condition, watch: Optional[dict]) -> tuple[str, str]:
     name = condition.left.name if condition.left.kind == "field" else ""
     if name == "change_pct" or str(name).endswith("_pct"):
         return "", "%"
+    if name in registry.EVENT_FIELDS:
+        return "", " days"
+    if name in registry.OPTION_FIELDS:
+        return {"percent": ("", "%"), "price": ("₹", ""), "points": ("", " points")}.get(
+            registry.OPTION_FIELDS[name]["unit"], ("", ""))
     if condition.left.kind == "indicator" and condition.right.kind == "value":
         return _UNITS.get((registry.FEATURE_FUNCTIONS.get(condition.left.name) or {}).get("unit"), ("", ""))
     unit = (watch or {}).get("unit")
@@ -287,11 +321,8 @@ def describe_stage(stage: Stage, watch: Optional[dict] = None) -> str:
 
     ``watch`` is ``{"quantity", "unit"}`` when the alert follows a calculated
     number instead of a price."""
-    token = _CANDLE.set("day" if stage.timeframe in (None, "day") else "candle")
-    try:
+    with candle_words(stage.timeframe):
         return _describe_stage(stage, watch)
-    finally:
-        _CANDLE.reset(token)
 
 
 def _describe_stage(stage: Stage, watch: Optional[dict]) -> str:

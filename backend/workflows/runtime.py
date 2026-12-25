@@ -97,7 +97,7 @@ from backend.workflows.feature_planner import (
 )
 from backend.workflows import external_context, pairs
 from backend.workflows.instrument_bindings import BindingChange, InstrumentBindingRegistry
-from backend.workflows.expiry import end_finished_alerts
+from backend.workflows.expiry import end_finished_alerts, resume_snoozed_alerts
 from backend.workflows.models import Stage, WorkflowDocument
 from backend.workflows.parser import WorkflowParseError, parse_workflow_dict
 from backend.workflows import registry
@@ -1607,7 +1607,8 @@ class EvaluationWorker:
                 source.retarget({token: key for key, token in tokens.items() if token is not None})
 
     def _end_finished_alerts(self) -> None:
-        """Once a minute, end alerts past their end date or their contract."""
+        """Once a minute, end alerts past their end date or their contract, and
+        go on with those whose snooze is over."""
         if self.contract_expiries is None:
             return
         now = _utcnow()
@@ -1621,6 +1622,7 @@ class EvaluationWorker:
             )
             if ended:
                 logger.info("%d alert(s) ended", ended)
+            resume_snoozed_alerts(self.workflow_repo, self.session_factory, now=now)
         except Exception:
             self.health["refresh_failures"] += 1
             logger.warning("ending finished alerts failed; retrying", exc_info=True)
@@ -2334,7 +2336,8 @@ class EvaluationWorker:
             ages[instrument_key] = max(0.0, (now - accepted).total_seconds())
         stale = [
             key for key, age in ages.items()
-            if age is None or (enabled and age > bound_s)
+            if age is None or (
+                enabled and age > max(bound_s, getattr(self._tick_sources.get(key), "max_gap_s", 0.0)))
         ]
         view = {
             "ltp_freshness_enabled": enabled,

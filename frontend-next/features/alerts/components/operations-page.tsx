@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { ChannelTiming, describeTiming, preferencesOf } from "@/features/alerts/components/channel-timing";
 import { OneTimeSecretDialog } from "@/features/alerts/components/one-time-secret-dialog";
 import {
   useAlertsChannelMutations,
@@ -50,9 +51,9 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
   const [name, setName] = useState("");
   const [provider, setProvider] = useState("telegram");
   const [secretEnv, setSecretEnv] = useState("");
-  const [destination, setDestination] = useState("{}");
+  const [chat, setChat] = useState("");
+  const [timing, setTiming] = useState<string | null>(null);
   const [revealedFor, setRevealedFor] = useState<string | null>(null);
-  const [configError, setConfigError] = useState<string | null>(null);
 
   const channels = channelsQuery.data?.channels ?? [];
 
@@ -74,59 +75,47 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
               <SelectContent>
                 {PROVIDERS.map((option) => (
                   <SelectItem key={option} value={option}>
-                    {option}
+                    {option === "ntfy" ? "ntfy" : "Telegram"}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </div>
           <div className="flex flex-col gap-1">
-            <Label htmlFor="channel-secret-env">secret_env (name, not a value)</Label>
+            <Label htmlFor="channel-secret-env">{provider === "ntfy" ? "Server setting with the address" : "Server setting with the bot token"}</Label>
             <Input
               id="channel-secret-env"
               value={secretEnv}
-              placeholder="TELEGRAM_BOT_TOKEN"
+              placeholder={provider === "ntfy" ? "NTFY_URL" : "TELEGRAM_BOT_TOKEN"}
               onChange={(event) => setSecretEnv(event.target.value)}
             />
           </div>
         </div>
         <div className="mt-3 flex flex-col gap-1">
-          <Label htmlFor="channel-destination">destination (JSON)</Label>
-          <Textarea
-            id="channel-destination"
-            rows={2}
-            className="font-mono text-xs"
-            value={destination}
-            onChange={(event) => setDestination(event.target.value)}
-          />
+          {provider === "telegram" ? (
+            <>
+              <Label htmlFor="channel-chat">Telegram chat number</Label>
+              <Input id="channel-chat" className="max-w-xs" value={chat} onChange={(event) => setChat(event.target.value)} />
+            </>
+          ) : null}
           <p className="text-xs text-muted-foreground">
-            secret_env names a server-side environment variable resolved at send time. The secret
-            value is never stored here and never returned by the API.
+            Type the setting’s name, not the secret itself. The secret stays on the server and is never shown here.
           </p>
-          {configError ? <p className="text-xs text-loss">{configError}</p> : null}
         </div>
         <Button
           className="mt-3"
           size="sm"
-          disabled={!name || upsert.isPending}
-          onClick={() => {
-            try {
-              const parsed = JSON.parse(destination || "{}");
-              setConfigError(null);
-              upsert.mutate({
-                name,
-                provider,
-                secret_env: secretEnv || null,
-                destination: parsed,
-                enabled: true,
-              });
-            } catch (error) {
-              setConfigError(error instanceof Error ? error.message : "invalid JSON");
-            }
-          }}
+          disabled={!name || (provider === "telegram" && !chat.trim()) || upsert.isPending}
+          onClick={() => upsert.mutate({
+            name,
+            provider,
+            secret_env: secretEnv || null,
+            destination: provider === "telegram" ? { chat_id: chat.trim() } : {},
+            enabled: true,
+          })}
         >
           <PlusIcon className="size-4" aria-hidden />
-          Save channel
+          Save
         </Button>
         {upsert.error ? (
           <p className="mt-2 text-xs text-loss">
@@ -158,14 +147,18 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
                 <p className="text-sm font-medium">
                   {channel.name} <span className="text-muted-foreground">· {channel.provider}</span>
                 </p>
-                <p className="font-mono text-xs text-muted-foreground">
-                  secret_env: {channel.secret_env ?? "none"}
-                </p>
+                <p className="text-xs text-muted-foreground">{describeTiming(preferencesOf(channel))}</p>
               </div>
               <div className="flex items-center gap-2">
                 <Badge variant={channel.enabled ? "secondary" : "destructive"}>
                   {channel.enabled ? "enabled" : "disabled"}
                 </Badge>
+                <Button
+                  size="xs" variant="outline" aria-label={`When to message ${channel.name}`}
+                  onClick={() => setTiming(timing === channel.channel_id ? null : channel.channel_id)}
+                >
+                  When to send
+                </Button>
                 {/* Sending a real message is a deliberate two-step action. */}
                 {revealedFor === channel.channel_id ? (
                   <span className="flex items-center gap-2">
@@ -191,6 +184,7 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
                   </Button>
                 )}
               </div>
+              {timing === channel.channel_id ? <ChannelTiming channel={channel} scope={scope} onClose={() => setTiming(null)} /> : null}
             </li>
           ))}
         </ul>
@@ -939,7 +933,7 @@ export function OperationsPage({ scope }: Readonly<{ scope: string | null }>) {
   const [tab, setTab] = useState<"channels" | "tokens" | "producers" | "health">("channels");
 
   const tabs = [
-    ["channels", "Channels"],
+    ["channels", "Destinations"],
     ["tokens", "Access tokens"],
     ["producers", "Data sources"],
     ["health", "Health"],

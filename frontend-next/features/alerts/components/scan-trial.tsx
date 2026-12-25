@@ -12,7 +12,8 @@ import { ScanResults, shortDay } from "@/features/alerts/components/scan-results
 import { SELECT_CLASS } from "@/features/alerts/components/rule-fields";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import { notCheckedText } from "@/features/alerts/lib/run-summary";
-import { usesCompanyResults, type ScanDraft } from "@/features/alerts/lib/scan";
+import { pricesText } from "@/features/alerts/lib/scan-results";
+import { isOptionScan, usesCompanyDates, usesCompanyResults, type ScanDraft } from "@/features/alerts/lib/scan";
 import type { ScanPastResults, ScanPreview } from "@/features/alerts/types";
 import { cn } from "@/lib/utils";
 
@@ -23,13 +24,14 @@ const tone = (value: number | null | undefined) => (value == null || value === 0
 function Today({ result, name, scope }: Readonly<{ result: ScanPreview; name: string; scope: string | null }>) {
   const checked = Number(result.coverage.evaluated ?? 0);
   const total = Number(result.coverage.expected ?? 0);
-  const dates = Array.isArray(result.data_freshness.candle_dates) ? (result.data_freshness.candle_dates as string[]) : [];
+  const prices = pricesText(result.data_freshness);
+  const thing = result.data_freshness.option_expiry ? "contracts" : "stocks";
   const missing = notCheckedText(result.not_checked);
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <p role="status" className="text-sm">
-        {result.members.length ? `${result.members.length} of ${checked} checked stocks match` : checked ? `None of the ${checked} checked stocks match` : "No stock could be checked"}
-        {dates.length ? `, on the ${shortDay([...dates].sort().at(-1)!)} close.` : "."}
+        {result.members.length ? `${result.members.length} of ${checked} checked ${thing} match` : checked ? `None of the ${checked} checked ${thing} match` : "Nothing could be checked"}
+        {prices ? `, on ${prices}.` : "."}
         {missing ? <span className="text-muted-foreground"> {total - checked} not checked: {missing}.</span> : null}
       </p>
       {result.members.length ? <ScanResults members={result.members} name={name} scope={scope} /> : null}
@@ -108,37 +110,42 @@ export function ScanTrial({ document, ready, name, scope, draft }: Readonly<{
   const today = useMutation({ mutationFn: async (asked: Record<string, unknown>) => ({ asked: now, result: await previewScan(asked, scope) }) });
   const past = useMutation({ mutationFn: async (asked: Record<string, unknown>) => ({ asked: now, result: await fetchScanPastResults(asked, sessions, scope) }) });
   const { stages, universe, instruments, screener } = document as Record<string, unknown> & { screener: Record<string, unknown> };
-  const now = JSON.stringify([stages, universe, instruments, screener.rank, screener.top_n]);
+  const now = JSON.stringify([stages, universe, instruments, screener.rank, screener.top_n, screener.live]);
   const company = [...draft.must, ...draft.some, ...draft.none].some(usesCompanyResults)
     || (draft.rank.by.kind === "field" && draft.rank.by.name.startsWith("fundamentals."));
+  const untestable = isOptionScan(draft) ? "Option scans cannot be tested on the past yet: the record is only days old."
+    : draft.inside.rules.length ? "Rules within the day cannot be tested on the past: those candles are not stored."
+      : [...draft.must, ...draft.some, ...draft.none].some(usesCompanyDates) || (draft.rank.by.kind === "field" && draft.rank.by.name.startsWith("event."))
+        ? "Company dates cannot be tested on the past: only dates still to come are known."
+      : company ? "Rules on company results cannot be tested on the past: only the latest results are stored." : null;
   const old = <p role="status" className="text-sm text-warn">The scan has changed since this result. Try it again.</p>;
 
   return (
     <section aria-label="Try it" className="flex min-w-0 flex-col gap-3 border-t pt-5">
       <div>
         <h2 className="text-base font-semibold">Try it</h2>
-        <p className="text-sm text-muted-foreground">Uses stored prices. Nothing is saved or sent.</p>
+        <p className="text-sm text-muted-foreground">Nothing is saved or sent.</p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" variant="secondary" className="max-sm:h-11" disabled={!ready || today.isPending} onClick={() => today.mutate(document)}>
           {today.isPending ? "Checking…" : "See today’s matches"}
         </Button>
-        <Button type="button" variant="outline" className="max-sm:h-11" disabled={!ready || company || past.isPending} onClick={() => past.mutate(document)}>
+        <Button type="button" variant="outline" className="max-sm:h-11" disabled={!ready || Boolean(untestable) || past.isPending} onClick={() => past.mutate(document)}>
           {past.isPending ? "Testing…" : "Test on the past"}
         </Button>
-        <select aria-label="How far back" className={SELECT_CLASS} value={sessions} disabled={company} onChange={({ target }) => setSessions(Number(target.value))}>
+        <select aria-label="How far back" className={SELECT_CLASS} value={sessions} disabled={Boolean(untestable)} onChange={({ target }) => setSessions(Number(target.value))}>
           <option value={60}>3 months</option>
           <option value={125}>6 months</option>
           <option value={250}>1 year</option>
         </select>
       </div>
-      {company ? <p className="text-xs text-muted-foreground">Rules on company results cannot be tested on the past: only the latest results are stored.</p> : null}
+      {untestable ? <p className="text-xs text-muted-foreground">{untestable}</p> : null}
       {today.error ? <p role="alert" className="text-sm text-loss">{alertsErrorMessage(today.error, "The scan could not be tried.")}</p> : null}
       {today.isPending ? <Skeleton className="h-32 w-full rounded-md" /> : null}
       {today.data && !today.isPending ? <>{today.data.asked !== now ? old : null}<Today result={today.data.result} name={name} scope={scope} /></> : null}
       {past.error ? <p role="alert" className="text-sm text-loss">{alertsErrorMessage(past.error, "The past could not be tested.")}</p> : null}
       {past.isPending ? <Skeleton className="h-32 w-full rounded-md" /> : null}
-      {past.data && !past.isPending && !company ? (
+      {past.data && !past.isPending && !untestable ? (
         <div className="flex min-w-0 flex-col gap-2">
           <h3 className="text-sm font-medium">What followed</h3>
           {past.data.asked !== now ? old : null}

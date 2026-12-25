@@ -150,7 +150,7 @@ def _random_bars(count=300, seed=7):
     return _bars(rows)
 
 
-@pytest.mark.parametrize("name", sorted(set(registry.FEATURE_FUNCTIONS) - rules.CROSS_SECTION))
+@pytest.mark.parametrize("name", sorted(set(registry.FEATURE_FUNCTIONS) - rules.CROSS_SECTION - {"opening_high", "opening_low"}))
 @pytest.mark.parametrize("candles", [None, "week"])
 def test_every_value_uses_only_the_bars_up_to_it(name, candles):
     """The whole-series value at a bar equals the value computed when it closed."""
@@ -163,7 +163,7 @@ def test_every_value_uses_only_the_bars_up_to_it(name, candles):
         assert feature_series(spec, bars[:cut])[-1] == whole[cut - 1], (name, cut)
 
 
-@pytest.mark.parametrize("name", sorted(set(registry.FEATURE_FUNCTIONS) - rules.CROSS_SECTION - {"week_high", "week_low"}))
+@pytest.mark.parametrize("name", sorted(set(registry.FEATURE_FUNCTIONS) - rules.CROSS_SECTION - {"week_high", "week_low", "opening_high", "opening_low"}))
 def test_declared_history_is_exactly_enough(name):
     """One bar fewer gives no value, so a scan asks for neither too little nor too much."""
     params = {"period": 5} if "period" in registry.FEATURE_FUNCTIONS[name]["params"] else {}

@@ -7,6 +7,8 @@ export type ScanCheck = {
   /** The value with its unit; null for a yes-or-no shape, absent on older runs. */
   shown?: string | null;
   against?: string; limit?: number | null; unwanted?: boolean; on?: string;
+  /** Candle size of a rule within the day. */
+  candles?: string;
 };
 
 export type ResultRow = {
@@ -14,6 +16,27 @@ export type ResultRow = {
   numbers: Record<string, number>; shown: Record<string, string>; checks: ScanCheck[];
   change: "new" | "continuing" | null; daysListed: number | null; listedSince: string | null;
 };
+
+const DAY = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
+const TIME = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Kolkata" });
+/** A day, or a day and time in India when the moment matters. */
+export const momentText = (iso: string) => (iso.includes("T") ? TIME.format(new Date(iso)) : DAY.format(new Date(`${iso}T12:00:00+05:30`)));
+
+/** Which prices a run used: "the 24 Dec close", "prices at 24 Dec, 11:05 (day not finished)". */
+export function pricesText(freshness: Record<string, unknown> | null | undefined): string | null {
+  const text = (key: string) => (typeof freshness?.[key] === "string" ? (freshness[key] as string) : null);
+  const at = text("candle_max_ts");
+  if (text("option_expiry") && at) {
+    const sessions = freshness?.iv_rank_sessions;
+    const rank = typeof sessions === "number" && sessions < 60 ? `, IV rank still building history (${sessions} of 60 days)` : "";
+    return `option prices recorded ${momentText(at)}${rank}`;
+  }
+  const dates = Array.isArray(freshness?.candle_dates) ? (freshness.candle_dates as string[]) : [];
+  const today = text("today_so_far");
+  const day = today ? `prices at ${momentText(today)} (day not finished)` : dates.length ? `the ${momentText([...dates].sort().at(-1)!)} close` : null;
+  const inside = text("intraday_ts");
+  return inside ? [day, `candles up to ${momentText(inside)}`].filter(Boolean).join(" and ") : day;
+}
 
 const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
@@ -35,7 +58,7 @@ export function resultRows(members: AlertsScreenerRunMember[], limit = 24): { ro
     for (const check of checks) {
       const text = readingText(check);
       // The close and the day's change have columns of their own.
-      if (text == null || check.value == null || check.name === "Close" || check.name === "Today's change") continue;
+      if (text == null || check.value == null || check.name === "Close" || check.name === "Premium" || check.name === "Premium change today" || check.name === "Today's change") continue;
       if (!columns.includes(check.name) && columns.length < limit) columns.push(check.name);
       row.numbers[check.name] ??= check.value;
       row.shown[check.name] ??= text;

@@ -32,6 +32,8 @@ export type AlertStateView = {
 
 export type AlertStateInput = {
   screener?: boolean;
+  /** The scan has no schedule. */
+  onRequest?: boolean;
   lifecycle: string | null | undefined;
   /** Server warnings; any error-severity warning outranks the other states. */
   hasErrorWarning?: boolean;
@@ -91,7 +93,7 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
   }
 
   if (input.screener) {
-    return { state: "scheduled", label: "Scheduled", tone: "neutral", hint: "Open the screener to check its latest run." };
+    return { state: "scheduled", label: input.onRequest ? "On request" : "Scheduled", tone: "neutral", hint: "Open the screener to check its latest run." };
   }
   const freshness = input.quote?.freshness;
   if (freshness === "MARKET CLOSED") {

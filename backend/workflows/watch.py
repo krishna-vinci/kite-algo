@@ -2,7 +2,7 @@
 
 A ``watch`` block names something the platform calculates from live data: the
 combined premium of several contracts, the at-the-money straddle or strangle,
-an open position, or an option strategy. The alert then works like a price
+an open position, an option strategy, or a number of the NIFTY option chain. The alert then works like a price
 alert on that one number. This module only describes the block; the numbers
 come from ``watch_sources``.
 """
@@ -28,10 +28,21 @@ _KEYS = {
     "atm": {"underlying", "shape", "width", "expiry"},
     "position": {"book", "account", "instrument", "product", "measure", "level", "unit"},
     "run": {"run_id", "measure", "rule", "unit"},
+    "option": {"measure", "instrument"},
+}
+#: Numbers of the recorded option chain. The first ones belong to one contract.
+_CONTRACT = ("iv", "iv_change", "oi_change_pct", "premium_change_pct")
+_CHAIN = ("pcr", "atm_iv", "straddle_pct", "iv_rank")
+_OPTION_WORDS = {
+    "iv": "implied volatility", "iv_change": "change in implied volatility today",
+    "oi_change_pct": "change in open interest today", "premium_change_pct": "change in premium today",
+    "pcr": "put-call ratio near the money", "atm_iv": "at-the-money volatility",
+    "straddle_pct": "at-the-money straddle", "iv_rank": "IV rank",
 }
 _MEASURES = {
     "position": ("pnl", "stop", "target"),
     "run": ("pnl", "premium", "rule"),
+    "option": _CONTRACT + _CHAIN,
 }
 _UNITS = ("rupees", "points", "percent")
 
@@ -101,6 +112,14 @@ def parse_watch(raw: Any) -> dict:
             raise WatchError("level", "belongs to a stop or a target")
         if spec["measure"] != "pnl":
             spec["unit"] = _choice(raw, "unit", _UNITS, "points")
+    elif kind == "option":
+        spec["measure"] = _choice(raw, "measure", _MEASURES[kind])
+        if spec["measure"] in _CONTRACT:
+            spec["instrument"] = _instrument(raw)
+            if not spec["instrument"].startswith("NFO:NIFTY"):
+                raise WatchError("instrument", "only NIFTY options are recorded")
+        elif raw.get("instrument") is not None:
+            raise WatchError("instrument", "belongs to a number of one contract")
     else:
         spec["run_id"] = _text(raw, "run_id", 80)
         spec["measure"] = _choice(raw, "measure", _MEASURES[kind])
@@ -154,6 +173,8 @@ def _default_label(spec: dict) -> str:
         return f"{spec['underlying']} ATM {spec['shape']}{when}"
     if kind == "position":
         return spec["instrument"].partition(":")[2]
+    if kind == "option":
+        return spec["instrument"].partition(":")[2] if "instrument" in spec else "NIFTY options"
     return "Option strategy"
 
 
@@ -195,6 +216,9 @@ def summary_of(spec: Optional[dict]) -> Optional[dict]:
     """What the watched number is, in words, and its unit."""
     if spec is None:
         return None
+    if spec["kind"] == "option":
+        unit = {"pcr": "ratio", "iv_change": "points"}.get(spec["measure"], "percent")
+        return {"quantity": _OPTION_WORDS[spec["measure"]], "unit": unit}
     quantity = {
         "pnl": "P&L", "stop": "distance to the stop",
         "target": "distance to the target",

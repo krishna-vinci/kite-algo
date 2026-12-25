@@ -231,6 +231,7 @@ def _validate(doc: WorkflowDocument, issues: list[ValidationIssue]) -> None:
     _validate_screener_only_fields(doc, issues)
     _validate_rule_reach(doc, issues)
     _validate_live_only_fields(doc, issues)
+    _validate_option_fields(doc, issues)
     _validate_watch(doc, issues)
     _validate_breadth_referenced(doc, issues)
     _warn_level_only_rules(doc, issues)
@@ -417,6 +418,14 @@ def _validate_rule_reach(doc: WorkflowDocument, issues: list[ValidationIssue]) -
                 if spec.get("daily_only") and stage.timeframe != "day":
                     refuse(where, f"'{title}' needs daily candles")
                     continue
+            if spec.get("intraday_only") and (stage is None or stage.timeframe in (None, "day")):
+                refuse(where, f"'{title}' needs candles within the day")
+                continue
+            if scan and stage is not None and stage.timeframe not in (None, "day") and (
+                spec.get("scan_only") or spec.get("daily_only") or params.get("candles")
+            ):
+                refuse(where, f"'{title}' needs daily candles")
+                continue
             if spec.get("scan_only") and params.get("candles"):
                 refuse(where, f"'{title}' is measured on daily candles")
                 continue
@@ -433,7 +442,7 @@ def _validate_rule_reach(doc: WorkflowDocument, issues: list[ValidationIssue]) -
         conditions = [*stage.conditions, *stage.any_conditions, *stage.not_conditions]
         if scan:
             if stage.timeframe not in (None, "day"):
-                refuse(f"stages.{stage.id}.timeframe", "a screener reads completed daily candles")
+                _validate_scan_candles(stage, refuse)
         elif stage.any_at_least is not None or any(c.within_bars or c.for_bars for c in conditions):
             refuse(where, "'at least', 'within the last' and 'in a row' on one rule are available in screeners only")
         if not scan and len(stage.not_conditions) > 1:
@@ -450,6 +459,63 @@ def _validate_rule_reach(doc: WorkflowDocument, issues: list[ValidationIssue]) -
                 if count is not None and not 1 <= count <= registry.MAX_CONDITION_BARS:
                     issues.append(ValidationIssue(
                         where, "bad_value", f"a rule can look back 1 to {registry.MAX_CONDITION_BARS} candles"))
+
+
+_INTRADAY_SCAN_FIELDS = {"open", "high", "low", "close", "volume"}
+
+
+def _validate_scan_candles(stage: Stage, refuse) -> None:
+    """Rules a scan checks on candles within the day, after its daily rules."""
+    where = f"stages.{stage.id}"
+    if stage.timeframe not in registry.SCAN_TIMEFRAMES:
+        refuse(f"{where}.timeframe", f"a screener reads daily candles or {', '.join(registry.SCAN_TIMEFRAMES)}")
+    for condition in (*stage.conditions, *stage.any_conditions, *stage.not_conditions):
+        if condition.op in ("breaks_prev_high", "breaks_prev_low"):
+            refuse(f"{where}.conditions", "the previous day's high and low are compared on daily candles in a screener")
+    for operand in _stage_operands(stage):
+        if operand.kind == "field" and operand.name not in _INTRADAY_SCAN_FIELDS:
+            refuse(f"{where}.conditions", f"'{operand.name}' is a daily value; check it on daily candles")
+
+
+def _validate_option_fields(doc: WorkflowDocument, issues: list[ValidationIssue]) -> None:
+    """Option numbers come from the recorded samples of the option chain. They
+    do not mix with stock rules, and an alert follows one through ``watch``."""
+    uses = [stage for stage in doc.stages if registry.stage_uses_fundamentals(stage, "option.")]
+    if doc.screener is None:
+        for stage in doc.stages:
+            if registry.stage_uses_fundamentals(stage, "event."):
+                issues.append(ValidationIssue(
+                    f"stages.{stage.id}.conditions", "unknown_capability",
+                    "company dates are checked by a scan; add the stock or your holdings to one",
+                ))
+        for stage in uses:
+            issues.append(ValidationIssue(
+                f"stages.{stage.id}.conditions", "unknown_capability",
+                "option numbers are for option scans; for an alert choose the number under Options",
+            ))
+        return
+    if not registry.is_option_scan(doc):
+        return
+
+    def allowed(operand: Optional[Operand], depth: int = 0) -> bool:
+        if operand is None or operand.kind == "value":
+            return True
+        if operand.kind == "field":
+            return operand.name in registry.OPTION_FIELDS
+        return operand.kind == "indicator" and not operand.name and depth <= registry.MAX_ARITHMETIC_DEPTH and all(
+            allowed(_coerce_expression_arg(arg), depth + 1)
+            for args in (operand.params or {}).values() if isinstance(args, list) for arg in args
+        )
+
+    places = [(f"stages.{stage.id}.conditions", operand) for stage in doc.stages for operand in _stage_operands(stage)]
+    if doc.screener.rank is not None:
+        places.append(("document.screener.rank.by", doc.screener.rank.by))
+    for where, operand in places:
+        if not allowed(operand):
+            issues.append(ValidationIssue(where, "unknown_capability", "an option scan compares option numbers only"))
+    if doc.screener.live:
+        issues.append(ValidationIssue(
+            "document.screener.live", "unknown_capability", "option scans already read the latest five-minute sample"))
 
 
 def _choice_issue(name: str, value: Any, spec: dict, where: str) -> Optional[ValidationIssue]:
@@ -1279,6 +1345,8 @@ def _validate_operand(
             domain = operand.name.split(".", 1)[0]
             if domain == "fundamentals" and operand.name in registry.FUNDAMENTALS_FIELDS:
                 return  # Phase 2: latest-snapshot fundamentals observation
+            if operand.name in registry.OPTION_FIELDS or operand.name in registry.EVENT_FIELDS:
+                return  # where it may be used is checked with the whole document
             if registry.is_external_field(operand.name):
                 # Phase 4 F10: registered external producer value. The producer
                 # row is created at runtime, so only the shape is checked here;

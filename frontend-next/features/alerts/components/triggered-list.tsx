@@ -26,10 +26,11 @@ export function describeDeliveries(
   if (deliveries.length === 0) {
     return [destinations?.length ? "No message was sent." : "Shown in the app only."];
   }
-  return deliveries.map(({ channel, provider, total, sent, failed, pending, error }) => {
+  return deliveries.map(({ channel, provider, total, sent, failed, pending, error, held_until }) => {
     const name = channel ?? provider ?? "a deleted destination";
     const count = total > 1 ? ` (${sent} of ${total})` : "";
     if (failed > 0) return `Could not send to ${name}${count}${error ? `: ${error}` : ""}.`;
+    if (pending > 0 && held_until) return `Will be sent to ${name}${count} ${istDay(held_until)}, ${istClock(held_until)} IST, as you chose.`;
     if (pending > 0) return `Waiting to send to ${name}${count}.`;
     return `Sent to ${name}${count}.`;
   });

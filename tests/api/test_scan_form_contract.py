@@ -11,7 +11,8 @@ FIXTURE = Path(__file__).parents[2] / "frontend-next/features/alerts/lib/scan-ca
 def form_capabilities() -> dict:
     payload = capabilities_payload()
     payload = payload.get("capabilities", payload)
-    keys = ("features", "fields", "fundamentals_fields", "universe_ref_kinds", "universe_index_source_lists", "limits", "operators")
+    keys = ("features", "fields", "fundamentals_fields", "universe_ref_kinds", "universe_index_source_lists", "limits", "operators",
+            "option_fields", "event_fields", "scan_timeframes")
     return json.loads(json.dumps({key: payload[key] for key in keys}))
 
 

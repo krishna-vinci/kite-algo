@@ -11,7 +11,6 @@ state, no subscriptions, no outbox rows, no provider calls.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from datetime import datetime, timezone
@@ -32,6 +31,7 @@ from backend.api.schemas.screeners import (
     ScreenerPreviewRequest,
     ScreenerPreviewResponse,
 )
+from backend.screeners.scan_lane import ScanBusy, scan_lane
 from backend.workflows.screener_repository import (
     ScreenerRunRepository,
     list_workflow_events,
@@ -44,6 +44,7 @@ router = APIRouter(prefix="/worker/screeners", tags=["Worker Screeners"])
 __all__ = ["router"]
 
 _MAX_MEMBER_PAGE = 200
+SCANS_BUSY = "Other scans are still running. Try again when they finish."
 
 
 def _owner_id_for_token(token: Any) -> str:
@@ -226,10 +227,14 @@ async def trigger_run(
     _ = token
     workflow, revision = _owned_screener_revision(request, owner_id, workflow_id)
     scheduler = _scheduler(request)
-    # Off the event loop: a manual run may warm bounded candle history first.
-    run = await asyncio.to_thread(
-        scheduler.execute_manual, workflow, revision, idempotency_key=idempotency_key
-    )
+    # Off the event loop and apart from the app's shared threads: a manual run
+    # may warm bounded candle history first.
+    try:
+        run = await scan_lane(request.app).run(
+            scheduler.execute_manual, workflow, revision, idempotency_key=idempotency_key
+        )
+    except ScanBusy as exc:
+        raise HTTPException(status_code=429, detail=SCANS_BUSY) from exc
     if run is None:
         existing = scheduler.run_repo.get_run_by_occurrence(
             owner_id, f"{workflow.id}:manual:{idempotency_key}"
@@ -283,7 +288,10 @@ async def preview_screener(request: Request, payload: ScreenerPreviewRequest):
     """
     token, owner_id = await _authorize(request, "workflows:read")
     _ = token
-    return preview_screener_for(request, owner_id, payload)
+    try:
+        return await scan_lane(request.app).run(preview_screener_for, request, owner_id, payload)
+    except ScanBusy as exc:
+        raise HTTPException(status_code=429, detail=SCANS_BUSY) from exc
 
 
 def preview_screener_for(request: Request, owner_id: str, payload: ScreenerPreviewRequest):
@@ -334,9 +342,12 @@ def preview_screener_for(request: Request, owner_id: str, payload: ScreenerPrevi
 
     from backend.screeners.runner import ScreenerPipeline
 
+    reads = _scheduler(request).pipeline
     pipeline = ScreenerPipeline(
         candle_history=_candle_history(request),
         window_bars=120,
+        market=getattr(reads, "market", None),
+        options=getattr(reads, "options", None),
     )
     as_of = (
         datetime.fromisoformat(payload.as_of)
@@ -436,6 +447,17 @@ def _scheduler(request: Request):
     from backend.screeners.runner import DEFAULT_WINDOW_BARS
 
     window_bars = int(os.environ.get("ALERTS_SCREENER_WINDOW_BARS", str(DEFAULT_WINDOW_BARS)))
+    warmer = build_screener_warmer(history, required_bars=window_bars)
+    # One of each for the process: they remember the exchange's delivery files and
+    # today's option samples between requests.
+    reads = getattr(request.app.state, "scan_reads", None)
+    if reads is None:
+        from backend.screeners.market_reads import build_market_reads
+        from backend.workflows.option_archive import OptionArchive
+
+        # Scans run in the lane, which knows the event loop.
+        reads = (build_market_reads(history, warmer, lambda: request.app.state.scan_lane.loop), OptionArchive(factory))
+        request.app.state.scan_reads = reads
     return ScreenerScheduler(
         session_factory=factory,
         workflow_repo=None,
@@ -443,7 +465,7 @@ def _scheduler(request: Request):
         pipeline=ScreenerPipeline(
             candle_history=history,
             window_bars=window_bars,
-            warmer=build_screener_warmer(history, required_bars=window_bars),
+            warmer=warmer, market=reads[0], options=reads[1],
         ),
         universe_service=_universe_service(request),
         fundamentals_loader=_fundamentals_loader(request),

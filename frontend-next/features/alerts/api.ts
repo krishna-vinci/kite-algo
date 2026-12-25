@@ -19,6 +19,7 @@ import type {
   AlertsCapabilitiesResponse,
   AlertsChannelTestResponse,
   AlertsChannelsResponse,
+  ChannelPreferences,
   AlertsScreenerDataStatusResponse,
   AlertsScreenerWarmResponse,
   AlertsDeliveriesResponse,
@@ -189,10 +190,14 @@ export async function warmScreenerCandles(
   workflowId: string,
   scope?: string | null,
 ): Promise<AlertsScreenerWarmResponse> {
-  return apiFetch<AlertsScreenerWarmResponse>(
-    `${BASE}/screeners/${workflowId}/warm-candles${scopeQuery(scope)}`,
-    { method: "POST" },
-  );
+  for (;;) {
+    const answer = await apiFetch<AlertsScreenerWarmResponse>(
+      `${BASE}/screeners/${workflowId}/warm-candles${scopeQuery(scope)}`,
+      { method: "POST" },
+    );
+    // Asking again joins the fetch that is already going.
+    if (answer.status !== "running") return answer;
+  }
 }
 
 export async function patchAlertsWorkflow(
@@ -303,12 +308,15 @@ export async function fetchAlertsTriggers(
   );
 }
 
+/** Until it is resumed, or with `until` (an alert only) until that time. */
 export async function pauseAlertsWorkflow(
   workflowId: string,
   scope?: string | null,
+  until?: string | null,
 ): Promise<AlertsLifecycleResponse> {
+  const query = scopeQuery(scope);
   return apiFetch<AlertsLifecycleResponse>(
-    `${BASE}/workflows/${encodeURIComponent(workflowId)}/pause${scopeQuery(scope)}`,
+    `${BASE}/workflows/${encodeURIComponent(workflowId)}/pause${query}${until ? `${query ? "&" : "?"}until=${encodeURIComponent(until)}` : ""}`,
     { method: "POST" },
   );
 }
@@ -412,6 +420,12 @@ export async function upsertAlertsChannel(
  * Send a REAL test message. Deliberately a separate, explicit action — it is
  * the only operator route that contacts a provider.
  */
+export async function setAlertsChannelPreferences(
+  channelId: string, preferences: ChannelPreferences, scope?: string | null,
+): Promise<{ ok: boolean; channel: AlertsChannelsResponse["channels"][number] }> {
+  return apiFetch(`${BASE}/channels/${encodeURIComponent(channelId)}/preferences${scopeQuery(scope)}`, { method: "PUT", json: preferences });
+}
+
 export async function testAlertsChannel(
   channelId: string,
   payload: { message?: string } = {},
@@ -545,27 +559,39 @@ export async function fetchAlertsScreenerRun(
   );
 }
 
+/** Starts a run. A slow one comes back as "running" and the run list follows it from there. */
 export async function triggerAlertsScreenerRun(
   workflowId: string,
-  params: { idempotencyKey?: string | null; scope?: string | null } = {},
+  params: { idempotencyKey: string; scope?: string | null },
 ): Promise<{ ok: boolean; run_id: string | null; status: string; detail?: string }> {
-  return apiFetch(
-    withQuery(`${BASE}/screeners/${encodeURIComponent(workflowId)}/runs`, {
-      idempotency_key: params.idempotencyKey,
-      scope: params.scope,
-    }),
-    { method: "POST" },
-  );
+  const path = withQuery(`${BASE}/screeners/${encodeURIComponent(workflowId)}/runs`, {
+    idempotency_key: params.idempotencyKey,
+    scope: params.scope,
+  });
+  for (;;) {
+    const answer = await apiFetch<{ ok: boolean; run_id: string | null; status: string; detail?: string }>(path, { method: "POST" });
+    // Behind another scan: the same key joins the waiting run instead of adding one.
+    if (answer.status !== "waiting") return answer;
+  }
+}
+
+/** A scan can take minutes and one request may not, so a slow one answers with an id to ask again with. */
+async function scanTrial<T extends object>(path: string, body: Record<string, unknown>, scope?: string | null): Promise<T> {
+  let answer = await apiFetch<T | { trial_id: string }>(`${BASE}/screeners/${path}${scopeQuery(scope)}`, { method: "POST", json: body });
+  while ("trial_id" in answer) {
+    answer = await apiFetch<T | { trial_id: string }>(`${BASE}/screeners/trials/${encodeURIComponent(answer.trial_id)}${scopeQuery(scope)}`);
+  }
+  return answer;
 }
 
 /** Runs a scan that need not be saved. Nothing is stored or sent. */
 export async function previewScan(document: Record<string, unknown>, scope?: string | null): Promise<ScanPreview> {
-  return apiFetch<ScanPreview>(`${BASE}/screeners/preview${scopeQuery(scope)}`, { method: "POST", json: { document } });
+  return scanTrial<ScanPreview>("preview", { document }, scope);
 }
 
 /** What a scan would have listed on earlier days, and what followed. Nothing is stored. */
 export async function fetchScanPastResults(document: Record<string, unknown>, sessions: number, scope?: string | null): Promise<ScanPastResults> {
-  return apiFetch<ScanPastResults>(`${BASE}/screeners/past-results${scopeQuery(scope)}`, { method: "POST", json: { document, sessions } });
+  return scanTrial<ScanPastResults>("past-results", { document, sessions }, scope);
 }
 
 export async function fetchAlertsScreenerAttachments(

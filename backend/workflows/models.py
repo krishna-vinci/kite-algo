@@ -162,6 +162,7 @@ class AlertSpec:
     # "session": an exchange-hours reset is rejected rather than inventing
     # market hours for feed-driven segments.
     max_per_session: Optional[int] = None
+    urgent: bool = False  # goes out at once, also in quiet hours
     session_cap_reset: Optional[str] = None
 
 
@@ -269,6 +270,7 @@ class AttachmentSpec:
     exit_after: Optional[int] = None  # consecutive absent complete runs before exit (default 1)
     initial_match: bool = False
     message: Optional[str] = None
+    urgent: bool = False  # goes out at once, also in quiet hours
 
     def to_document_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -283,6 +285,8 @@ class AttachmentSpec:
                 payload[key] = value
         if self.message is not None:
             payload["message"] = self.message
+        if self.urgent:
+            payload["urgent"] = True
         return payload
 
 
@@ -300,6 +304,7 @@ class ScreenerSpec:
     top_n: Optional[int] = None
     attachments: tuple[AttachmentSpec, ...] = ()
     freshness_limit_s: int = 3 * 24 * 3600  # downstream dynamic-universe TTL
+    live: bool = False  # add today's prices so far as an unfinished daily candle
 
     def to_document_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -309,6 +314,8 @@ class ScreenerSpec:
             payload["schedule"] = self.schedule.to_document_dict()
         if self.rank is not None:
             payload["rank"] = self.rank.to_document_dict()
+        if self.live:
+            payload["live"] = True
         if self.top_n is not None:
             payload["top_n"] = self.top_n
         if self.attachments:
@@ -421,6 +428,8 @@ def _alert_dict(alert: AlertSpec) -> dict[str, Any]:
         payload["max_per_session"] = alert.max_per_session
     if alert.session_cap_reset is not None:
         payload["session_cap_reset"] = alert.session_cap_reset
+    if alert.urgent:
+        payload["urgent"] = True
     return payload
 
 

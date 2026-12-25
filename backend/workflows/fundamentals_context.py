@@ -33,6 +33,17 @@ from backend.workflows.registry import (
 
 logger = logging.getLogger(__name__)
 
+# Borrowings over shareholders' money, from the newest stored balance sheet.
+# Lenders report "borrowing"; a bank's deposits are not in it.
+_DEBT_TO_EQUITY = """
+    SELECT max(numeric_value) FILTER (WHERE metric_key IN ('borrowings', 'borrowing')) AS debt,
+           sum(numeric_value) FILTER (WHERE metric_key IN ('equity capital', 'reserves')) AS equity,
+           count(numeric_value) FILTER (WHERE metric_key IN ('equity capital', 'reserves')) AS parts
+      FROM public.fundamentals_metrics
+     WHERE symbol = :symbol AND statement_scope = :scope AND dataset = 'balance_sheet'
+     GROUP BY period_end ORDER BY period_end DESC LIMIT 1"""
+DEBT_FIELD = "fundamentals.debt_to_equity"
+
 __all__ = ["FundamentalsLoader", "FUNDAMENTALS_COLUMN_MAP"]
 
 _SELECT_COLUMNS = list(FUNDAMENTALS_COLUMN_MAP.values()) + [
@@ -158,14 +169,30 @@ class FundamentalsLoader:
         if as_of.tzinfo is None:
             return None
         cutoff = min(as_of.astimezone(timezone.utc), datetime.now(timezone.utc))
+        debt = bool(rank and operand_uses_fundamentals(rank.by, prefix=DEBT_FIELD)) or any(
+            stage_uses_fundamentals(stage, DEBT_FIELD) for stage in document.stages
+        )
 
         def lookup(key):
             symbol = bare_symbol(key)
-            return self._fetch(symbol, cutoff=cutoff) if symbol else None
+            return self._fetch(symbol, cutoff=cutoff, debt=debt) if symbol else None
 
         return lookup
 
-    def _fetch(self, symbol: str, *, cutoff: Optional[datetime] = None) -> Optional[dict]:
+    def _debt_to_equity(self, session: Any, symbol: str) -> Optional[float]:
+        try:
+            row = session.execute(
+                text(_DEBT_TO_EQUITY), {"symbol": symbol, "scope": self._statement_scope}
+            ).mappings().first()
+        except Exception:
+            logger.warning("balance sheet lookup failed for %s", symbol, exc_info=True)
+            return None
+        debt, equity = (_finite(row.get("debt")), _finite(row.get("equity"))) if row else (None, None)
+        if debt is None or not equity or equity <= 0 or row.get("parts") != 2:
+            return None
+        return debt / equity
+
+    def _fetch(self, symbol: str, *, cutoff: Optional[datetime] = None, debt: bool = True) -> Optional[dict]:
         query = (
             "SELECT " + ", ".join(_SELECT_COLUMNS) +
             " FROM public.fundamentals_features f "
@@ -194,6 +221,7 @@ class FundamentalsLoader:
             row = session.execute(
                 text(query), params
             ).mappings().first()
+            ratio = self._debt_to_equity(session, symbol) if row is not None and debt else None
         except Exception:
             logger.warning(
                 "fundamentals lookup failed for %s", symbol, exc_info=True
@@ -214,6 +242,8 @@ class FundamentalsLoader:
             value = _finite(row.get(column))
             if value is not None:
                 context[field] = value
+        if ratio is not None:
+            context[DEBT_FIELD] = ratio
         scraped_at = row.get("scraped_at")
         if isinstance(scraped_at, datetime):
             if scraped_at.tzinfo is None:

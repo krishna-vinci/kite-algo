@@ -167,6 +167,35 @@ def _set_live_subscriptions(session: Any, revision_id: str, state: str) -> int:
     return int(result.rowcount or 0)
 
 
+def _set_snooze(session: Any, revision_id: str, until: Optional[datetime]) -> None:
+    """Remember or forget when the pause of these alerts ends."""
+    for row in session.execute(
+        select(AlertSubscription).where(
+            AlertSubscription.revision_id == revision_id,
+            AlertSubscription.state.notin_(TERMINAL_SUBSCRIPTION_STATES),
+        )
+    ).scalars():
+        rest = {key: value for key, value in (row.config or {}).items() if key != "snoozed_until"}
+        if until is not None:
+            row.config = {**rest, "snoozed_until": until.isoformat()}
+        elif "snoozed_until" in (row.config or {}):
+            row.config = rest
+
+
+def snoozed_until(session: Any, workflow_id: str) -> Optional[str]:
+    """When a paused alert goes on by itself, as stored, or None."""
+    times = [
+        (config or {}).get("snoozed_until")
+        for state, config in session.execute(
+            select(AlertSubscription.state, AlertSubscription.config)
+            .join(WorkflowRevision, AlertSubscription.revision_id == WorkflowRevision.id)
+            .where(WorkflowRevision.workflow_id == workflow_id, WorkflowRevision.status.in_(IN_FORCE_STATUSES))
+        ).all()
+        if state == "paused"
+    ]
+    return max((moment for moment in times if moment), default=None)
+
+
 def _mark_watching_since(session: Any, ids: Sequence[str]) -> None:
     """Record when these alerts started watching again.
 
@@ -602,8 +631,12 @@ class SqlAlchemyWorkflowRepository:
         session.flush()
         return revision
 
-    def set_workflow_paused(self, workflow_id: str, paused: bool, *, db: Session):
+    def set_workflow_paused(
+        self, workflow_id: str, paused: bool, *, db: Session, until: Optional[datetime] = None
+    ):
         """Pause/resume the in-force revision; the caller owns the transaction.
+
+        ``until`` makes the pause of an alert end by itself at that time.
 
         Fixed alerts pause through subscriptions. Screeners and universe
         alerts also keep the pause on the revision so that losing every
@@ -642,6 +675,7 @@ class SqlAlchemyWorkflowRepository:
             )
         if on_revision or not updated:
             revision.status = state
+        _set_snooze(db, revision.id, until if paused else None)
         db.flush()
         return revision, updated
 

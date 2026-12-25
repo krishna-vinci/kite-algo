@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/operator/status-badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ScanResults, shortDay } from "@/features/alerts/components/scan-results";
+import { pricesText } from "@/features/alerts/lib/scan-results";
 import { screenerLinks } from "@/features/alerts/lib/screener-links";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import {
@@ -180,8 +181,8 @@ function RunResult({
   const finished = formatTimestamp(run.completed_at);
   const created = formatTimestamp(run.created_at);
   const asOf = formatTimestamp(run.as_of);
-  const dates = Array.isArray(run.data_freshness?.candle_dates) ? (run.data_freshness.candle_dates as string[]) : [];
-  const prices = dates.length ? `Prices up to the ${shortDay([...dates].sort().at(-1)!)} close` : null;
+  const used = pricesText(run.data_freshness);
+  const prices = used ? `Uses ${used}` : null;
   const time = finished && !running ? `Finished ${finished}` : created ? `Started ${created}` : "Time not reported";
 
   return (

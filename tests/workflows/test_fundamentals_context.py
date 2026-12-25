@@ -90,6 +90,8 @@ class _FakeSession:
         self.queries = queries
 
     def execute(self, query, params):
+        if "fundamentals_metrics" in str(query):
+            return _FakeResult({"debt": 100.0, "equity": 400.0, "parts": 2})
         self.queries.append((str(query), dict(params)))
         return _FakeResult(self._rows.get(params["symbol"]))
 

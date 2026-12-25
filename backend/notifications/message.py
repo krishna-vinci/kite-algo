@@ -114,52 +114,9 @@ def _default_body(
     return "\n".join(lines)
 
 
-def build_screener_message(
-    *,
-    screener_name: str,
-    evidence: dict,
-    event_id: Optional[str],
-    ist_str: str,
-    utc_str: str,
-    instrument_key: str,
-) -> Tuple[str, str]:
-    """Screener attachment notification: explains the screener, the trigger
-    and action, the symbol's ranks/values, the run time and data freshness."""
-    subject = _cap_subject(f"[Screener] {screener_name}: {instrument_key}")
-    lines = [
-        f"screener: {screener_name}",
-        f"trigger: {evidence.get('trigger', '-')} ({evidence.get('action', '-')})",
-        f"symbol: {instrument_key}",
-    ]
-    rank = evidence.get("rank")
-    prev_rank = evidence.get("prev_rank")
-    if rank is not None:
-        rank_line = f"rank: {rank}"
-        if prev_rank is not None:
-            rank_line += f" (prev {prev_rank}"
-            if evidence.get("rank_delta") is not None:
-                rank_line += f", delta {evidence['rank_delta']}"
-            rank_line += ")"
-        lines.append(rank_line)
-    values = evidence.get("values") or {}
-    if isinstance(values, dict) and values:
-        rendered = ", ".join(f"{k}={v}" for k, v in sorted(values.items()))
-        lines.append(f"values: {rendered}")
-    scheduled_for = evidence.get("scheduled_for")
-    if scheduled_for:
-        lines.append(f"run_as_of: {scheduled_for}")
-    lines.append(f"time: {ist_str} ({utc_str})")
-    lines.append(f"event_id: {event_id if event_id is not None else '-'}")
-    return subject, _cap_body("\n".join(lines), event_id=event_id)
-
-
-# Members listed in a grouped screener message; the rest are counted.
+# Members listed in a scan message; the rest are counted.
 SCREENER_GROUP_SHOWN = 30
-_SCREENER_ACTION_LABELS = {
-    "entry": "entered",
-    "rank_change": "rank changed",
-    "exit": "exited",
-}
+_SCREENER_ACTION_LABELS = {"entry": "Joined the list", "rank_change": "Changed place", "exit": "Left the list"}
 
 
 def build_screener_group_message(
@@ -168,14 +125,14 @@ def build_screener_group_message(
     evidence: dict,
     event_id: Optional[str],
     ist_str: str,
-    utc_str: str,
 ) -> Tuple[str, str]:
-    """One screener run's changes for one attachment, grouped by action.
+    """One scan run's changes for one message, grouped by what happened.
 
     The total comes first and the list is bounded, so a large run stays
-    readable and never hides how many instruments changed.
+    readable and never hides how many instruments changed. An older event
+    about a single instrument is a run with one change.
     """
-    members = [m for m in evidence.get("members") or [] if isinstance(m, dict)]
+    members = [m for m in evidence.get("members") or [evidence] if isinstance(m, dict)]
     total = max(int(evidence.get("member_count") or 0), len(members))
     actions = list(_SCREENER_ACTION_LABELS)
 
@@ -189,12 +146,8 @@ def build_screener_group_message(
         )
 
     shown = sorted(members, key=_order)[:SCREENER_GROUP_SHOWN]
-    trigger = evidence.get("trigger", "-")
-    lines = [
-        f"screener: {screener_name}",
-        f"trigger: {trigger}",
-        f"changes: {total} instruments",
-    ]
+    changes = f"{total} {'change' if total == 1 else 'changes'}"
+    lines = [f"{screener_name}: {changes}"]
     heading = None
     for member in shown:
         action = str(member.get("action") or "-")
@@ -204,29 +157,26 @@ def build_screener_group_message(
         lines.append(_screener_member_line(member))
     if total > len(shown):
         lines.append(f"... and {total - len(shown)} more")
-    scheduled_for = evidence.get("scheduled_for")
-    if scheduled_for:
-        lines.append(f"run_as_of: {scheduled_for}")
-    lines.append(f"time: {ist_str} ({utc_str})")
+    lines.append(f"Run of {ist_str}")
     lines.append(f"event_id: {event_id if event_id is not None else '-'}")
-    subject = _cap_subject(
-        f"[Screener] {screener_name}: {total} instruments ({trigger})"
-    )
+    subject = _cap_subject(f"[Scan] {screener_name}: {changes}")
     return subject, _cap_body("\n".join(lines), event_id=event_id)
 
 
 def _screener_member_line(member: dict) -> str:
-    line = f"- {member.get('instrument_key') or '-'}"
+    key = str(member.get("instrument_key") or "-")
+    line = f"- {key.partition(':')[2] or key}"
+    values = member.get("values") or {}
+    close, change = values.get("close"), values.get("change_pct")
+    if isinstance(close, (int, float)):
+        line += f" {close:,.2f}"
+    if isinstance(change, (int, float)):
+        line += f" ({change:+.2f}%)"
     rank, prev_rank = member.get("rank"), member.get("prev_rank")
     if rank is not None:
-        line += f" rank {rank}"
-    if prev_rank is not None and prev_rank != rank:
-        line += f" (prev {prev_rank})"
-    values = member.get("values") or {}
-    for key in ("close", "change_pct"):
-        value = values.get(key)
-        if isinstance(value, (int, float)):
-            line += f" {key}={value:.2f}"
+        line += f", place {rank}"
+        if prev_rank is not None and prev_rank != rank:
+            line += f" (was {prev_rank})"
     return line
 
 
@@ -273,6 +223,31 @@ def build_breadth_message(
     lines.append(f"time: {ist_str} ({utc_str})")
     lines.append(f"event_id: {event_id if event_id is not None else '-'}")
     return subject, _cap_body("\n".join(lines), event_id=event_id)
+
+
+# Lines of a bundle; the rest are counted. All of them are in the app.
+BUNDLE_SHOWN = 40
+
+
+def build_bundle_message(items: list[dict]) -> Tuple[str, str]:
+    """Messages that waited for quiet hours or the daily time, oldest first."""
+    ordered = sorted(items, key=lambda item: _as_utc(item["fired_at"]))
+    lines = []
+    for item in ordered[:BUNDLE_SHOWN]:
+        moment = _as_utc(item["fired_at"]).astimezone(IST)
+        subject = re.sub(r"^\[\w+\] ", "", str(item.get("subject") or "Alert"))
+        body = str(item.get("body") or "").splitlines()
+        detail = ""
+        if str(item.get("subject") or "").startswith("[Alert]"):
+            detail = body[1] if len(body) > 1 else ""  # says what happened
+        elif str(item.get("subject") or "").startswith("[Scan]"):
+            names = [line.split()[1].rstrip(",") for line in body if line.startswith("- ")]
+            detail = ", ".join(names[:8]) + (f" and {len(names) - 8} more listed" if len(names) > 8 else "")
+        lines.append(f"{moment:%d %b %H:%M}  {subject}" + (f"\n    {detail}" if detail else ""))
+    if len(ordered) > len(lines):
+        lines.append(f"... and {len(ordered) - len(lines)} more. Open Alerts in the app to see them all.")
+    since = _as_utc(ordered[0]["fired_at"]).astimezone(IST)
+    return _cap_subject(f"{len(ordered)} alerts since {since:%d %b %H:%M} IST"), _cap_body("\n".join(lines))
 
 
 def build_run_message(

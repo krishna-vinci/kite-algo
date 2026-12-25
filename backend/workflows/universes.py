@@ -109,12 +109,13 @@ def supported_index_source_lists() -> List[str]:
 FNO_LIST = "F&O stocks"
 HOLDINGS_LIST = "My holdings"
 SECTOR_PREFIX = "Sector: "
+OPTIONS_LIST = "NIFTY options near the money"
 _SECTOR_SOURCE = "Nifty500"
 
 
 def ready_lists(session_factory: Any = None) -> List[str]:
     """Every list a scan can name directly: indexes, F&O, holdings and sectors."""
-    names = [*supported_index_source_lists(), FNO_LIST, HOLDINGS_LIST]
+    names = [*supported_index_source_lists(), FNO_LIST, HOLDINGS_LIST, OPTIONS_LIST]
     if session_factory is None:
         return names
     try:
@@ -380,6 +381,14 @@ class UniverseService:
                 if item["quantity"]
             ]
             return sorted({f"{str(exchange or 'NSE').upper()}:{str(symbol).upper()}" for symbol, exchange in rows})
+        if source_list == OPTIONS_LIST:
+            from backend.workflows.option_archive import OptionArchive
+
+            samples = OptionArchive(self.session_factory).samples(_utcnow())
+            keys = next((sample.near for sample in reversed(samples) if sample.near), ())
+            if not keys:
+                raise UniverseSourceUnavailable("no option samples have been recorded yet")
+            return sorted(keys)
         session = self.session_factory()
         try:
             if source_list == FNO_LIST:
@@ -424,7 +433,7 @@ class UniverseService:
         raw = str(value or "").strip()
         if not raw:
             raise UniverseValidationError("index universes require source_config.source_list")
-        if raw in (FNO_LIST, HOLDINGS_LIST) or (raw.startswith(SECTOR_PREFIX) and raw[len(SECTOR_PREFIX):].strip()):
+        if raw in (FNO_LIST, HOLDINGS_LIST, OPTIONS_LIST) or (raw.startswith(SECTOR_PREFIX) and raw[len(SECTOR_PREFIX):].strip()):
             return raw
         supported = self._supported_index_source_lists()
         for name in supported:

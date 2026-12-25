@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AlertsPage } from "./alerts-page";
 import { MarketScans } from "./market-scans";
+import { snoozeTimes } from "./watching-list";
 import type { AlertsTrigger, AlertsWorkflowSummary } from "@/features/alerts/types";
 
 const replaceMock = vi.fn();
@@ -183,10 +184,30 @@ describe("Alerts, Watching", () => {
     vi.mocked(pauseAlertsWorkflow).mockResolvedValue({ ok: true } as never);
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Pause INFY" }));
-    await waitFor(() => expect(pauseAlertsWorkflow).toHaveBeenCalledWith("wf-1", "paper-a"));
+    await waitFor(() => expect(pauseAlertsWorkflow).toHaveBeenCalledWith("wf-1", "paper-a", undefined));
     list(workflow({ lifecycle_state: "paused" } as never));
     renderPage();
     expect((await screen.findAllByRole("button", { name: "Resume INFY" })).length).toBeGreaterThan(0);
+  });
+
+  it("snoozes from the row, and says when a snoozed rule goes on", async () => {
+    list(workflow());
+    vi.mocked(pauseAlertsWorkflow).mockResolvedValue({ ok: true } as never);
+    const view = renderPage();
+    fireEvent.keyDown(await screen.findByRole("button", { name: /More.*INFY|INFY.*more/i }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Snooze until tomorrow, 09:00" }));
+    await waitFor(() => expect(pauseAlertsWorkflow).toHaveBeenCalledWith("wf-1", "paper-a", expect.stringMatching(/T03:30:00.000Z$/)));
+    view.unmount();
+    list(workflow({ lifecycle_state: "paused", snoozed_until: "2026-12-28T03:30:00+00:00" } as never));
+    renderPage();
+    expect(await screen.findByText(/Goes on by itself 28 Dec 2026, 09:00/)).toBeInTheDocument();
+  });
+
+  it("counts a snooze in Indian days", () => {
+    // 01:00 on 26 December in India is still the 25th in UTC.
+    expect(snoozeTimes(new Date("2026-12-25T19:30:00Z")).map((item) => item.until)).toEqual([
+      "2026-12-25T20:30:00.000Z", "2026-12-27T03:30:00.000Z", "2027-01-02T03:30:00.000Z",
+    ]);
   });
 
   it("does not make a never-checked rule look healthy, and says what is wrong with a broken one", async () => {
@@ -251,6 +272,7 @@ describe("Alerts, Triggered", () => {
       deliveries: [
         { channel: "my-phone", provider: "telegram", total: 1, sent: 1, failed: 0, pending: 0, error: null },
         { channel: "backup", provider: "ntfy", total: 1, sent: 0, failed: 1, pending: 0, error: "timeout" },
+        { channel: "evening", provider: "ntfy", total: 1, sent: 0, failed: 0, pending: 1, error: null, held_until: "2026-12-24T12:30:00+00:00" },
       ],
     }));
     renderPage();
@@ -259,6 +281,7 @@ describe("Alerts, Triggered", () => {
     expect(screen.getByRole("region", { name: "24 Dec 2026" })).toBeInTheDocument();
     expect(screen.getByText("Sent to my-phone.")).toBeInTheDocument();
     expect(screen.getByText("Could not send to backup: timeout.")).toBeInTheDocument();
+    expect(screen.getByText(/Will be sent to evening 24 Dec 2026, 18:00.*as you chose/)).toBeInTheDocument();
     expect(screen.getByText("Still watching")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Watch again" })).not.toBeInTheDocument();
   });

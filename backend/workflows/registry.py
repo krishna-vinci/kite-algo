@@ -108,14 +108,45 @@ FUNDAMENTALS_COLUMN_MAP: Mapping[str, str] = {
 }
 
 
-def operand_uses_fundamentals(operand: object, depth: int = 0) -> bool:
+# Worked out from the stored balance sheet instead of read from one column.
+FUNDAMENTALS_CALCULATED: frozenset[str] = frozenset({"fundamentals.debt_to_equity"})
+
+# Option contracts as the five-minute archive recorded them. The last four say
+# something about the whole chain and are the same for every contract.
+OPTION_FIELDS: Mapping[str, dict] = {
+    "option.premium": {"unit": "price"},
+    "option.premium_change_pct": {"unit": "percent"},
+    "option.oi": {"unit": "quantity"},
+    "option.oi_change_pct": {"unit": "percent"},
+    "option.iv": {"unit": "percent"},
+    "option.iv_change": {"unit": "points"},
+    "option.from_spot_pct": {"unit": "percent"},
+    "option.spread_pct": {"unit": "percent"},
+    "option.pcr": {"unit": "ratio", "chain": True},
+    "option.atm_iv": {"unit": "percent", "chain": True},
+    "option.straddle_pct": {"unit": "percent", "chain": True},
+    "option.iv_rank": {"unit": "percent", "chain": True},
+}
+
+
+# Days from the scan to a date the company has announced: 0 is that day itself.
+# None announced counts as NO_EVENT days, so "within 5 days" is false for it.
+EVENT_FIELDS: Mapping[str, dict] = {
+    "event.days_to_results": {"unit": "days"},
+    "event.days_to_dividend": {"unit": "days"},
+    "event.days_to_split_or_bonus": {"unit": "days"},
+}
+NO_EVENT = 999.0
+
+
+def operand_uses_fundamentals(operand: object, depth: int = 0, prefix: str = "fundamentals.") -> bool:
     """True when an operand (descending arithmetic trees) references a
-    ``fundamentals.*`` field."""
+    ``fundamentals.*`` field, or a field of another ``prefix``."""
     if operand is None or depth > 6:
         return False
     if getattr(operand, "kind", None) == "field":
         name = getattr(operand, "name", None)
-        return isinstance(name, str) and name.startswith("fundamentals.")
+        return isinstance(name, str) and name.startswith(prefix)
     if getattr(operand, "kind", None) == "indicator":
         from backend.workflows.compiler import _coerce_expression_arg
 
@@ -123,7 +154,7 @@ def operand_uses_fundamentals(operand: object, depth: int = 0) -> bool:
             if not isinstance(value, list):
                 continue
             for arg in value:
-                if operand_uses_fundamentals(_coerce_expression_arg(arg), depth + 1):
+                if operand_uses_fundamentals(_coerce_expression_arg(arg), depth + 1, prefix):
                     return True
     return False
 
@@ -148,7 +179,7 @@ def stage_uses_previous_day(stage: object) -> bool:
     )
 
 
-def stage_uses_fundamentals(stage: object) -> bool:
+def stage_uses_fundamentals(stage: object, prefix: str = "fundamentals.") -> bool:
     """True when any condition of the stage can reference fundamentals."""
     for group in (
         getattr(stage, "conditions", ()),
@@ -156,8 +187,8 @@ def stage_uses_fundamentals(stage: object) -> bool:
         getattr(stage, "not_conditions", ()),
     ):
         for cond in group:
-            if operand_uses_fundamentals(getattr(cond, "left", None)) or (
-                operand_uses_fundamentals(getattr(cond, "right", None))
+            if operand_uses_fundamentals(getattr(cond, "left", None), prefix=prefix) or (
+                operand_uses_fundamentals(getattr(cond, "right", None), prefix=prefix)
             ):
                 return True
     return False
@@ -228,6 +259,10 @@ FEATURE_FUNCTIONS: Mapping[str, dict] = {
                     params={"period": (1, 480)}, defaults={"period": 20}, unit="price", history=_after(1)),
     "week_high": _rule("Breakout", "Last week's high", "last week's high", ("high",), unit="price", history=lambda p: 11, daily_only=True),
     "week_low": _rule("Breakout", "Last week's low", "last week's low", ("low",), unit="price", history=lambda p: 11, daily_only=True),
+    "opening_high": _rule("Breakout", "High of the first minutes", "high of the first {minutes} minutes", ("high",),
+                          params={"minutes": (5, 120)}, defaults={"minutes": 15}, unit="price", intraday_only=True),
+    "opening_low": _rule("Breakout", "Low of the first minutes", "low of the first {minutes} minutes", ("low",),
+                         params={"minutes": (5, 120)}, defaults={"minutes": 15}, unit="price", intraday_only=True),
     # -- trend
     "sma": _rule("Trend", "Simple average (SMA)", "SMA {n}", ("close",), params={"period": _BARS}, unit="price"),
     "ema": _rule("Trend", "Exponential average (EMA)", "EMA {n}", ("close",), params={"period": _BARS},
@@ -313,6 +348,12 @@ FEATURE_FUNCTIONS: Mapping[str, dict] = {
     "vwap_session": _rule("Volume", "VWAP of the day", "VWAP", ("high", "low", "close", "volume"), unit="price", listed=False),
     "vwap_over": _rule("Volume", "Average price by volume (VWAP)", "{size} VWAP", (*_HLC, "volume"),
                        params={"period": _BARS}, defaults={"period": 20}, unit="price"),
+    # The exchange publishes a day's delivery that night, so a scan at the close
+    # can only know the day before. Every bar follows that, also in past results.
+    "delivery": _rule("Volume", "Delivery % of the day before", "delivery % of the day before", ("volume",),
+                      unit="percent", history=lambda p: 2, scan_only=True),
+    "delivery_average": _rule("Volume", "Average delivery %", "average delivery % of the {period} before", ("volume",),
+                              params={"period": (2, 60)}, defaults={"period": 20}, unit="percent", history=_after(1), scan_only=True),
     "obv_change": _rule("Volume", "Buying against selling volume (OBV)", "OBV change over {period}", ("close", "volume"),
                         params={"period": _BARS}, defaults={"period": 20}, unit="percent", history=_after(1)),
     # -- candle shapes
@@ -330,6 +371,9 @@ FEATURE_FUNCTIONS: Mapping[str, dict] = {
     "strength_rank": _rule("Strength", "Strength rank in this list", "strength rank over {period}", ("close",),
                            params={"period": (1, 480)}, defaults={"period": 126}, history=_after(1), scan_only=True),
 }
+
+# Candles a scan can read during the day, after its daily rules.
+SCAN_TIMEFRAMES: Mapping[str, str] = {"60minute": "1 hour", "15minute": "15 min", "5minute": "5 min"}
 
 # A scan can read finished weekly or monthly candles, joined from daily ones.
 CANDLE_SIZES: Mapping[str, dict] = {
@@ -502,7 +546,7 @@ HYSTERESIS_OPS: frozenset[str] = frozenset({"gt", "gte", "lt", "lte"})
 
 # Fundamentals observation fields (latest snapshot with acquisition metadata).
 # Values are carried as context; replay never treats them as historical truth.
-FUNDAMENTALS_FIELDS: frozenset[str] = frozenset(FUNDAMENTALS_COLUMN_MAP)
+FUNDAMENTALS_FIELDS: frozenset[str] = frozenset(FUNDAMENTALS_COLUMN_MAP) | FUNDAMENTALS_CALCULATED
 
 CAPABILITIES: Mapping[str, object] = {
     "operators": OPERATORS,
@@ -526,6 +570,25 @@ CAPABILITIES: Mapping[str, object] = {
         "max_arithmetic_depth": MAX_ARITHMETIC_DEPTH,
     },
 }
+
+
+def is_option_scan(document: object) -> bool:
+    """True when a scan lists option contracts from the archive, not stocks."""
+    screener = getattr(document, "screener", None)
+    if screener is None:
+        return False
+    rank = getattr(screener, "rank", None)
+    return bool(rank and operand_uses_fundamentals(rank.by, prefix="option.")) or any(
+        stage_uses_fundamentals(stage, "option.") for stage in document.stages  # type: ignore[attr-defined]
+    )
+
+
+def uses_events(document: object) -> bool:
+    """True when a scan compares or ranks by an announced company date."""
+    rank = getattr(getattr(document, "screener", None), "rank", None)
+    return bool(rank and operand_uses_fundamentals(rank.by, prefix="event.")) or any(
+        stage_uses_fundamentals(stage, "event.") for stage in document.stages  # type: ignore[attr-defined]
+    )
 
 
 def is_known_stage_type(name: object) -> bool:

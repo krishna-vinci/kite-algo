@@ -766,6 +766,7 @@ def test_subscription_loader_returns_pinned_context(session_factory, notif_repo,
     assert context is not None
     assert set(context.keys()) == {
         "instrument_key", "alert_id", "message", "expires_at", "workflow_name",
+        "urgent",
     }
     assert context["instrument_key"] == "NSE:RELIANCE"
     assert context["alert_id"] == "breakout"
@@ -790,6 +791,7 @@ def test_delivery_resolver_fallback_resolves_delivery_context(session_factory, n
     assert context is not None
     assert set(context.keys()) == {
         "provider", "destination", "subject", "body", "expires_at",
+        "urgent", "preferences", "fired_at",
     }
     assert context["provider"] == "telegram"
     # the chat id is preserved; the pinned make_resolver additionally merges

@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -176,8 +177,13 @@ class WarmOutcome:
         }
 
 
+#: A scheduled and a requested scan can run together. Their broker reads take turns,
+#: so scans never use up the app's three candle requests a second.
+_BROKER_READ = threading.Lock()
+
+
 def _run_sync(factory: Callable[[], Any]) -> Any:
-    """Run an awaitable factory from synchronous code.
+    """Run a scan's broker read, an awaitable factory, from synchronous code.
 
     The screener pipeline is synchronous and is driven either from the queue
     worker's executor thread (scheduled runs) or from a request handler
@@ -185,12 +191,13 @@ def _run_sync(factory: Callable[[], Any]) -> Any:
     there is one, run the coroutine in a private loop on another thread rather
     than trying to nest loops.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(factory())
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(factory())).result()
+    with _BROKER_READ:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(factory())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(factory())).result()
 
 
 class ScreenerCandleWarmer:

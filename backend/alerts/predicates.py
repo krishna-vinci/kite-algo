@@ -288,8 +288,8 @@ def _resolve_operand(
             value = context.get(operand.name)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 return float(value)
-        if isinstance(operand.name, str) and operand.name.startswith("fundamentals."):
-            # Latest fundamentals snapshot, resolved from context; absent
+        if isinstance(operand.name, str) and operand.name.startswith(("fundamentals.", "option.", "event.")):
+            # Latest fundamentals or option snapshot, resolved from context; absent
             # data is unknown, never false.
             if context:
                 value = context.get(operand.name)

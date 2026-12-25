@@ -403,6 +403,46 @@ def close_position(bars) -> Series:
                  else 50.0 if high[i] <= low[i] else _percent(close[i] - low[i], high[i] - low[i]))
 
 
+# -- the first minutes of the day --------------------------------------------
+
+_DAY_OPENS = 9 * 60 + 15
+
+
+def _opening(bars, name: str, pick: Callable, minutes: int) -> Series:
+    """Known from the candle that ends the first ``minutes`` of a trading day.
+
+    Every candle of those minutes must be there. A day that opens at another
+    hour has no value."""
+    minutes = int(minutes)
+    at = [bar["ts"].astimezone(_IST) if isinstance(bar.get("ts"), datetime) else None for bar in bars]
+    gaps = [(b - a).total_seconds() / 60 for a, b in zip(at, at[1:]) if a and b and b > a]
+    out: Series = [None] * len(bars)
+    size = min(gaps, default=0)
+    if not 0 < size <= minutes or minutes % size:
+        return out
+    day, seen, level = None, [], None
+    for i, (bar, when) in enumerate(zip(bars, at)):
+        if when is None:
+            continue
+        if when.date() != day:
+            day, seen, level = when.date(), [], None
+        since = when.hour * 60 + when.minute - _DAY_OPENS
+        if 0 <= since < minutes:
+            seen.append(base._bar_float(bar, name))
+            if since + size >= minutes and len(seen) == minutes // size and None not in seen:
+                level = pick(seen)
+        out[i] = level
+    return out
+
+
+def opening_high(bars, minutes: int = 15) -> Series:
+    return _opening(bars, "high", max, minutes)
+
+
+def opening_low(bars, minutes: int = 15) -> Series:
+    return _opening(bars, "low", min, minutes)
+
+
 # -- weekly and monthly candles ---------------------------------------------
 
 
@@ -451,8 +491,10 @@ def longer_candles(bars: Sequence[dict], size: str) -> tuple[list[dict], list[in
     return joined[1:], final_at[1:]
 
 
-# Compared with other stocks, so only a scan can fill these in.
-CROSS_SECTION = frozenset({"vs_nifty", "vs_sector", "strength_rank"})
+# Compared with other stocks or read from the exchange's own daily file, so only
+# a scan can fill these in.
+DELIVERY = frozenset({"delivery", "delivery_average"})
+CROSS_SECTION = frozenset({"vs_nifty", "vs_sector", "strength_rank"}) | DELIVERY
 
 
 def compute(name: str, bars: Sequence[dict], params: dict[str, Any]) -> Any:
@@ -467,7 +509,7 @@ _FUNCTIONS: dict[str, Callable] = {
         average_slope, adx, plus_di, minus_di, structure, stochastic, rsi_divergence,
         atr_percent, bollinger_width, squeeze, narrow_range, inside_bar,
         volume_surge, average_turnover, vwap_over, obv_change,
-        engulfing, hammer, doji, close_position,
+        engulfing, hammer, doji, close_position, opening_high, opening_low,
     )
 }
 NAMES = frozenset(_FUNCTIONS)

@@ -45,6 +45,8 @@ export type FeatureCapability = {
   /** Needs the whole stock list, so only a scan can use it. */
   scan_only?: boolean;
   daily_only?: boolean;
+  /** Needs candles within the day, such as the high of the first 15 minutes. */
+  intraday_only?: boolean;
   listed?: boolean;
 };
 
@@ -91,6 +93,12 @@ export type AlertsCapabilities = {
   operators: Record<string, string | null>;
   fields: string[];
   fundamentals_fields: string[];
+  /** Days to an announced company date; only a scan can check them. */
+  event_fields?: Record<string, { unit: string }>;
+  /** Numbers of the recorded option chain. Absent on older servers. */
+  option_fields?: Record<string, { unit: string; chain?: boolean }>;
+  /** Candle sizes a scan can check after its daily rules, in words. */
+  scan_timeframes?: Record<string, string>;
   fundamentals_source: {
     table: string;
     description: string;
@@ -215,6 +223,8 @@ export type AlertsWorkflowSummary = {
   schedule?: { every: string; at?: string; calendar?: string };
   last_run?: { run_id: string; status: string; at: string | null; failure_reason: string | null };
   last_fired_at?: string | null;
+  /** When a paused alert goes on by itself. */
+  snoozed_until?: string | null;
 };
 
 export type AlertsTriggerMember = {
@@ -248,6 +258,8 @@ export type AlertsTrigger = {
     failed: number;
     pending: number;
     error: string | null;
+    /** Waiting on purpose, for quiet hours or the daily message. */
+    held_until?: string | null;
   }>;
 };
 
@@ -490,6 +502,13 @@ export type AlertsDeliveriesResponse = {
 // ---------------------------------------------------------------------------
 // channels
 // ---------------------------------------------------------------------------
+
+export type ChannelPreferences = {
+  quiet_from?: string;
+  quiet_to?: string;
+  daily_at?: string;
+  strategy?: "off" | "problems" | "all";
+};
 
 export type AlertsChannel = {
   channel_id: string;

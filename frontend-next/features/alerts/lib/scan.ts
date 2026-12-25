@@ -20,6 +20,11 @@ export type Span = { kind: "now" | "within" | "every"; bars: number };
 
 export type ScanRule = { id: number; left: Value; op: string; right: Value; /** The right side multiplied by this. */ times: number | null; span: Span };
 
+/** Where a rule reads its numbers: daily candles, candles within the day, or option samples. */
+export type Place = "day" | "inside" | "option";
+export type CandleSize = "60minute" | "15minute" | "5minute";
+export const OPTIONS_LIST = "NIFTY options near the money";
+
 export type ScanDraft = {
   name: string;
   session: string;
@@ -32,6 +37,10 @@ export type ScanDraft = {
   atLeast: number;
   /** None of these may hold. */
   none: ScanRule[];
+  /** Checked on smaller candles, for the stocks that met the daily rules. All must hold. */
+  inside: { size: CandleSize; rules: ScanRule[] };
+  /** Counts today as an unfinished candle, at its price so far. */
+  live: boolean;
   rank: { by: Value; direction: "asc" | "desc" };
   topN: number;
   /** Null runs only when asked. */
@@ -58,15 +67,54 @@ export const FIELD_LABELS: Record<string, string> = {
   "fundamentals.fii_holding_change_1y_pct": "Change in FII holding, 1 year",
   "fundamentals.fii_holding_pct": "FII holding", "fundamentals.dii_holding_pct": "DII holding",
   "fundamentals.dii_holding_change_1y_pct": "Change in DII holding, 1 year",
+  "fundamentals.debt_to_equity": "Debt to equity",
+  "event.days_to_results": "Days to the results", "event.days_to_dividend": "Days to the dividend date",
+  "event.days_to_split_or_bonus": "Days to the split or bonus",
+  "option.premium": "Premium", "option.premium_change_pct": "Premium change today",
+  "option.oi": "Open interest", "option.oi_change_pct": "Open interest change today",
+  "option.iv": "Implied volatility", "option.iv_change": "Implied volatility change today",
+  "option.from_spot_pct": "Strike's distance from spot", "option.spread_pct": "Gap between bid and ask",
+  "option.pcr": "Put-call ratio near the money", "option.atm_iv": "At-the-money volatility",
+  "option.straddle_pct": "At-the-money straddle, % of spot", "option.iv_rank": "IV rank",
 };
+/** The same fields when one candle is not a whole day. */
+const INSIDE_LABELS: Record<string, string> = { high: "Candle's high", low: "Candle's low" };
+export const fieldLabel = (name: string, place: Place = "day") =>
+  (place === "inside" ? INSIDE_LABELS[name] : undefined) ?? FIELD_LABELS[name] ?? name.replaceAll("_", " ");
 const FIELD_UNITS: Record<string, string> = {
   close: "price", open: "price", high: "price", low: "price", volume: "shares", turnover: "rupees",
-  "fundamentals.market_cap": "crore", "fundamentals.pe_ratio": "",
+  "fundamentals.market_cap": "crore", "fundamentals.pe_ratio": "", "fundamentals.debt_to_equity": "times",
+  "option.premium": "price", "option.oi": "", "option.iv_change": "points", "option.pcr": "",
+  "event.days_to_results": "days", "event.days_to_dividend": "days", "event.days_to_split_or_bonus": "days",
 };
 export const PRICE_FIELDS = ["close", "open", "high", "low", "volume", "change_pct", "weekly_change_pct", "turnover"];
 
+/** Which values each place has. */
+export function fieldsFor(place: Place, capabilities: AlertsCapabilities): string[] {
+  if (place === "option") return Object.keys(capabilities.option_fields ?? {});
+  const names = place === "inside" ? ["close", "open", "high", "low", "volume"] : PRICE_FIELDS;
+  return names.filter((name) => capabilities.fields.includes(name));
+}
+export function featuresFor(place: Place, features: Features): string[] {
+  if (place === "option") return [];
+  return Object.keys(features).filter((name) => {
+    const spec = features[name];
+    if (place === "inside") return !spec.scan_only && !spec.daily_only && (spec.listed !== false || name === "vwap_session");
+    return spec.listed !== false && !spec.intraday_only;
+  });
+}
+
+export const isOptionScan = (draft: ScanDraft) =>
+  !draft.instruments.length && draft.universe.union.some((ref) => ref.kind === "index" && ref.name === OPTIONS_LIST);
+
+const usesField = (rule: ScanRule, prefix: string) =>
+  [rule.left, rule.right].some((value) => value.kind === "field" && value.name.startsWith(prefix));
+
 export const usesCompanyResults = (rule: ScanRule) =>
-  [rule.left, rule.right].some((value) => value.kind === "field" && value.name.startsWith("fundamentals."));
+  usesField(rule, "fundamentals.");
+
+/** Announced dates are only known ahead, so they cannot be tested on the past. */
+export const usesCompanyDates = (rule: ScanRule) => usesField(rule, "event.");
 
 /** The words for each shape a rule can take, or null when the rule is a number. */
 export function statesOf(value: Value, features: Features): Record<string, string> | null {
@@ -87,6 +135,7 @@ export function affixes(unit: string): { prefix?: string; suffix?: string } {
   if (unit === "times") return { suffix: "×" };
   if (unit === "price" || unit === "rupees") return { prefix: "₹" };
   if (unit === "crore") return { prefix: "₹", suffix: "crore" };
+  if (unit === "days") return { suffix: "days" };
   return {};
 }
 
@@ -104,13 +153,13 @@ export function feature(name: string, features: Features, params: Record<string,
 const CANDLE = { week: ["week", "weekly"], month: ["month", "monthly"] } as const;
 
 /** "20-day high", "weekly RSI 14": the server's own wording template, filled in. */
-export function valueText(value: Value, features: Features, template?: string): string {
+export function valueText(value: Value, features: Features, template?: string, place: Place = "day"): string {
   if (value.kind === "number") return Number.isFinite(value.value) ? value.value.toLocaleString("en-IN", { maximumFractionDigits: 4 }) : "…";
-  if (value.kind === "field") return FIELD_LABELS[value.name] ?? value.name.replaceAll("_", " ");
+  if (value.kind === "field") return fieldLabel(value.name, place);
   const spec = features[value.name];
   const { params } = value;
   const candle = CANDLE[params.candles as "week"] ?? null;
-  const word = candle?.[0] ?? "day";
+  const word = candle?.[0] ?? (place === "inside" ? "candle" : "day");
   const count = (raw: unknown) => `${raw} ${word}${raw === 1 ? "" : "s"}`;
   const pattern = template ?? spec?.label ?? value.name;
   const text = pattern.replace(/\{(\w+)\}/g, (_match, key: string) =>
@@ -126,18 +175,20 @@ export const OPERATORS: Record<string, string> = {
   crosses_above: "crosses above", crosses_below: "crosses below",
 };
 
-export function ruleText(rule: ScanRule, features: Features): string {
+export const SPAN_WORD: Record<Place, string> = { day: "days", inside: "candles", option: "samples" };
+
+export function ruleText(rule: ScanRule, features: Features, place: Place = "day"): string {
   const states = statesOf(rule.left, features);
   let text: string;
   if (states && rule.right.kind === "number") {
-    text = valueText(rule.left, features, states[String(rule.right.value)]);
+    text = valueText(rule.left, features, states[String(rule.right.value)], place);
   } else {
     const { prefix = "", suffix = "" } = rule.right.kind === "number" ? affixes(unitOf(rule.left, features)) : {};
-    const right = `${prefix}${valueText(rule.right, features)}${suffix && suffix.length > 1 ? ` ${suffix}` : suffix}`;
-    text = `${valueText(rule.left, features)} ${OPERATORS[rule.op] ?? rule.op} ${rule.times == null ? "" : `${rule.times} × `}${right}`;
+    const right = `${prefix}${valueText(rule.right, features, undefined, place)}${suffix && suffix.length > 1 ? ` ${suffix}` : suffix}`;
+    text = `${valueText(rule.left, features, undefined, place)} ${OPERATORS[rule.op] ?? rule.op} ${rule.times == null ? "" : `${rule.times} × `}${right}`;
   }
-  if (rule.span.kind === "within") text += ` within the last ${rule.span.bars} days`;
-  if (rule.span.kind === "every") text += ` for ${rule.span.bars} days in a row`;
+  if (rule.span.kind === "within") text += ` within the last ${rule.span.bars} ${SPAN_WORD[place]}`;
+  if (rule.span.kind === "every") text += ` for ${rule.span.bars} ${SPAN_WORD[place]} in a row`;
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
@@ -195,6 +246,8 @@ export const RULE_TEMPLATES: ReadonlyArray<{ group: string; title: string; seed:
   { group: "Volume", title: "Volume against its average", seed: rule(["volume_surge"], "gte", 2) },
   { group: "Volume", title: "Average money traded", seed: rule(["average_turnover"], "gte", 100_000_000) },
   { group: "Volume", title: "Price above VWAP of some days", seed: rule("close", "gt", ["vwap_over"]) },
+  { group: "Volume", title: "Delivery the day before", seed: rule(["delivery"], "gte", 60) },
+  { group: "Volume", title: "Delivery well above its average", seed: rule(["delivery"], "gt", ["delivery_average"], { times: 1.5 }) },
   { group: "Volume", title: "Buying against selling volume (OBV)", seed: rule(["obv_change"], "gt", 0) },
   { group: "Candles", title: "Engulfing candle", seed: rule(["engulfing"], "gte", 1) },
   { group: "Candles", title: "Hammer or shooting star", seed: rule(["hammer"], "gte", 1) },
@@ -208,6 +261,7 @@ export const RULE_TEMPLATES: ReadonlyArray<{ group: string; title: string; seed:
   { group: "Company results", title: "ROCE", seed: rule("fundamentals.latest_roce_pct", "gte", 15) },
   { group: "Company results", title: "ROE", seed: rule("fundamentals.latest_roe_pct", "gte", 15) },
   { group: "Company results", title: "PE ratio", seed: rule("fundamentals.pe_ratio", "lte", 40) },
+  { group: "Company results", title: "Debt to equity", seed: rule("fundamentals.debt_to_equity", "lte", 1) },
   { group: "Company results", title: "Market cap", seed: rule("fundamentals.market_cap", "gte", 5000) },
   { group: "Company results", title: "Dividend yield", seed: rule("fundamentals.dividend_yield_pct", "gte", 2) },
   { group: "Company results", title: "Promoter holding", seed: rule("fundamentals.promoter_holding_pct", "gte", 50) },
@@ -216,18 +270,50 @@ export const RULE_TEMPLATES: ReadonlyArray<{ group: string; title: string; seed:
   { group: "Company results", title: "Change in DII holding", seed: rule("fundamentals.dii_holding_change_1y_pct", "gt", 0) },
   { group: "Company results", title: "FII holding", seed: rule("fundamentals.fii_holding_pct", "gte", 10) },
   { group: "Company results", title: "DII holding", seed: rule("fundamentals.dii_holding_pct", "gte", 10) },
+  { group: "Company dates", title: "Results are coming up", seed: rule("event.days_to_results", "lte", 5) },
+  { group: "Company dates", title: "No results in the next days", seed: rule("event.days_to_results", "gt", 5) },
+  { group: "Company dates", title: "Dividend date is coming up", seed: rule("event.days_to_dividend", "lte", 5) },
+  { group: "Company dates", title: "Split or bonus is coming up", seed: rule("event.days_to_split_or_bonus", "lte", 10) },
   { group: "Any two values", title: "Compare any two values", seed: rule("close", "gt", ["sma", { period: 50 }]) },
+];
+
+const INSIDE_GROUPS = ["Trend", "Momentum", "Volatility", "Candles"];
+const INSIDE_TEMPLATES: typeof RULE_TEMPLATES = [
+  { group: "Breakout", title: "Breaks the high of the first minutes", seed: rule("close", "crosses_above", ["opening_high"]) },
+  { group: "Breakout", title: "Breaks the low of the first minutes", seed: rule("close", "crosses_below", ["opening_low"]) },
+  { group: "Breakout", title: "Breaks the high of earlier candles", seed: rule("close", "crosses_above", ["highest", { period: 20 }]) },
+  { group: "Breakout", title: "Breaks the low of earlier candles", seed: rule("close", "crosses_below", ["lowest", { period: 20 }]) },
+  { group: "Volume", title: "Price above the day's VWAP", seed: rule("close", "gt", ["vwap_session"]) },
+  { group: "Volume", title: "Price crosses the day's VWAP", seed: rule("close", "crosses_above", ["vwap_session"]) },
+  { group: "Volume", title: "Volume against its average", seed: rule(["volume_surge"], "gte", 2) },
+  ...RULE_TEMPLATES.filter(({ group, title }) => INSIDE_GROUPS.includes(group) && title !== "Average daily range"),
+];
+const OPTION_TEMPLATES: typeof RULE_TEMPLATES = [
+  { group: "Contract", title: "Open interest rises", seed: rule("option.oi_change_pct", "gte", 10) },
+  { group: "Contract", title: "Open interest falls", seed: rule("option.oi_change_pct", "lte", -10) },
+  { group: "Contract", title: "Premium moves", seed: rule("option.premium_change_pct", "gte", 10) },
+  { group: "Contract", title: "Premium level", seed: rule("option.premium", "gte", 50) },
+  { group: "Contract", title: "Implied volatility", seed: rule("option.iv", "gte", 15) },
+  { group: "Contract", title: "Implied volatility rises", seed: rule("option.iv_change", "gte", 1) },
+  { group: "Contract", title: "Strike above or below spot", seed: rule("option.from_spot_pct", "gte", 0) },
+  { group: "Contract", title: "Small gap between bid and ask", seed: rule("option.spread_pct", "lte", 1) },
+  { group: "Whole chain", title: "Put-call ratio near the money", seed: rule("option.pcr", "gte", 1) },
+  { group: "Whole chain", title: "At-the-money volatility", seed: rule("option.atm_iv", "gte", 12) },
+  { group: "Whole chain", title: "Cost of the at-the-money straddle", seed: rule("option.straddle_pct", "gte", 1) },
+  { group: "Whole chain", title: "IV rank (needs 60 recorded days)", seed: rule("option.iv_rank", "gte", 70) },
 ];
 
 const available = (raw: Side, capabilities: AlertsCapabilities) =>
   typeof raw === "number" || (typeof raw === "string"
-    ? capabilities.fields.includes(raw) || capabilities.fundamentals_fields.includes(raw) : raw[0] in capabilities.features);
+    ? capabilities.fields.includes(raw) || capabilities.fundamentals_fields.includes(raw)
+      || raw in (capabilities.option_fields ?? {}) || raw in (capabilities.event_fields ?? {}) : raw[0] in capabilities.features);
 
 /** Only what this server can compute. */
-export const offeredTemplates = (capabilities: AlertsCapabilities) =>
-  RULE_TEMPLATES.filter(({ seed }) => available(seed.left, capabilities) && available(seed.right, capabilities));
+export const offeredTemplates = (capabilities: AlertsCapabilities, place: Place = "day") =>
+  ({ day: RULE_TEMPLATES, inside: INSIDE_TEMPLATES, option: OPTION_TEMPLATES })[place].filter(({ seed }) => available(seed.left, capabilities) && available(seed.right, capabilities));
 
-type ReadyMade = { title: string; about: string; must?: RuleSeed[]; some?: RuleSeed[]; atLeast?: number; rank: Side; /** The list to check, when the scan is about one. */ list?: string };
+type ReadyMade = { title: string; about: string; must?: RuleSeed[]; some?: RuleSeed[]; atLeast?: number; rank: Side; /** Lowest first. */ ascending?: boolean; /** The list to check, when the scan is about one. */ list?: string;
+  /** Uses today's price so far. */ live?: boolean; inside?: { size: CandleSize; rules: RuleSeed[] } };
 
 export const READY_MADE: ReadonlyArray<ReadyMade> = [
   { title: "20-day breakout with volume", about: "Closes above the last 20 days' high on twice the usual volume.",
@@ -253,6 +339,22 @@ export const READY_MADE: ReadonlyArray<ReadyMade> = [
       rule("fundamentals.latest_roce_pct", "gte", 15), rule("fundamentals.pe_ratio", "lte", 40)], rank: "fundamentals.latest_roce_pct" },
   { title: "Holdings losing strength", about: "Your holdings below the 50-day average or behind NIFTY 50.",
     some: [rule("close", "lt", ["sma", { period: 50 }]), rule(["vs_nifty"], "lt", 0)], atLeast: 1, rank: ["vs_nifty"], list: "My holdings" },
+  { title: "Dates coming up in my holdings", about: "Results, dividend, split or bonus of a company you hold, within 5 days.",
+    some: [rule("event.days_to_results", "lte", 5), rule("event.days_to_dividend", "lte", 5), rule("event.days_to_split_or_bonus", "lte", 5)],
+    atLeast: 1, rank: "event.days_to_results", ascending: true, list: "My holdings" },
+  { title: "Moving now on volume", about: "Up at least 2% today and above the last 20 days' high, at today's price so far.",
+    must: [rule("change_pct", "gte", 2), rule("close", "gt", ["highest", { period: 20 }]), rule(["volume_surge"], "gte", 1)], rank: ["volume_surge"], live: true },
+  { title: "Opening range breakout", about: "Up today with good turnover, then a 5-minute close above the first 15 minutes.",
+    must: [rule("change_pct", "gte", 1), rule(["average_turnover"], "gte", 500_000_000)], rank: "change_pct", live: true,
+    inside: { size: "5minute", rules: [rule("close", "crosses_above", ["opening_high", { minutes: 15 }])] } },
+];
+export const OPTION_READY_MADE: ReadonlyArray<ReadyMade> = [
+  { title: "Fresh option selling", about: "Open interest up 10% today while the premium fell 10%.",
+    must: [rule("option.oi_change_pct", "gte", 10), rule("option.premium_change_pct", "lte", -10)], rank: "option.oi_change_pct" },
+  { title: "Fresh option buying", about: "Open interest up 10% today while the premium rose 10%.",
+    must: [rule("option.oi_change_pct", "gte", 10), rule("option.premium_change_pct", "gte", 10)], rank: "option.oi_change_pct" },
+  { title: "Sellers closing", about: "Open interest down 5% today while the premium rose 10%.",
+    must: [rule("option.oi_change_pct", "lte", -5), rule("option.premium_change_pct", "gte", 10)], rank: "option.premium_change_pct" },
 ];
 
 export function applyReadyMade(draft: ScanDraft, ready: ReadyMade, features: Features): ScanDraft {
@@ -261,14 +363,15 @@ export function applyReadyMade(draft: ScanDraft, ready: ReadyMade, features: Fea
     ...draft, name: draft.name || ready.title,
     ...(ready.list ? { instruments: [], universe: { ...draft.universe, union: [{ kind: "index" as const, name: ready.list }] } } : {}),
     must: make(ready.must), some: make(ready.some), atLeast: ready.atLeast ?? 1, none: [],
-    rank: { by: side(ready.rank, features), direction: "desc" },
+    live: Boolean(ready.live), inside: { size: ready.inside?.size ?? draft.inside.size, rules: make(ready.inside?.rules) },
+    rank: { by: side(ready.rank, features), direction: ready.ascending ? "asc" : "desc" },
   };
 }
 
 export function emptyScan(): ScanDraft {
   return {
     name: "", session: "nse_equity", instruments: [], universe: { ...emptyUniverseDraft(), union: [{ kind: "index", name: "Nifty500" }] },
-    must: [], some: [], atLeast: 1, none: [], rank: { by: { kind: "field", name: "change_pct" }, direction: "desc" },
+    must: [], some: [], atLeast: 1, none: [], inside: { size: "15minute", rules: [] }, live: false, rank: { by: { kind: "field", name: "change_pct" }, direction: "desc" },
     topN: 50, schedule: null, messages: [],
   };
 }
@@ -306,12 +409,19 @@ export function scanToDocument(draft: ScanDraft): Record<string, unknown> {
     version: 1, name: draft.name.trim(), session: draft.session,
     instruments: draft.instruments,
     ...(union.length ? { universe: { union, ...(exclude.length ? { exclude } : {}), deduplicate: draft.universe.deduplicate } } : {}),
-    stages: [{ id: "scan", type: "filter", clock: "candle_close", timeframe: "day", conditions }],
+    stages: [
+      { id: "scan", type: "filter", clock: "candle_close", timeframe: "day", conditions },
+      ...(draft.inside.rules.length ? [{
+        id: "inside", type: "filter", clock: "candle_close", timeframe: draft.inside.size, input: "scan",
+        conditions: { all: draft.inside.rules.map(ruleToDocument) },
+      }] : []),
+    ],
     alerts: [],
     screener: {
       ...(draft.schedule ? { schedule: { every: draft.schedule.every, calendar: "nse_equity", ...(draft.schedule.at ? { at: draft.schedule.at } : {}) } } : {}),
       rank: { by: valueToDocument(draft.rank.by), direction: draft.rank.direction },
       top_n: draft.topN,
+      ...(draft.live ? { live: true } : {}),
       ...(draft.messages.length ? { attachments: draft.messages } : {}),
     },
   };
@@ -319,6 +429,7 @@ export function scanToDocument(draft: ScanDraft): Record<string, unknown> {
 
 // -- document -> draft ------------------------------------------------------
 
+const INSIDE_SIZES = ["60minute", "15minute", "5minute"];
 type Raw = Record<string, unknown>;
 const record = (raw: unknown): Raw | null => (raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Raw) : null);
 const list = (raw: unknown): unknown[] => (Array.isArray(raw) ? raw : []);
@@ -366,8 +477,15 @@ export function documentToScan(document: Raw | null | undefined): { ok: true; dr
     const screener = record(document?.screener);
     if (!document || !screener) throw new Unreadable("it is not a scan");
     const stages = list(document.stages).map(record);
-    const stage = stages[0];
-    if (stages.length !== 1 || !stage) throw new Unreadable("it has more than one step");
+    const [stage, inside] = stages;
+    if (!stage || stages.length > 2) throw new Unreadable("it has more than one step");
+    if (inside && (inside.type !== "filter" || inside.input !== stage.id || !INSIDE_SIZES.includes(String(inside.timeframe)))) {
+      throw new Unreadable("it has more than one step");
+    }
+    const later = record(inside?.conditions);
+    if (list(later?.any ?? inside?.any_conditions).length || list(later?.not ?? inside?.not_conditions).length || inside?.consecutive_bars) {
+      throw new Unreadable("its rules within the day are grouped in a way this form does not show");
+    }
     for (const key of ["input", "sequence", "breadth", "consecutive_bars", "function"]) {
       if (stage[key]) throw new Unreadable("it uses steps or time patterns");
     }
@@ -390,6 +508,11 @@ export function documentToScan(document: Raw | null | undefined): { ok: true; dr
         universe: { union, exclude: refsFromDocument(universe?.exclude), deduplicate: universe?.deduplicate !== false },
         must: rules(grouped ? grouped.all : stage.conditions), some: rules(grouped?.any ?? stage.any_conditions),
         atLeast: Number(grouped?.at_least ?? stage.any_at_least ?? 1), none: rules(grouped?.not ?? stage.not_conditions),
+        inside: {
+          size: (inside?.timeframe as CandleSize | undefined) ?? "15minute",
+          rules: inside ? rules(later ? later.all : inside.conditions) : [],
+        },
+        live: screener.live === true,
         rank: { by: by.value, direction: rank?.direction === "asc" ? "asc" : "desc" },
         topN: Number(screener.top_n ?? 1000),
         schedule: schedule ? { every: String(schedule.every ?? "1d"), at: String(schedule.at ?? "") } : null,
@@ -418,7 +541,7 @@ function valueIssue(value: Value, features: Features): string | null {
 }
 
 export const SETTING_LABELS: Record<string, string> = {
-  period: "Days", over: "Over", smooth: "Smoothing", fast: "Fast", slow: "Slow", signal: "Signal", num_std: "Deviations", multiplier: "Multiplier",
+  period: "Days", minutes: "Minutes", over: "Over", smooth: "Smoothing", fast: "Fast", slow: "Slow", signal: "Signal", num_std: "Deviations", multiplier: "Multiplier",
 };
 export const MAX_SPAN = 60;
 
@@ -426,15 +549,28 @@ export function ruleIssue(item: ScanRule, features: Features): string | null {
   const problem = valueIssue(item.left, features) ?? valueIssue(item.right, features);
   if (problem) return problem;
   if (item.times != null && !(Number.isFinite(item.times) && item.times > 0)) return "Enter a multiplier above 0.";
-  if (item.span.kind !== "now" && !(Number.isInteger(item.span.bars) && item.span.bars >= 1 && item.span.bars <= MAX_SPAN)) return `Use 1 to ${MAX_SPAN} days.`;
+  if (item.span.kind !== "now" && !(Number.isInteger(item.span.bars) && item.span.bars >= 1 && item.span.bars <= MAX_SPAN)) return `Use 1 to ${MAX_SPAN}.`;
   return null;
 }
+
+const readsOption = (rule: ScanRule) =>
+  [rule.left, rule.right].every((value) => value.kind === "number" || (value.kind === "field" && value.name.startsWith("option.")));
 
 export function scanIssues(draft: ScanDraft, features: Features): string[] {
   const issues: string[] = [];
   if (!draft.instruments.length) issues.push(...universeDraftIssues(draft.universe));
-  const rules = [...draft.must, ...draft.some, ...draft.none];
-  if (!draft.must.length && !draft.some.length) issues.push("Add at least one rule a stock must meet.");
+  const rules = [...draft.must, ...draft.some, ...draft.none, ...draft.inside.rules];
+  const options = isOptionScan(draft);
+  if (options && draft.universe.union.length > 1) issues.push("Check option contracts in a scan of their own.");
+  if (options !== rules.some((item) => usesField(item, "option.")) && rules.length) {
+    issues.push(options ? "Rules for stocks do not work on option contracts. Remove them." : "Option rules need the option list. Remove them or change the list.");
+  } else if (options && (draft.inside.rules.length || rules.some((item) => !readsOption(item)))) {
+    issues.push("Rules for stocks do not work on option contracts. Remove them.");
+  }
+  if (rules.length && options !== (draft.rank.by.kind === "field" && draft.rank.by.name.startsWith("option."))) {
+    issues.push(options ? "Rank option contracts by an option value." : "Rank stocks by a stock value.");
+  }
+  if (!draft.must.length && !draft.some.length) issues.push(`Add at least one rule a ${options ? "contract" : "stock"} must meet.`);
   if (rules.some((item) => ruleIssue(item, features))) issues.push("Finish the marked rule.");
   if (draft.some.length && !(draft.atLeast >= 1 && draft.atLeast <= draft.some.length)) issues.push(`Choose 1 to ${draft.some.length} for the optional rules.`);
   if (!(Number.isInteger(draft.topN) && draft.topN >= 1 && draft.topN <= 1000)) issues.push("Keep between 1 and 1000 stocks.");
@@ -445,6 +581,8 @@ export function scanIssues(draft: ScanDraft, features: Features): string[] {
 /** "NIFTY 500: 20-day breakout", from the first rules, until the person names it. */
 export function suggestedScanName(draft: ScanDraft, features: Features): string {
   const where = draft.universe.union.map((ref) => ref.name).filter(Boolean).join(", ") || (draft.instruments.length ? `${draft.instruments.length} stocks` : "");
-  const what = [...draft.must, ...draft.some].slice(0, 2).map((item) => ruleText(item, features)).join(", ");
+  const daily = [...draft.must, ...draft.some].map((item) => ruleText(item, features));
+  const inside = draft.inside.rules.map((item) => ruleText(item, features, "inside"));
+  const what = [...inside, ...daily].slice(0, 2).join(", ");
   return [where, what].filter(Boolean).join(": ").slice(0, 120);
 }

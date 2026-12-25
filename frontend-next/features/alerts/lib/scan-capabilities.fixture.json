@@ -1,4 +1,15 @@
 {
+ "event_fields": {
+  "event.days_to_dividend": {
+   "unit": "days"
+  },
+  "event.days_to_results": {
+   "unit": "days"
+  },
+  "event.days_to_split_or_bonus": {
+   "unit": "days"
+  }
+ },
  "features": {
   "above_low": {
    "daily_only": false,
@@ -10,6 +21,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "distance above the {size} low",
    "listed": true,
    "output_labels": {},
@@ -39,6 +51,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "ADX {n}",
    "listed": true,
    "output_labels": {},
@@ -68,6 +81,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "ATR {n}",
    "listed": true,
    "output_labels": {},
@@ -97,6 +111,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "ATR {n} as % of price",
    "listed": true,
    "output_labels": {},
@@ -125,6 +140,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "change of the SMA {n} over {over}",
    "listed": true,
    "output_labels": {},
@@ -157,6 +173,7 @@
     "close",
     "volume"
    ],
+   "intraday_only": false,
    "label": "{size} average turnover",
    "listed": true,
    "output_labels": {},
@@ -185,6 +202,7 @@
     "high",
     "close"
    ],
+   "intraday_only": false,
    "label": "distance below the {size} high",
    "listed": true,
    "output_labels": {},
@@ -213,6 +231,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "Bollinger {n}/{num_std}",
    "listed": true,
    "output_labels": {
@@ -251,6 +270,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "Bollinger {n}/{num_std} width",
    "listed": true,
    "output_labels": {},
@@ -282,6 +302,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "change over {period}",
    "listed": true,
    "output_labels": {},
@@ -309,6 +330,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "close within the candle's range",
    "listed": true,
    "output_labels": {},
@@ -322,6 +344,55 @@
    "title": "Close within the day's range",
    "unit": "percent"
   },
+  "delivery": {
+   "daily_only": false,
+   "defaults": {},
+   "group": "Volume",
+   "inputs": [
+    "volume"
+   ],
+   "intraday_only": false,
+   "label": "delivery % of the day before",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {},
+   "scan_only": true,
+   "states": {},
+   "title": "Delivery % of the day before",
+   "unit": "percent"
+  },
+  "delivery_average": {
+   "daily_only": false,
+   "defaults": {
+    "period": 20
+   },
+   "group": "Volume",
+   "inputs": [
+    "volume"
+   ],
+   "intraday_only": false,
+   "label": "average delivery % of the {period} before",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "period": {
+     "max": 60,
+     "min": 2
+    }
+   },
+   "scan_only": true,
+   "states": {},
+   "title": "Average delivery %",
+   "unit": "percent"
+  },
   "doji": {
    "daily_only": false,
    "defaults": {},
@@ -332,6 +403,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "doji",
    "listed": true,
    "output_labels": {},
@@ -354,6 +426,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "EMA {n}",
    "listed": true,
    "output_labels": {},
@@ -380,6 +453,7 @@
     "open",
     "close"
    ],
+   "intraday_only": false,
    "label": "engulfing candle",
    "listed": true,
    "output_labels": {},
@@ -404,6 +478,7 @@
     "open",
     "close"
    ],
+   "intraday_only": false,
    "label": "opening gap",
    "listed": true,
    "output_labels": {},
@@ -427,6 +502,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "hammer",
    "listed": true,
    "output_labels": {},
@@ -452,6 +528,7 @@
    "inputs": [
     "high"
    ],
+   "intraday_only": false,
    "label": "previous {size} high",
    "listed": true,
    "output_labels": {},
@@ -478,6 +555,7 @@
     "high",
     "low"
    ],
+   "intraday_only": false,
    "label": "inside bar",
    "listed": true,
    "output_labels": {},
@@ -502,6 +580,7 @@
    "inputs": [
     "low"
    ],
+   "intraday_only": false,
    "label": "previous {size} low",
    "listed": true,
    "output_labels": {},
@@ -531,6 +610,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "MACD {fast}/{slow}/{signal}",
    "listed": true,
    "output_labels": {
@@ -574,6 +654,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "\u2212DI {n}",
    "listed": true,
    "output_labels": {},
@@ -602,6 +683,7 @@
     "high",
     "low"
    ],
+   "intraday_only": false,
    "label": "narrow range {n}",
    "listed": true,
    "output_labels": {},
@@ -632,6 +714,7 @@
     "close",
     "volume"
    ],
+   "intraday_only": false,
    "label": "OBV change over {period}",
    "listed": true,
    "output_labels": {},
@@ -650,6 +733,62 @@
    "title": "Buying against selling volume (OBV)",
    "unit": "percent"
   },
+  "opening_high": {
+   "daily_only": false,
+   "defaults": {
+    "minutes": 15
+   },
+   "group": "Breakout",
+   "inputs": [
+    "high"
+   ],
+   "intraday_only": true,
+   "label": "high of the first {minutes} minutes",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "minutes": {
+     "max": 120,
+     "min": 5
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "High of the first minutes",
+   "unit": "price"
+  },
+  "opening_low": {
+   "daily_only": false,
+   "defaults": {
+    "minutes": 15
+   },
+   "group": "Breakout",
+   "inputs": [
+    "low"
+   ],
+   "intraday_only": true,
+   "label": "low of the first {minutes} minutes",
+   "listed": true,
+   "output_labels": {},
+   "output_states": {},
+   "outputs": [
+    "value"
+   ],
+   "params": {
+    "minutes": {
+     "max": 120,
+     "min": 5
+    }
+   },
+   "scan_only": false,
+   "states": {},
+   "title": "Low of the first minutes",
+   "unit": "price"
+  },
   "plus_di": {
    "daily_only": false,
    "defaults": {
@@ -661,6 +800,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "+DI {n}",
    "listed": true,
    "output_labels": {},
@@ -688,6 +828,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "RSI {n}",
    "listed": true,
    "output_labels": {},
@@ -718,6 +859,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "RSI {n} divergence over {over}",
    "listed": true,
    "output_labels": {},
@@ -750,6 +892,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "SMA {n}",
    "listed": true,
    "output_labels": {},
@@ -779,6 +922,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "squeeze {n}",
    "listed": true,
    "output_labels": {},
@@ -811,6 +955,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "Stochastic {n}/{smooth}",
    "listed": true,
    "output_labels": {
@@ -846,6 +991,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "strength rank over {period}",
    "listed": true,
    "output_labels": {},
@@ -874,6 +1020,7 @@
     "high",
     "low"
    ],
+   "intraday_only": false,
    "label": "price structure over {period}",
    "listed": true,
    "output_labels": {},
@@ -907,6 +1054,7 @@
     "low",
     "close"
    ],
+   "intraday_only": false,
    "label": "Supertrend {n}/{multiplier}",
    "listed": true,
    "output_labels": {
@@ -947,6 +1095,7 @@
    "inputs": [
     "volume"
    ],
+   "intraday_only": false,
    "label": "volume ratio {n}",
    "listed": false,
    "output_labels": {},
@@ -976,6 +1125,7 @@
    "inputs": [
     "volume"
    ],
+   "intraday_only": false,
    "label": "{size} average volume",
    "listed": true,
    "output_labels": {},
@@ -1003,6 +1153,7 @@
    "inputs": [
     "volume"
    ],
+   "intraday_only": false,
    "label": "volume against its previous {size} average",
    "listed": true,
    "output_labels": {},
@@ -1030,6 +1181,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "return minus NIFTY 50 over {period}",
    "listed": true,
    "output_labels": {},
@@ -1057,6 +1209,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "return minus its sector's average over {period}",
    "listed": true,
    "output_labels": {},
@@ -1087,6 +1240,7 @@
     "close",
     "volume"
    ],
+   "intraday_only": false,
    "label": "{size} VWAP",
    "listed": true,
    "output_labels": {},
@@ -1115,6 +1269,7 @@
     "close",
     "volume"
    ],
+   "intraday_only": false,
    "label": "VWAP",
    "listed": false,
    "output_labels": {},
@@ -1135,6 +1290,7 @@
    "inputs": [
     "high"
    ],
+   "intraday_only": false,
    "label": "last week's high",
    "listed": true,
    "output_labels": {},
@@ -1155,6 +1311,7 @@
    "inputs": [
     "low"
    ],
+   "intraday_only": false,
    "label": "last week's low",
    "listed": true,
    "output_labels": {},
@@ -1175,6 +1332,7 @@
    "inputs": [
     "close"
    ],
+   "intraday_only": false,
    "label": "WMA {n}",
    "listed": true,
    "output_labels": {},
@@ -1212,6 +1370,7 @@
   "weekly_change_pct"
  ],
  "fundamentals_fields": [
+  "fundamentals.debt_to_equity",
   "fundamentals.dii_holding_change_1y_pct",
   "fundamentals.dii_holding_pct",
   "fundamentals.dividend_yield_pct",
@@ -1253,12 +1412,60 @@
   "rises_pct": "pct",
   "within": "range"
  },
+ "option_fields": {
+  "option.atm_iv": {
+   "chain": true,
+   "unit": "percent"
+  },
+  "option.from_spot_pct": {
+   "unit": "percent"
+  },
+  "option.iv": {
+   "unit": "percent"
+  },
+  "option.iv_change": {
+   "unit": "points"
+  },
+  "option.iv_rank": {
+   "chain": true,
+   "unit": "percent"
+  },
+  "option.oi": {
+   "unit": "quantity"
+  },
+  "option.oi_change_pct": {
+   "unit": "percent"
+  },
+  "option.pcr": {
+   "chain": true,
+   "unit": "ratio"
+  },
+  "option.premium": {
+   "unit": "price"
+  },
+  "option.premium_change_pct": {
+   "unit": "percent"
+  },
+  "option.spread_pct": {
+   "unit": "percent"
+  },
+  "option.straddle_pct": {
+   "chain": true,
+   "unit": "percent"
+  }
+ },
+ "scan_timeframes": {
+  "15minute": "15 min",
+  "5minute": "5 min",
+  "60minute": "1 hour"
+ },
  "universe_index_source_lists": [
   "Nifty50",
   "Nifty500",
   "NiftyBank",
   "F&O stocks",
-  "My holdings"
+  "My holdings",
+  "NIFTY options near the money"
  ],
  "universe_ref_kinds": [
   "universe",

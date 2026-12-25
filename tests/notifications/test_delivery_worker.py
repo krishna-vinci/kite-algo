@@ -961,7 +961,8 @@ def test_make_resolver_builds_send_context_and_merges_secret_env(session_factory
     context = resolver(rows["primary"].id)
 
     assert loaded == [event.subscription_id]
-    assert set(context) == {"provider", "destination", "subject", "body", "expires_at"}
+    assert set(context) == {
+        "provider", "destination", "subject", "body", "expires_at", "urgent", "preferences", "fired_at"}
     assert context["provider"] == "telegram"
     assert context["destination"] == {"chat_id": "4242", "token_env": "ALERTS_RESOLVER_TOKEN_ENV"}
     assert context["subject"] == "[Alert] reliance-breakout:breakout: NSE:RELIANCE"
@@ -1356,10 +1357,10 @@ def test_screener_run_sends_one_grouped_message_per_channel(session_factory):
     assert summary["delivered"] == 2
     assert sorted(call["destination"]["chat_id"] for call in adapter.calls) == ["one", "two"]
     call = adapter.calls[0]
-    assert call["subject"] == "[Screener] scr: 40 instruments (entry)"
-    assert "changes: 40 instruments" in call["body"]
-    assert "entered:\n- NSE:S01 rank 1 close=100.00\n" in call["body"]
-    assert "NSE:S30" in call["body"] and "NSE:S31" not in call["body"]
+    assert call["subject"] == "[Scan] scr: 40 changes"
+    assert "scr: 40 changes" in call["body"]
+    assert "Joined the list:\n- S01 100.00, place 1\n" in call["body"]
+    assert "- S30 " in call["body"] and "- S31 " not in call["body"]
     assert "... and 10 more" in call["body"]
     assert f"event_id: {group.id}" in call["body"]
     assert len(call["body"]) <= 3800

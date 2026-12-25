@@ -400,6 +400,7 @@ def capabilities_payload(session_factory: Any = None) -> dict:
             },
             "scan_only": bool(spec.get("scan_only")),
             "daily_only": bool(spec.get("daily_only")),
+            "intraday_only": bool(spec.get("intraday_only")),
             "listed": bool(spec.get("listed", True)),
         }
         for name, spec in sorted(wf_registry.FEATURE_FUNCTIONS.items())
@@ -418,6 +419,11 @@ def capabilities_payload(session_factory: Any = None) -> dict:
         "operators": {name: spec.get("kind") for name, spec in sorted(wf_registry.OPERATORS.items())},
         "fields": sorted(wf_registry.FIELDS),
         "fundamentals_fields": sorted(wf_registry.FUNDAMENTALS_FIELDS),
+        # Option contracts, read from the recorded five-minute samples.
+        "event_fields": {name: dict(spec) for name, spec in wf_registry.EVENT_FIELDS.items()},
+        "option_fields": {name: dict(spec) for name, spec in wf_registry.OPTION_FIELDS.items()},
+        # Candles within the day that a scan can check after its daily rules.
+        "scan_timeframes": dict(wf_registry.SCAN_TIMEFRAMES),
         "fundamentals_source": {
             "table": "public.fundamentals_features",
             "description": (

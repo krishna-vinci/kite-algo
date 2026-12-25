@@ -179,6 +179,7 @@ def test_every_route_requires_app_authentication(session_factory, monkeypatch):
         ("POST", f"{BASE}/workflows/wf/archive", None),
         ("POST", f"{BASE}/workflows/wf/pause", None),
         ("POST", f"{BASE}/workflows/wf/resume", None),
+        ("PUT", f"{BASE}/channels/c/preferences", {}),
     ]
     for method, url, body in cases:
         response = client.request(method, url, json=body)
@@ -568,6 +569,32 @@ def test_create_then_activate_then_pause_resume_then_archive(session_factory, mo
     assert client.get(f"{BASE}/workflows/{workflow_id}").status_code == 200
 
 
+def test_an_alert_can_be_snoozed_and_an_edit_keeps_the_snooze(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id = client.post(f"{BASE}/workflows", json={"document": DOCUMENT, "name": "snooze"}).json()["workflow_id"]
+    client.post(f"{BASE}/workflows/{workflow_id}/activate")
+    until = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    def seen():
+        (row,) = client.get(f"{BASE}/workflows").json()["workflows"]
+        one = client.get(f"{BASE}/workflows/{workflow_id}").json()
+        assert row["snoozed_until"] == one.get("workflow", one).get("snoozed_until")
+        return row["lifecycle_state"], row["snoozed_until"]
+
+    for wrong in ("2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"):
+        assert client.post(f"{BASE}/workflows/{workflow_id}/pause", params={"until": wrong}).status_code == 422
+    assert client.post(f"{BASE}/workflows/{workflow_id}/pause", params={"until": until}).status_code == 200
+    assert seen() == ("paused", until)
+    changed = {**DOCUMENT, "alerts": [{**DOCUMENT["alerts"][0], "urgent": True}]}
+    revision = client.patch(
+        f"{BASE}/workflows/{workflow_id}", json={"document": changed, "expected_revision": 1}).json()["revision"]
+    kept = client.post(f"{BASE}/workflows/{workflow_id}/activate", params={"revision": revision, "keep_state": True})
+    assert kept.status_code == 200, kept.text
+    assert seen() == ("paused", until)
+    client.post(f"{BASE}/workflows/{workflow_id}/resume")
+    assert client.get(f"{BASE}/workflows").json()["workflows"][0]["snoozed_until"] is None
+
+
 def test_pause_returns_the_revision_with_expiring_sessions(monkeypatch):
     """Pause/resume must work when the session expires attributes on commit.
 
@@ -743,6 +770,20 @@ def test_channels_never_expose_a_secret_value(session_factory, monkeypatch):
     assert channel["secret_env"] == "NTFY_PRIMARY_URL"
     assert "NTFY_URL_VALUE" not in listed.__str__()
     assert "secret VALUE is never" in listed["note"]
+
+
+def test_when_a_destination_may_be_messaged(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    channel = client.post(
+        f"{BASE}/channels", json={"name": "phone", "provider": "ntfy", "destination": {"topic": "t"}}).json()["channel"]
+    url = f"{BASE}/channels/{channel['channel_id']}/preferences"
+    chosen = {"quiet_from": "22:00", "quiet_to": "07:00", "daily_at": None, "strategy": "off"}
+    assert client.put(url, json=chosen).json()["channel"]["destination"] == {
+        "topic": "t", "preferences": {"quiet_from": "22:00", "quiet_to": "07:00"}}
+    refused = client.put(url, json={"quiet_from": "22:00"})
+    assert (refused.status_code, refused.json()["detail"]) == (422, "Quiet hours need both a start and an end.")
+    assert client.put(f"{BASE}/channels/none/preferences", json=chosen).status_code == 404
+    assert client.put(url, json={}).json()["channel"]["destination"] == {"topic": "t"}
 
 
 def test_channel_requires_a_supported_provider(session_factory, monkeypatch):

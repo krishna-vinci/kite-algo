@@ -22,7 +22,7 @@ import type { AlertDraft, Condition } from "@/features/alerts/lib/authoring";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import {
   expiryLabel, findPosition, formatAmount, newWatchRule, watchRuleKind, watchUnit,
-  type DistanceUnit, type OptionChain, type WatchablePosition, type WatchLeg, type WatchRuleKind, type WatchSpec,
+  OPTION_MEASURES, type DistanceUnit, type OptionChain, type OptionMeasure, type WatchablePosition, type WatchLeg, type WatchRuleKind, type WatchSpec,
 } from "@/features/alerts/lib/watch";
 import { cn } from "@/lib/utils";
 
@@ -42,14 +42,14 @@ export function useWatchablePositions(scope: string | null, enabled: boolean) {
 // options together
 // ---------------------------------------------------------------------------
 
-type Shape = "straddle" | "strangle" | "custom";
+type Shape = "straddle" | "strangle" | "custom" | "number";
 
 export function OptionsPicker({
   scope, watch, onChange,
 }: Readonly<{ scope: string | null; watch: WatchSpec | null; onChange: (next: WatchSpec | null) => void }>) {
   // A saved combination opens as its list of contracts, which is what it is.
   const [shape, setShape] = useState<Shape>(
-    watch?.kind === "atm" ? watch.shape : watch?.kind === "legs" ? "custom" : "straddle");
+    watch?.kind === "atm" ? watch.shape : watch?.kind === "legs" ? "custom" : watch?.kind === "option" ? "number" : "straddle");
   const [follow, setFollow] = useState(watch?.kind === "atm");
   const [underlying, setUnderlying] = useState(watch?.kind === "atm" ? watch.underlying : "NIFTY");
   const [expiry, setExpiry] = useState(watch?.kind === "atm" ? watch.expiry : "");
@@ -62,10 +62,10 @@ export function OptionsPicker({
   const chainQuery = useQuery({
     queryKey: ["alerts", "option-chain", scope, name],
     queryFn: () => fetchOptionChain(name, scope),
-    enabled: !custom && name.length >= 2, staleTime: 10 * 60_000,
+    enabled: !custom && shape !== "number" && name.length >= 2, staleTime: 10 * 60_000,
   });
   const chain = chainQuery.data;
-  const { quote } = useMarketQuote(custom ? null : chain?.spot ?? null);
+  const { quote } = useMarketQuote(custom || shape === "number" ? null : chain?.spot ?? null);
   const day = chain?.expiries.find((item) => item.expiry === expiry) ?? chain?.expiries[0];
   const spot = quote?.last_price ?? null;
   const nearest = day && spot !== null
@@ -78,7 +78,7 @@ export function OptionsPicker({
     width: number; chain: OptionChain | undefined;
   }>) => {
     const now = { shape, follow, name, expiry, call, put, width, chain, ...next };
-    if (now.shape === "custom") return;
+    if (now.shape === "custom" || now.shape === "number") return;
     if (now.follow) {
       return onChange(now.name.length < 2 ? null : {
         kind: "atm", underlying: now.name, shape: now.shape, width: now.shape === "strangle" ? now.width : 0,
@@ -119,15 +119,17 @@ export function OptionsPicker({
           { value: "straddle", label: "Straddle" },
           { value: "strangle", label: "Strangle" },
           { value: "custom", label: "Choose contracts" },
+          { value: "number", label: "IV and open interest" },
         ]}
         onChange={(next) => {
           setShape(next as Shape);
           if (next === "custom") onChange(watch?.kind === "legs" ? watch : null);
+          else if (next === "number") onChange(null);
           else publish({ shape: next as Shape });
         }}
       />
 
-      {custom ? (
+      {shape === "number" ? <ChainNumberPicker scope={scope} watch={watch} onChange={onChange} /> : custom ? (
         <LegsEditor legs={watch?.kind === "legs" ? watch.legs : []} onChange={onChange} />
       ) : (
         <>
@@ -208,6 +210,84 @@ export function OptionsPicker({
         </>
       )}
     </div>
+  );
+}
+
+/** One number of the NIFTY chain recorded every five minutes. */
+function ChainNumberPicker({
+  scope, watch, onChange,
+}: Readonly<{ scope: string | null; watch: WatchSpec | null; onChange: (next: WatchSpec | null) => void }>) {
+  const saved = watch?.kind === "option" ? watch : null;
+  const [measure, setMeasure] = useState<OptionMeasure | "">(saved?.measure ?? "");
+  const [contract, setContract] = useState(saved?.instrument ?? "");
+  const single = measure !== "" && OPTION_MEASURES[measure].contract;
+  const chainQuery = useQuery({
+    queryKey: ["alerts", "option-chain", scope, "NIFTY"], queryFn: () => fetchOptionChain("NIFTY", scope),
+    enabled: single, staleTime: 10 * 60_000,
+  });
+  const { quote } = useMarketQuote(single ? chainQuery.data?.spot ?? null : null);
+  const nearest = chainQuery.data?.expiries[0];
+  const spot = quote?.last_price ?? null;
+  // Only strikes next to the price are recorded, so the closest come first.
+  const strikes = [...(nearest?.strikes ?? [])]
+    .sort((a, b) => (spot === null ? a.strike - b.strike : Math.abs(a.strike - spot) - Math.abs(b.strike - spot)))
+    .slice(0, spot === null ? undefined : 11).sort((a, b) => a.strike - b.strike);
+  const contracts = strikes.flatMap((item) => (["CE", "PE"] as const).map((side) => ({
+    key: item[side], label: `${item.strike.toLocaleString("en-IN")} ${side === "CE" ? "call" : "put"}`,
+  })));
+
+  const publish = (next: OptionMeasure | "", key: string) => {
+    if (next === "") return onChange(null);
+    if (!OPTION_MEASURES[next].contract) return onChange({ kind: "option", measure: next, label: "NIFTY options" });
+    const chosen = contracts.find((item) => item.key === key);
+    onChange(!key ? null : {
+      kind: "option", measure: next, instrument: key,
+      label: chosen && nearest ? `NIFTY ${chosen.label} ${expiryLabel(nearest.expiry)}` : saved?.label ?? symbolOf(key),
+    });
+  };
+
+  return (
+    <>
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex flex-col gap-1 text-sm">
+          <span className="text-xs text-muted-foreground">NIFTY option number</span>
+          <select
+            aria-label="NIFTY option number" className={SELECT_CLASS} value={measure}
+            onChange={({ target }) => { const next = target.value as OptionMeasure | ""; setMeasure(next); publish(next, contract); }}
+          >
+            <option value="">Choose</option>
+            {([["Whole chain", false], ["One contract", true]] as const).map(([title, one]) => (
+              <optgroup key={title} label={title}>
+                {Object.entries(OPTION_MEASURES).filter(([, item]) => item.contract === one)
+                  .map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+        {single ? (
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="text-xs text-muted-foreground">Contract{nearest ? `, expiry ${expiryLabel(nearest.expiry)}` : ""}</span>
+            <select
+              aria-label="Contract" className={SELECT_CLASS} value={contract}
+              onChange={({ target }) => { setContract(target.value); publish(measure, target.value); }}
+            >
+              <option value="">Choose</option>
+              {contract && !contracts.some((item) => item.key === contract) ? <option value={contract}>{saved?.label ?? symbolOf(contract)}</option> : null}
+              {contracts.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
+            </select>
+          </label>
+        ) : null}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Recorded every 5 minutes for the nearest NIFTY expiry, 5 strikes each side of the price, so it can fire up to about 5 minutes late.
+        {measure === "iv_rank" ? " IV rank starts working after 60 recorded trading days." : ""}
+        {single ? " Nothing is checked while the contract is more than 5 strikes away. The alert ends at expiry." : ""}
+      </p>
+      {single && chainQuery.isLoading ? <p className="text-xs text-muted-foreground">Loading contracts</p> : null}
+      {single && chainQuery.error ? (
+        <p role="alert" className="text-xs text-destructive">{alertsErrorMessage(chainQuery.error, "Contracts could not be loaded.")}</p>
+      ) : null}
+    </>
   );
 }
 
@@ -340,7 +420,7 @@ export function WatchRuleFields({
   if (!watch || !first) {
     return (
       <p className="text-sm text-muted-foreground">
-        {draft.targeting === "position" ? "Choose a position first." : "Choose the contracts first."}
+        {draft.targeting === "position" ? "Choose a position first." : "Choose the options first."}
       </p>
     );
   }
@@ -356,7 +436,7 @@ export function WatchRuleFields({
   const setSpec = (next: Partial<WatchSpec>, condition?: Condition) =>
     onChange({ ...draft, watch: { ...watch, ...next } as WatchSpec, ...(condition ? { conditions: [condition] } : {}) });
 
-  const options: Array<{ value: string; label: string }> = [
+  const options: Array<{ value: string; label: string }> = watch.kind === "option" ? [] : [
     { value: "level", label: onPosition ? "Profit or loss" : "Premium" },
     ...(watch.kind === "legs" ? [{ value: "day", label: "% today" }] : []),
     ...(watch.kind === "position"
@@ -367,7 +447,7 @@ export function WatchRuleFields({
     ...(onPosition ? [] : [{ value: "rise", label: "Rises from its low" }]),
   ];
   // A saved rule whose exit is no longer listed still shows what it is.
-  if (!options.some((option) => option.value === chosen)) options.push({ value: chosen, label: "Near the saved exit" });
+  if (watch.kind !== "option" && !options.some((option) => option.value === chosen)) options.push({ value: chosen, label: "Near the saved exit" });
 
   const switchTo = (next: string) => {
     if (next === chosen) return;
@@ -388,7 +468,7 @@ export function WatchRuleFields({
   const percent = first.left.kind === "field" && first.left.name.endsWith("_pct");
   const exit = watch.kind === "run" ? position?.rules.find((rule) => rule.key === watch.rule) : undefined;
   const known = watch.kind === "position" && watch.measure !== "pnl" ? position?.[watch.measure] : null;
-  const amount = (label: string, shown: DistanceUnit) => (
+  const amount = (label: string, shown: DistanceUnit | "ratio") => (
     <NumberInput
       label={label} value={value} onChange={setValue}
       prefix={shown === "rupees" ? "₹" : undefined}
@@ -398,7 +478,7 @@ export function WatchRuleFields({
 
   return (
     <div className="flex flex-col gap-4">
-      <Choices label="Kind of rule" value={chosen} options={options} onChange={switchTo} />
+      {options.length ? <Choices label="Kind of rule" value={chosen} options={options} onChange={switchTo} /> : null}
 
       {kind === "level" || kind === "day" ? (
         <div className="flex flex-wrap items-center gap-3">
@@ -469,7 +549,7 @@ export function WatchRuleFields({
         {kind === "day" ? "Compares the combined premium with the same contracts at the previous close." : ""}
         {kind === "fall" || kind === "rise"
           ? `The ${kind === "fall" ? "high" : "low"} is counted from when the alert is switched on.` : ""}
-        {kind === "level" && !onPosition ? "Premium is per share. Multiply it by the lot size for rupees." : ""}
+        {kind === "level" && !onPosition && watch.kind !== "option" ? "Premium is per share. Multiply it by the lot size for rupees." : ""}
       </p>
     </div>
   );

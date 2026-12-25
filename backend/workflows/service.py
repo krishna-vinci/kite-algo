@@ -593,6 +593,7 @@ class EvaluationService:
             "expires_at": alert.expires_at,
             "channels": list(alert.channels),
             "message": alert.message,
+            **({"urgent": True} if alert.urgent else {}),
         }
 
     @staticmethod
@@ -1113,9 +1114,10 @@ class EvaluationService:
                 # been silent WITHOUT waiting for another tick to arrive.
                 new_state["last_tick_received_at"] = obs.received_at.isoformat()
                 new_state["last_tick_ts"] = obs.ts.isoformat()
-                if document.watch is not None:
-                    # There is no market quote for it, so the pages show this.
-                    new_state["last_value"] = obs.ltp
+            if stage.clock == "ltp" and document.watch is not None:
+                # There is no market quote for it, so the pages show this.
+                new_state["last_value"] = obs.ltp
+                new_state["last_tick_ts"] = obs.ts.isoformat()
             if obs.final:
                 prior_bar_state = dict(state)
                 prior_bar_state.pop("last_bar_state", None)
@@ -1658,6 +1660,7 @@ class EvaluationService:
             "crossing_seq": outcome.crossing_seq,
             "universe_revision": universe_revision,
             "message": alert.message,
+            **({"urgent": True} if alert.urgent else {}),
         }
         # Provenance: the aggregate was evaluated against the watermark rather
         # than this bar's own time. Recorded, because the notification is

@@ -43,6 +43,29 @@ QuoteCall = Callable[[list[str]], Awaitable[dict[str, Any]]]
 
 QUOTE_MIN_INTERVAL_SECONDS = 3.0
 QUOTE_MAX_KEYS = 500
+#: The standalone alerts worker is another process with the same Kite key. Before each quote
+#: a process takes this short Redis key, so two never land in one second: the second would
+#: be refused and stop every quote, protection's included, for ten seconds.
+QUOTE_TURN_KEY = "kite:quote:turn"
+QUOTE_TURN_SECONDS = 1.1
+
+
+async def take_quote_turn() -> None:
+    """Wait out a quote the other process just sent. Never fails and never waits longer
+    than one turn: without Redis the request goes ahead as before."""
+    from backend.broker_api.core.redis_events import get_redis
+
+    give_up = time.monotonic() + QUOTE_TURN_SECONDS + 0.1
+    try:
+        redis = get_redis()
+        while time.monotonic() < give_up:
+            if await asyncio.wait_for(
+                redis.set(QUOTE_TURN_KEY, "1", nx=True, px=int(QUOTE_TURN_SECONDS * 1000)), timeout=0.1
+            ):
+                return
+            await asyncio.sleep(0.05)
+    except Exception:  # noqa: BLE001 - a courtesy between processes, never a reason to stop
+        logger.debug("quote turn unavailable", exc_info=True)
 
 
 class QuoteBatcher:
@@ -54,7 +77,11 @@ class QuoteBatcher:
     result is fanned back out to each caller.
     """
 
-    def __init__(self, interval: float = QUOTE_MIN_INTERVAL_SECONDS, max_keys: int = QUOTE_MAX_KEYS) -> None:
+    def __init__(
+        self, interval: float = QUOTE_MIN_INTERVAL_SECONDS, max_keys: int = QUOTE_MAX_KEYS,
+        turn: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self._turn = turn
         self._interval = interval
         self._max_keys = max_keys
         self._waiters: list[tuple[list[str], asyncio.Future, QuoteCall, Any]] = []
@@ -83,6 +110,8 @@ class QuoteBatcher:
             wait = max(self._last_call + self._interval, self._blocked_until) - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
+            if self._turn is not None:
+                await self._turn()
             batch: list[tuple[list[str], asyncio.Future]] = []
             unique: dict[str, None] = {}
             batch_call = None
@@ -118,7 +147,7 @@ class QuoteBatcher:
                     future.set_result({k: result[k] for k in keys if k in result})
 
 
-_BATCHER = QuoteBatcher()
+_BATCHER = QuoteBatcher(turn=take_quote_turn)
 
 
 class _DayBaselines:

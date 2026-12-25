@@ -984,3 +984,52 @@ def test_a_scan_that_cannot_run_says_why(session_factory, monkeypatch):
         {"left": {"field": "fundamentals.pe_ratio"}, "op": "lt", "right": {"value": 20}}]}}]}
     response = client.post(f"{BASE}/screeners/past-results", json={"document": company})
     assert response.status_code == 422 and "looking ahead" in response.text
+
+
+# ---------------------------------------------------------------------------
+# slow scans: a request answers early and the page asks again
+# ---------------------------------------------------------------------------
+
+
+def test_a_slow_scan_answers_early_and_is_collected_later(session_factory, monkeypatch):
+    import threading
+
+    from backend.screeners import scan_lane
+    from backend.screeners.runner import ScreenerPipeline
+    from backend.screeners.scheduler import ScreenerScheduler
+
+    workflow, _revision = _seed_workflow(session_factory, SCREENER_DOCUMENT)
+    release = threading.Event()
+
+    def slow(self, document, members, **kwargs):
+        release.wait(10)
+        return {"status": "complete", "coverage": {"expected": 2}, "data_freshness": {}, "members": []}
+
+    runs = []
+
+    def manual(self, workflow, revision, *, idempotency_key=None, now=None):
+        runs.append(idempotency_key)
+        return SimpleNamespace(id="run-1", status="complete")
+
+    monkeypatch.setattr(ScreenerPipeline, "evaluate", slow)
+    monkeypatch.setattr(ScreenerScheduler, "execute_manual", manual)
+    monkeypatch.setattr(scan_lane, "ANSWER_SECONDS", 0.05)
+    with _app(session_factory, monkeypatch) as client:
+        first = client.post(f"{BASE}/screeners/preview", json={"document": SCREENER_DOCUMENT}).json()
+        again = client.get(f"{BASE}/screeners/trials/{first['trial_id']}").json()
+        assert again == first and "members" not in first
+
+        # A run behind it waits, and asking again with its key does not add a second one.
+        path = f"{BASE}/screeners/{workflow.id}/runs?idempotency_key=k"
+        assert [client.post(path).json()["status"] for _ in range(2)] == ["waiting", "waiting"]
+        # Other requests are served meanwhile, and a full queue says so.
+        assert client.get(f"{BASE}/screeners/{workflow.id}/runs").status_code == 200
+        codes = [client.post(f"{BASE}/screeners/preview", json={"document": SCREENER_DOCUMENT}).status_code for _ in range(3)]
+        assert codes == [200, 200, 429]
+
+        release.set()
+        monkeypatch.setattr(scan_lane, "ANSWER_SECONDS", 5)
+        assert client.get(f"{BASE}/screeners/trials/{first['trial_id']}").json()["status"] == "complete"
+        assert client.post(path).json() == {"ok": True, "run_id": "run-1", "status": "complete"}
+        assert runs == ["k"]
+        assert client.get(f"{BASE}/screeners/trials/{first['trial_id']}").status_code == 404

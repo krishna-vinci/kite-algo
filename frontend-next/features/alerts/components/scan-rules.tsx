@@ -10,13 +10,16 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Input } from "@/components/ui/input";
 import { SELECT_CLASS } from "@/features/alerts/components/rule-fields";
 import {
-  FIELD_LABELS,
   MAX_SPAN,
   OPERATORS,
-  PRICE_FIELDS,
   SETTING_LABELS,
+  SPAN_WORD,
+  usesCompanyDates,
   affixes,
   feature,
+  featuresFor,
+  fieldLabel,
+  fieldsFor,
   makeRule,
   offeredTemplates,
   ruleIssue,
@@ -24,6 +27,7 @@ import {
   statesOf,
   unitOf,
   valueText,
+  type Place,
   type ScanRule,
   type Span,
   type Value,
@@ -49,15 +53,19 @@ function NumberBox({ label, value, onChange, prefix, suffix, className = "w-24",
   );
 }
 
-/** One value: a price, a company result or a calculated one with its settings. */
-export function ValuePicker({ label, value, onChange, capabilities, allowNumber = false, unit = "" }: Readonly<{
-  label: string; value: Value; onChange: (next: Value) => void; capabilities: AlertsCapabilities; allowNumber?: boolean; unit?: string;
+/** One value: a price, a company result, an option number or a calculated one with its settings. */
+export function ValuePicker({ label, value, onChange, capabilities, allowNumber = false, unit = "", place = "day" }: Readonly<{
+  label: string; value: Value; onChange: (next: Value) => void; capabilities: AlertsCapabilities; allowNumber?: boolean; unit?: string; place?: Place;
 }>) {
   const features = capabilities.features;
   const spec = value.kind === "feature" ? features[value.name] : undefined;
   // The right-hand side is a level to compare with, so yes-or-no shapes are not offered there.
+  const usable = featuresFor(place, features);
   const names = Object.keys(features).filter((name) =>
-    (features[name].listed !== false && !(allowNumber && Object.keys(features[name].states ?? {}).length)) || (value.kind === "feature" && value.name === name));
+    (usable.includes(name) && !(allowNumber && Object.keys(features[name].states ?? {}).length)) || (value.kind === "feature" && value.name === name));
+  const fields = fieldsFor(place, capabilities);
+  const chain = (name: string) => Boolean(capabilities.option_fields?.[name]?.chain);
+  const options = (items: string[]) => items.map((name) => <option key={name} value={`f:${name}`}>{fieldLabel(name, place)}</option>);
   const set = (key: string, next: number | string | undefined) => {
     if (value.kind !== "feature") return;
     const params = { ...value.params };
@@ -83,9 +91,13 @@ export function ValuePicker({ label, value, onChange, capabilities, allowNumber 
         }}
       >
         {allowNumber ? <option value="number">a number</option> : null}
-        <optgroup label="Price and volume">
-          {PRICE_FIELDS.filter((name) => capabilities.fields.includes(name)).map((name) => <option key={name} value={`f:${name}`}>{FIELD_LABELS[name]}</option>)}
-        </optgroup>
+        {value.kind === "field" && place !== "day" && !fields.includes(value.name) ? <option value={`f:${value.name}`}>{fieldLabel(value.name, place)}</option> : null}
+        {place === "option" ? (
+          <>
+            <optgroup label="Contract">{options(fields.filter((name) => !chain(name)))}</optgroup>
+            <optgroup label="Whole chain">{options(fields.filter(chain))}</optgroup>
+          </>
+        ) : <optgroup label="Price and volume">{options(fields)}</optgroup>}
         {GROUPS.map((group) => {
           const inside = names.filter((name) => features[name].group === group);
           return inside.length ? (
@@ -94,9 +106,8 @@ export function ValuePicker({ label, value, onChange, capabilities, allowNumber 
             </optgroup>
           ) : null;
         })}
-        <optgroup label="Company results">
-          {capabilities.fundamentals_fields.map((name) => <option key={name} value={`f:${name}`}>{FIELD_LABELS[name] ?? name}</option>)}
-        </optgroup>
+        {place === "day" ? <optgroup label="Company results">{options(capabilities.fundamentals_fields)}</optgroup> : null}
+        {place === "day" && capabilities.event_fields ? <optgroup label="Company dates">{options(Object.keys(capabilities.event_fields))}</optgroup> : null}
       </select>
 
       {value.kind === "number" ? (
@@ -109,17 +120,17 @@ export function ValuePicker({ label, value, onChange, capabilities, allowNumber 
       ) : null}
       {value.kind === "feature" ? Object.entries(spec?.params ?? {}).filter(([key]) => key in value.params && key !== "offset").map(([key, bounds]) => (
         <label key={key} className="flex items-center gap-1 text-xs text-muted-foreground" title={`${bounds.min} to ${bounds.max}`}>
-          {key === "period" && candle ? (candle === "week" ? "Weeks" : "Months") : SETTING_LABELS[key] ?? key}
+          {key === "period" && candle ? (candle === "week" ? "Weeks" : "Months") : key === "period" && place === "inside" ? "Candles" : SETTING_LABELS[key] ?? key}
           <Input
             type="number" inputMode="decimal" step={key === "num_std" || key === "multiplier" ? 0.1 : 1} min={bounds.min} max={bounds.max}
             aria-label={`${label}: ${(SETTING_LABELS[key] ?? key).toLowerCase()}`} className="w-20 px-2 text-foreground max-sm:h-11"
-            list={key === "period" && !candle && bounds.max >= 252 ? "scan-periods" : undefined}
+            list={key === "period" && place === "day" && !candle && bounds.max >= 252 ? "scan-periods" : undefined}
             value={Number.isFinite(value.params[key]) ? value.params[key] : ""}
             onChange={(event) => set(key, event.target.value === "" ? Number.NaN : Number(event.target.value))}
           />
         </label>
       )) : null}
-      {value.kind === "feature" && !spec?.daily_only && !spec?.scan_only ? (
+      {value.kind === "feature" && place === "day" && !spec?.daily_only && !spec?.scan_only ? (
         <select aria-label={`${label}: candle size`} className={SELECT_CLASS} value={candle} onChange={({ target }) => set("candles", target.value || undefined)}>
           <option value="">daily</option>
           <option value="week">weekly</option>
@@ -130,12 +141,14 @@ export function ValuePicker({ label, value, onChange, capabilities, allowNumber 
   );
 }
 
-function RuleRow({ rule, onChange, onRemove, capabilities }: Readonly<{
-  rule: ScanRule; onChange: (next: ScanRule) => void; onRemove: () => void; capabilities: AlertsCapabilities;
+const NEWEST: Record<Place, string> = { day: "at the latest close", inside: "on the latest finished candle", option: "in the latest sample" };
+
+function RuleRow({ rule, onChange, onRemove, capabilities, place }: Readonly<{
+  rule: ScanRule; onChange: (next: ScanRule) => void; onRemove: () => void; capabilities: AlertsCapabilities; place: Place;
 }>) {
   const features = capabilities.features;
   const states = statesOf(rule.left, features);
-  const text = ruleText(rule, features);
+  const text = ruleText(rule, features, place);
   const issue = ruleIssue(rule, features);
   const unit = unitOf(rule.left, features);
 
@@ -153,7 +166,7 @@ function RuleRow({ rule, onChange, onRemove, capabilities }: Readonly<{
     <li className="flex items-start gap-2 py-3" aria-label={text}>
       <div className="flex min-w-0 flex-1 flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <ValuePicker label="Check" value={rule.left} capabilities={capabilities} onChange={setLeft} />
+          <ValuePicker label="Check" place={place} value={rule.left} capabilities={capabilities} onChange={setLeft} />
           {states ? (
             <select
               aria-label="Shape" className={`${SELECT_CLASS} max-w-full`} value={String(rule.right.kind === "number" ? rule.right.value : 1)}
@@ -162,7 +175,7 @@ function RuleRow({ rule, onChange, onRemove, capabilities }: Readonly<{
                 onChange({ ...rule, op: wanted < 0 ? "lte" : "gte", right: { kind: "number", value: wanted } });
               }}
             >
-              {Object.keys(states).sort((a, b) => Number(b) - Number(a)).map((key) => <option key={key} value={key}>{valueText(rule.left, features, states[key])}</option>)}
+              {Object.keys(states).sort((a, b) => Number(b) - Number(a)).map((key) => <option key={key} value={key}>{valueText(rule.left, features, states[key], place)}</option>)}
             </select>
           ) : (
             <>
@@ -171,26 +184,26 @@ function RuleRow({ rule, onChange, onRemove, capabilities }: Readonly<{
               </select>
               {rule.times != null ? <NumberBox label="Multiplier" value={rule.times} suffix="×" className="w-20" onChange={(times) => onChange({ ...rule, times })} /> : null}
               <ValuePicker
-                label="Compare with" allowNumber value={rule.right} unit={unit} capabilities={capabilities}
+                label="Compare with" place={place} allowNumber value={rule.right} unit={unit} capabilities={capabilities}
                 onChange={(right) => onChange({ ...rule, right, times: right.kind === "number" ? null : rule.times })}
               />
             </>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        {usesCompanyDates(rule) ? null : <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <select aria-label="When" className="h-8 rounded-md border bg-background px-2 max-sm:h-11" value={rule.span.kind} onChange={({ target }) => setSpan({ kind: target.value as Span["kind"] })}>
-            <option value="now">at the latest close</option>
-            <option value="within">on any of the last days</option>
-            <option value="every">on every one of the last days</option>
+            <option value="now">{NEWEST[place]}</option>
+            <option value="within">on any of the last {SPAN_WORD[place]}</option>
+            <option value="every">on every one of the last {SPAN_WORD[place]}</option>
           </select>
           {rule.span.kind !== "now" ? (
-            <NumberBox label="Number of days" whole suffix={`days, up to ${MAX_SPAN}`} value={rule.span.bars} className="w-20 px-2 text-foreground" onChange={(bars) => setSpan({ bars })} />
+            <NumberBox label={`Number of ${SPAN_WORD[place]}`} whole suffix={`${SPAN_WORD[place]}, up to ${MAX_SPAN}`} value={rule.span.bars} className="w-20 px-2 text-foreground" onChange={(bars) => setSpan({ bars })} />
           ) : null}
           {!states && rule.right.kind !== "number" && rule.times == null ? (
             <Button type="button" size="xs" variant="ghost" onClick={() => onChange({ ...rule, times: 1.05 })}>Multiply by a number</Button>
           ) : null}
           {rule.times != null ? <Button type="button" size="xs" variant="ghost" onClick={() => onChange({ ...rule, times: null })}>Remove multiplier</Button> : null}
-        </div>
+        </div>}
         {issue ? <p className="text-xs text-warn">{issue}</p> : null}
       </div>
       <Button type="button" variant="ghost" size="icon-sm" className="max-sm:size-11" aria-label={`Remove rule: ${text}`} onClick={onRemove}>
@@ -200,13 +213,13 @@ function RuleRow({ rule, onChange, onRemove, capabilities }: Readonly<{
   );
 }
 
-export function RulePicker({ capabilities, onPick, children }: Readonly<{
-  capabilities: AlertsCapabilities; onPick: (rule: ScanRule) => void; children: string;
+export function RulePicker({ capabilities, onPick, children, place = "day" }: Readonly<{
+  capabilities: AlertsCapabilities; onPick: (rule: ScanRule) => void; children: string; place?: Place;
 }>) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const words = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const found = offeredTemplates(capabilities).filter(({ group, title }) => words.every((word) => `${group} ${title}`.toLowerCase().includes(word)));
+  const found = offeredTemplates(capabilities, place).filter(({ group, title }) => words.every((word) => `${group} ${title}`.toLowerCase().includes(word)));
   const groups = [...new Set(found.map((item) => item.group))];
 
   return (
@@ -248,15 +261,15 @@ export function RulePicker({ capabilities, onPick, children }: Readonly<{
   );
 }
 
-export function RuleList({ label, rules, onChange, capabilities }: Readonly<{
-  label: string; rules: ScanRule[]; onChange: (next: ScanRule[]) => void; capabilities: AlertsCapabilities;
+export function RuleList({ label, rules, onChange, capabilities, place = "day" }: Readonly<{
+  label: string; rules: ScanRule[]; onChange: (next: ScanRule[]) => void; capabilities: AlertsCapabilities; place?: Place;
 }>) {
   if (!rules.length) return null;
   return (
     <ul aria-label={label} className="divide-y border-y">
       {rules.map((rule) => (
         <RuleRow
-          key={rule.id} rule={rule} capabilities={capabilities}
+          key={rule.id} rule={rule} capabilities={capabilities} place={place}
           onChange={(next) => onChange(rules.map((item) => (item.id === rule.id ? next : item)))}
           onRemove={() => onChange(rules.filter((item) => item.id !== rule.id))}
         />

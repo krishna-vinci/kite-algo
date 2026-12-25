@@ -420,6 +420,7 @@ def build_subscription_loader(session_factory: Callable[[], Any]) -> Callable[[s
                     "message": config.get("message"),
                     "expires_at": config.get("expires_at"),
                     "workflow_name": workflow_name,
+                    "urgent": bool(config.get("urgent")),
                 }
         except Exception as exc:
             logger.error(
@@ -997,6 +998,7 @@ async def build_alerts_components(
     from sqlalchemy.orm import sessionmaker
 
     from backend.notifications.repository import SqlAlchemyNotificationRepository
+    from backend.notifications.strategy_news import StrategyNews
     from backend.notifications.worker import DeliveryWorker
     from backend.workflows.external_context import ExternalSignalLoader
     from backend.workflows.fundamentals_context import FundamentalsLoader
@@ -1014,8 +1016,9 @@ async def build_alerts_components(
     )
     from backend.workflows.trading_time import closed_on
     from backend.workflows.watch_sources import (
-        OptionChains, PositionBook, RunSource, formula_for, watched_source,
+        OptionChains, OptionSource, PositionBook, RunSource, formula_for, watched_source,
     )
+    from backend.workflows.option_archive import OptionArchive
 
     if engine is None:
         engine = create_engine(database_url, pool_pre_ping=True)
@@ -1140,10 +1143,13 @@ async def build_alerts_components(
     watched_class = watched_source(source_class)
     option_chains = OptionChains(session_factory, lambda: datetime.now(timezone.utc))
     position_book = PositionBook(session_factory)
+    option_archive = OptionArchive(session_factory)
 
     def watch_source_factory(_instrument_key: str, spec: dict):
         if spec["kind"] == "run":
             return RunSource(spec, position_book, lambda: datetime.now(timezone.utc), str(uuid.uuid4()))
+        if spec["kind"] == "option":
+            return OptionSource(spec, option_archive, lambda: datetime.now(timezone.utc), str(uuid.uuid4()))
         return watched_class(transport, formula_for(spec, option_chains, position_book), **tick_options)
 
     def candle_source_factory(instrument_key: str, timeframe: str) -> RedisCandleSource:
@@ -1258,6 +1264,7 @@ async def build_alerts_components(
     screener_scheduler = None
     try:
         from backend.screeners.candle_warming import build_screener_warmer
+        from backend.screeners.market_reads import build_market_reads
         from backend.screeners.runner import ScreenerPipeline
         from backend.screeners.scheduler import ScreenerScheduler
         from backend.workflows.screener_repository import ScreenerRunRepository
@@ -1277,6 +1284,8 @@ async def build_alerts_components(
         screener_history = PgCandleHistory(engine, CatalogTokenMap(session_factory))
         from backend.strategies.market_session import verified_session_window
 
+        screener_warmer = build_screener_warmer(screener_history, required_bars=screener_window_bars)
+        main_loop = asyncio.get_running_loop()
         screener_scheduler = ScreenerScheduler(
             session_factory=session_factory,
             workflow_repo=workflow_repo,
@@ -1287,9 +1296,9 @@ async def build_alerts_components(
                 # Scheduled runs warm their own universe members, bounded, so a
                 # universe whose daily history was never ingested converges
                 # instead of reporting "unavailable" forever.
-                warmer=build_screener_warmer(
-                    screener_history, required_bars=screener_window_bars
-                ),
+                warmer=screener_warmer,
+                market=build_market_reads(screener_history, screener_warmer, lambda: main_loop),
+                options=option_archive,
             ),
             universe_service=worker.universe_service,
             fundamentals_loader=fundamentals_loader,
@@ -1319,8 +1328,10 @@ async def build_alerts_components(
         resolver = build_delivery_resolver(notification_repo, subscription_loader)
         delivery_worker = DeliveryWorker(notification_repo, resolver=resolver)
         original_run_once = delivery_worker.run_once
+        news = StrategyNews(session_factory, repository=notification_repo)
 
         async def counted_run_once(*args, **kwargs):
+            await news.poll()
             try:
                 summary = await original_run_once(*args, **kwargs)
             except Exception:

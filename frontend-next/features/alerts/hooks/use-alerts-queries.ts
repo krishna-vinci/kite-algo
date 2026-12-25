@@ -49,12 +49,13 @@ import {
   revokeAlertsProducerCredential,
   revokeAlertsToken,
   saveAlertsCanvasLayout,
+  setAlertsChannelPreferences,
   testAlertsChannel,
   triggerAlertsScreenerRun,
   upsertAlertsChannel,
   watchAlertsWorkflowAgain,
 } from "@/features/alerts/api";
-import type { AlertsCanvasNode, AlertsScopeOption } from "@/features/alerts/types";
+import type { ChannelPreferences, AlertsCanvasNode, AlertsScopeOption } from "@/features/alerts/types";
 
 /**
  * The selected scope, held in the URL (`?scope=`) so a page is shareable and a
@@ -229,7 +230,7 @@ export function useAlertsLifecycle(workflowId: string, scope: string | null) {
       onSuccess: invalidate,
     }),
     pause: useMutation({
-      mutationFn: () => pauseAlertsWorkflow(workflowId, scope),
+      mutationFn: (until?: string) => pauseAlertsWorkflow(workflowId, scope, until),
       onSuccess: invalidate,
     }),
     resume: useMutation({
@@ -422,6 +423,11 @@ export function useAlertsChannelMutations(scope: string | null) {
         secret_env?: string | null;
         enabled?: boolean;
       }) => upsertAlertsChannel(payload, scope),
+      onSuccess: invalidate,
+    }),
+    prefer: useMutation({
+      mutationFn: ({ channelId, preferences }: { channelId: string; preferences: ChannelPreferences }) =>
+        setAlertsChannelPreferences(channelId, preferences, scope),
       onSuccess: invalidate,
     }),
     // Sends a REAL message; always a deliberate, separate action.

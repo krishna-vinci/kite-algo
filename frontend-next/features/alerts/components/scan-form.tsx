@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { activateAlertsWorkflow, createAlertsWorkflow, patchAlertsWorkflow, triggerAlertsScreenerRun } from "@/features/alerts/api";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
+import { holdsMessages } from "@/features/alerts/components/channel-timing";
 import { Choices, SELECT_CLASS } from "@/features/alerts/components/rule-fields";
 import { PeriodSuggestions, RuleList, RulePicker, ValuePicker } from "@/features/alerts/components/scan-rules";
 import { ScanTrial } from "@/features/alerts/components/scan-trial";
@@ -22,12 +23,15 @@ import { alertsKeys } from "@/features/alerts/hooks/keys";
 import { useAlertsCapabilities, useAlertsChannels } from "@/features/alerts/hooks/use-alerts-queries";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import {
+  OPTION_READY_MADE,
   READY_MADE,
   applyReadyMade,
   emptyScan,
+  isOptionScan,
   scanIssues,
   scanToDocument,
   suggestedScanName,
+  type CandleSize,
   type ScanDraft,
 } from "@/features/alerts/lib/scan";
 import { screenerLinks } from "@/features/alerts/lib/screener-links";
@@ -39,6 +43,11 @@ type Editing = { workflowId: string; revision: number; name: string };
 type Failure = { text: string; href?: string; action?: string };
 
 const DAILY = { every: "1d", at: "session_close" };
+const REPEATS = [["5m", "every 5 minutes in market hours"], ["15m", "every 15 minutes in market hours"], ["1h", "every hour in market hours"]] as const;
+/** "15m" as written, "900s" as stored. */
+const REPEAT_SECONDS: Record<string, string> = { "5m": "300s", "15m": "900s", "1h": "3600s" };
+const repeatOf = (schedule: ScanDraft["schedule"]) =>
+  schedule && !schedule.at ? REPEATS.find(([every]) => schedule.every === every || schedule.every === REPEAT_SECONDS[every])?.[0] : undefined;
 const scheduleKey = (schedule: ScanDraft["schedule"]) => (schedule ? `${schedule.every}|${schedule.at}` : "");
 const isDaily = (schedule: ScanDraft["schedule"]) => schedule?.at === "session_close" && ["1d", "86400s"].includes(schedule.every);
 
@@ -61,14 +70,28 @@ function Rules({ draft, setDraft, capabilities }: Readonly<{
   const showSome = extra.some || draft.some.length > 0;
   const showNone = extra.none || draft.none.length > 0;
   const empty = !draft.must.length && !draft.some.length;
+  const options = isOptionScan(draft);
+  const place = options ? "option" as const : "day" as const;
+  const sizes = Object.entries(capabilities.scan_timeframes ?? {});
 
   return (
-    <Section title="Rules" about="Checked on completed daily candles.">
+    <Section title="Rules" about={options
+      ? "Checked on the samples of the nearest expiry recorded every 5 minutes. Changes are since the day’s first sample."
+      : draft.live ? "Checked on daily candles, with today’s price so far as the latest one." : "Checked on completed daily candles."}>
+      {!options && sizes.length ? (
+        <label className="flex w-fit items-start gap-2 text-sm max-sm:min-h-11">
+          <input type="checkbox" className="mt-0.5 size-4 accent-current" checked={draft.live} onChange={(event) => setDraft({ ...draft, live: event.target.checked })} />
+          <span>
+            Use today’s price so far
+            <span className="block text-xs text-muted-foreground">In market hours. Volume is only what has traded until then, and a match can disappear before the close.</span>
+          </span>
+        </label>
+      ) : null}
       {empty ? (
         <div>
           <h3 className="text-sm font-medium">Start from a ready-made scan</h3>
           <ul className="mt-1 grid sm:grid-cols-2 sm:gap-x-4 lg:grid-cols-3">
-            {READY_MADE.map((ready) => (
+            {(options ? OPTION_READY_MADE : READY_MADE).filter((ready) => !(ready.live && !sizes.length)).map((ready) => (
               <li key={ready.title}>
                 <button
                   type="button" onClick={() => setDraft(applyReadyMade(draft, ready, capabilities.features))}
@@ -84,8 +107,8 @@ function Rules({ draft, setDraft, capabilities }: Readonly<{
       ) : null}
       <div className="flex flex-col gap-2">
         {draft.must.length ? <h3 className="text-sm font-medium">All of these must be true</h3> : null}
-        <RuleList label="Required rules" rules={draft.must} capabilities={capabilities} onChange={(must) => setDraft({ ...draft, must })} />
-        <RulePicker capabilities={capabilities} onPick={(rule) => setDraft({ ...draft, must: [...draft.must, rule] })}>
+        <RuleList label="Required rules" place={place} rules={draft.must} capabilities={capabilities} onChange={(must) => setDraft({ ...draft, must })} />
+        <RulePicker place={place} capabilities={capabilities} onPick={(rule) => setDraft({ ...draft, must: [...draft.must, rule] })}>
           {empty ? "Choose your own rule" : "Add a rule"}
         </RulePicker>
       </div>
@@ -101,23 +124,49 @@ function Rules({ draft, setDraft, capabilities }: Readonly<{
             of these must be true
           </label>
           <RuleList
-            label="Optional rules" rules={draft.some} capabilities={capabilities}
+            label="Optional rules" place={place} rules={draft.some} capabilities={capabilities}
             onChange={(some) => setDraft({ ...draft, some, atLeast: Math.max(1, Math.min(draft.atLeast || 1, some.length)) })}
           />
-          <RulePicker capabilities={capabilities} onPick={(rule) => setDraft({ ...draft, some: [...draft.some, rule] })}>Add to this group</RulePicker>
+          <RulePicker place={place} capabilities={capabilities} onPick={(rule) => setDraft({ ...draft, some: [...draft.some, rule] })}>Add to this group</RulePicker>
         </div>
       ) : null}
       {showNone ? (
         <div className="flex flex-col gap-2">
           <h3 className="text-sm font-medium">None of these may be true</h3>
-          <RuleList label="Ruled out" rules={draft.none} capabilities={capabilities} onChange={(none) => setDraft({ ...draft, none })} />
-          <RulePicker capabilities={capabilities} onPick={(rule) => setDraft({ ...draft, none: [...draft.none, rule] })}>Add to this group</RulePicker>
+          <RuleList label="Ruled out" place={place} rules={draft.none} capabilities={capabilities} onChange={(none) => setDraft({ ...draft, none })} />
+          <RulePicker place={place} capabilities={capabilities} onPick={(rule) => setDraft({ ...draft, none: [...draft.none, rule] })}>Add to this group</RulePicker>
         </div>
       ) : null}
       {!empty && (!showSome || !showNone) ? (
         <div className="flex flex-wrap gap-2">
           {!showSome ? <Button type="button" size="sm" variant="ghost" className="max-sm:h-11" onClick={() => setExtra({ ...extra, some: true })}>Score by several rules</Button> : null}
           {!showNone ? <Button type="button" size="sm" variant="ghost" className="max-sm:h-11" onClick={() => setExtra({ ...extra, none: true })}>Rule stocks out</Button> : null}
+        </div>
+      ) : null}
+      {draft.inside.rules.length || (!options && !empty && sizes.length) ? (
+        <div className="flex flex-col gap-2 border-t pt-4">
+          <h3 className="text-sm font-medium">Then, within the day</h3>
+          <p className="text-xs text-muted-foreground">
+            Checked on finished candles, for the 60 best-ranked stocks that meet the rules above. Each stock takes about half a second.
+          </p>
+          {draft.inside.rules.length ? (
+            <label className="flex w-fit items-center gap-2 text-sm">
+              Candles
+              <select
+                aria-label="Candles within the day" className={SELECT_CLASS} value={draft.inside.size}
+                onChange={({ target }) => setDraft({ ...draft, inside: { ...draft.inside, size: target.value as CandleSize } })}
+              >
+                {sizes.map(([size, words]) => <option key={size} value={size}>{words}</option>)}
+              </select>
+            </label>
+          ) : null}
+          <RuleList
+            label="Rules within the day" place="inside" rules={draft.inside.rules} capabilities={capabilities}
+            onChange={(rules) => setDraft({ ...draft, inside: { ...draft.inside, rules } })}
+          />
+          <RulePicker place="inside" capabilities={capabilities} onPick={(rule) => setDraft({ ...draft, inside: { ...draft.inside, rules: [...draft.inside.rules, rule] } })}>
+            Add a rule within the day
+          </RulePicker>
         </div>
       ) : null}
       <PeriodSuggestions />
@@ -144,7 +193,7 @@ function Messages({ draft, setDraft, scope }: Readonly<{ draft: ScanDraft; setDr
   }
   return (
     <div className="flex flex-col gap-2 text-sm">
-      {([["entry", "Message me when a stock joins the list"], ["exit", "Message me when a stock leaves the list"]] as const).map(([trigger, text]) => (
+      {([["entry", `Message me when a ${isOptionScan(draft) ? "contract" : "stock"} joins the list`], ["exit", `Message me when a ${isOptionScan(draft) ? "contract" : "stock"} leaves the list`]] as const).map(([trigger, text]) => (
         <label key={trigger} className="flex w-fit items-center gap-2 max-sm:min-h-11">
           <input
             type="checkbox" className="size-4 accent-current" checked={simple.some((item) => item.trigger === trigger)}
@@ -162,6 +211,19 @@ function Messages({ draft, setDraft, scope }: Readonly<{ draft: ScanDraft; setDr
           >
             {channels.map((channel) => <option key={channel.name} value={channel.name}>{channel.name}</option>)}
           </select>
+        </label>
+      ) : null}
+      {simple.length && (simple.some((item) => item.urgent) || channels.some((channel) => channel.name === chosen && holdsMessages(channel))) ? (
+        <label className="flex w-fit items-center gap-2 max-sm:min-h-11">
+          <input
+            type="checkbox" className="size-4 accent-current" checked={simple.every((item) => item.urgent === true)}
+            onChange={({ target }) => setDraft({ ...draft, messages: draft.messages.map((item) => {
+              if (!simple.includes(item)) return item;
+              const next = { ...item, urgent: true };
+              return target.checked ? next : Object.fromEntries(Object.entries(next).filter(([key]) => key !== "urgent")) as typeof item;
+            }) })}
+          />
+          Urgent: send it right away, also in quiet hours
         </label>
       ) : null}
       {simple.length ? <p className="text-xs text-muted-foreground">The first full run sends nothing. It records what already matches.</p> : null}
@@ -251,7 +313,18 @@ export function ScanForm({ scope, initial, editing }: Readonly<{ scope: string |
           </p>
         ) : null}
         {draft.universe.union.length ? (
-          <UniverseTargetingEditor scope={scope} value={draft.universe} onChange={(universe) => setDraft({ ...draft, universe })} />
+          <UniverseTargetingEditor
+            scope={scope} value={draft.universe}
+            onChange={(universe) => {
+              const next = { ...draft, universe };
+              const options = isOptionScan(next);
+              // The two kinds of scan share no values, so the ranking follows the list.
+              setDraft(options === isOptionScan(draft) ? next : {
+                ...next, live: options ? false : next.live,
+                rank: { ...next.rank, by: { kind: "field", name: options ? "option.oi_change_pct" : "change_pct" } },
+              });
+            }}
+          />
         ) : null}
       </section>
 
@@ -263,7 +336,7 @@ export function ScanForm({ scope, initial, editing }: Readonly<{ scope: string |
             label="Order" value={draft.rank.direction} onChange={(direction) => setDraft({ ...draft, rank: { ...draft.rank, direction: direction as "asc" | "desc" } })}
             options={[{ value: "desc", label: "Highest first" }, { value: "asc", label: "Lowest first" }]}
           />
-          <ValuePicker label="Rank by" value={draft.rank.by} capabilities={capabilities} onChange={(by) => setDraft({ ...draft, rank: { ...draft.rank, by } })} />
+          <ValuePicker label="Rank by" place={isOptionScan(draft) ? "option" : "day"} value={draft.rank.by} capabilities={capabilities} onChange={(by) => setDraft({ ...draft, rank: { ...draft.rank, by } })} />
         </div>
         <label className="flex flex-wrap items-center gap-2 text-sm">
           Keep the first
@@ -272,7 +345,7 @@ export function ScanForm({ scope, initial, editing }: Readonly<{ scope: string |
             value={Number.isFinite(draft.topN) ? draft.topN : ""}
             onChange={(event) => setDraft({ ...draft, topN: event.target.value === "" ? Number.NaN : Number(event.target.value) })}
           />
-          stocks
+          {isOptionScan(draft) ? "contracts" : "stocks"}
         </label>
       </Section>
 
@@ -286,14 +359,22 @@ export function ScanForm({ scope, initial, editing }: Readonly<{ scope: string |
         <label className="flex flex-wrap items-center gap-2 text-sm">
           Run it
           <select
-            aria-label="Run it" className={SELECT_CLASS} value={scheduleKey(draft.schedule)}
-            onChange={({ target }) => setDraft({ ...draft, schedule: target.value === scheduleKey(DAILY) ? DAILY : target.value === "" ? null : draft.schedule })}
+            aria-label="Run it" className={SELECT_CLASS} value={repeatOf(draft.schedule) ?? scheduleKey(draft.schedule)}
+            onChange={({ target }) => setDraft({
+              ...draft,
+              schedule: target.value === scheduleKey(DAILY) ? DAILY : target.value === "" ? null
+                : REPEATS.some(([every]) => every === target.value) ? { every: target.value, at: "" } : draft.schedule,
+            })}
           >
             <option value="">only when I ask</option>
             <option value={isDaily(draft.schedule) ? scheduleKey(draft.schedule) : scheduleKey(DAILY)}>every trading day after the close</option>
-            {draft.schedule && !isDaily(draft.schedule) ? <option value={scheduleKey(draft.schedule)}>as saved: {describeSchedule(draft.schedule).toLowerCase()}</option> : null}
+            {REPEATS.map(([every, words]) => <option key={every} value={every}>{words}</option>)}
+            {draft.schedule && !isDaily(draft.schedule) && !repeatOf(draft.schedule) ? <option value={scheduleKey(draft.schedule)}>as saved: {describeSchedule(draft.schedule).toLowerCase()}</option> : null}
           </select>
         </label>
+        {repeatOf(draft.schedule) && !draft.live && !draft.inside.rules.length && !isOptionScan(draft) ? (
+          <p className="text-sm text-warn">Completed daily candles change once a day. Turn on today’s price so far, or run it after the close.</p>
+        ) : null}
         <Messages draft={draft} setDraft={setDraft} scope={scope} />
         {issues.length ? <ul role="status" className="flex flex-col gap-1 text-sm text-muted-foreground">{issues.map((issue) => <li key={issue}>{issue}</li>)}</ul> : null}
         {failure ? (

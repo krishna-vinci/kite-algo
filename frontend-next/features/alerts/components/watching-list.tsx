@@ -61,6 +61,16 @@ export function describeDistance(
   return rule.operator.startsWith("crosses") ? "Already past. It must cross again" : "At the level now";
 }
 
+/** Times a snooze can end: in an hour, before the next morning's open, in a week. */
+export function snoozeTimes(now: Date): Array<{ label: string; until: string }> {
+  const morning = new Date(`${new Date(now.getTime() + 24 * 3600_000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" })}T09:00:00+05:30`);
+  return [
+    { label: "Snooze for 1 hour", until: new Date(now.getTime() + 3600_000).toISOString() },
+    { label: "Snooze until tomorrow, 09:00", until: morning.toISOString() },
+    { label: "Snooze for 1 week", until: new Date(morning.getTime() + 6 * 24 * 3600_000).toISOString() },
+  ];
+}
+
 function Row({
   workflow, scope, scopeQuery,
 }: Readonly<{ workflow: AlertsWorkflowSummary; scope: string | null; scopeQuery: string }>) {
@@ -75,7 +85,7 @@ function Row({
   const problem = workflow.warnings.find((warning) => warning.severity === "error");
   const distance = describeDistance(workflow.rule, presentation.price);
   const view = describeAlertState({
-    lifecycle, screener, quote,
+    lifecycle, screener, quote, onRequest: screener && !workflow.schedule,
     hasErrorWarning: Boolean(problem),
     hasWarning: workflow.warnings.length > 0,
     lastEvaluatedAt: workflow.freshness.last_evaluated_at ?? null,
@@ -113,6 +123,9 @@ function Row({
             workflow.channels.length ? `Sends to ${summarizeList(workflow.channels, 2)}` : screener ? null : "Shown in the app only",
           ].filter(Boolean).join(" · ")}
         </p>
+        {lifecycle === "paused" && workflow.snoozed_until ? (
+          <p className="text-xs">Goes on by itself {istDay(workflow.snoozed_until)}, {istClock(workflow.snoozed_until)} IST</p>
+        ) : null}
         <p className="text-xs text-muted-foreground first-letter:uppercase">
           {checked}
           {workflow.last_fired_at ? ` · fired ${istDay(workflow.last_fired_at)}, ${istClock(workflow.last_fired_at)} IST` : ""}
@@ -153,7 +166,7 @@ function Row({
       </div>
       <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 md:col-start-3">
         {lifecycle === "active" ? (
-          <Button size="sm" variant="outline" disabled={busy} aria-label={`Pause ${name}`} onClick={() => pause.mutate()}>Pause</Button>
+          <Button size="sm" variant="outline" disabled={busy} aria-label={`Pause ${name}`} onClick={() => pause.mutate(undefined)}>Pause</Button>
         ) : lifecycle === "paused" ? (
           <Button size="sm" disabled={busy} aria-label={`Resume ${name}`} onClick={() => resume.mutate()}>Resume</Button>
         ) : lifecycle === "triggered" ? (
@@ -169,6 +182,9 @@ function Row({
               <Link href={`${screener ? "/alerts/screeners" : "/alerts"}/${workflow.workflow_id}/edit${scopeQuery}`}>Edit</Link>
             </DropdownMenuItem>
             {screener ? null : <DropdownMenuItem onSelect={() => setDialog("frequency")}>How often</DropdownMenuItem>}
+            {!screener && lifecycle === "active" ? snoozeTimes(new Date()).map(({ label, until }) => (
+              <DropdownMenuItem key={label} onSelect={() => pause.mutate(until)}>{label}</DropdownMenuItem>
+            )) : null}
             <DropdownMenuItem className="text-destructive" onSelect={() => setDialog("delete")}>Delete</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

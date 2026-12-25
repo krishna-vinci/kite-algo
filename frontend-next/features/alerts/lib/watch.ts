@@ -1,5 +1,5 @@
 /**
- * Alerts on a calculated number: several options together, or an open position.
+ * Alerts on a calculated number: several options together, a number of the option chain, or an open position.
  *
  * The server owns what these blocks mean. This file holds their shape, the words
  * for them, and what the form still has to ask for.
@@ -10,6 +10,19 @@ import type { Condition } from "@/features/alerts/lib/authoring";
 export type WatchLeg = { instrument: string; weight: number };
 export type DistanceUnit = "points" | "percent" | "rupees";
 
+/** Numbers of the recorded NIFTY option chain. `contract` ones belong to one option. */
+export const OPTION_MEASURES = {
+  iv: { label: "Implied volatility", unit: "percent", contract: true },
+  iv_change: { label: "Implied volatility change today", unit: "points", contract: true },
+  oi_change_pct: { label: "Open interest change today", unit: "percent", contract: true },
+  premium_change_pct: { label: "Premium change today", unit: "percent", contract: true },
+  pcr: { label: "Put-call ratio near the money", unit: "ratio", contract: false },
+  atm_iv: { label: "At-the-money volatility", unit: "percent", contract: false },
+  straddle_pct: { label: "At-the-money straddle, % of spot", unit: "percent", contract: false },
+  iv_rank: { label: "IV rank", unit: "percent", contract: false },
+} as const;
+export type OptionMeasure = keyof typeof OPTION_MEASURES;
+
 export type WatchSpec = { label?: string } & (
   | { kind: "legs"; legs: WatchLeg[] }
   | { kind: "atm"; underlying: string; shape: "straddle" | "strangle"; width: number; expiry: string }
@@ -17,6 +30,7 @@ export type WatchSpec = { label?: string } & (
       kind: "position"; book: "live" | "paper"; account: string; instrument: string; product: string;
       measure: "pnl" | "stop" | "target"; level?: number; unit?: DistanceUnit;
     }
+  | { kind: "option"; measure: OptionMeasure; instrument?: string }
   | { kind: "run"; run_id: string; measure: "pnl" | "premium" | "rule"; rule?: string; unit?: DistanceUnit }
 );
 
@@ -45,6 +59,8 @@ export type OptionChain = {
   expiries: Array<{ expiry: string; strikes: Array<{ strike: number; CE: string; PE: string }> }>;
 };
 
+export const optionMeasure = (watch: WatchSpec | null | undefined) => (watch?.kind === "option" ? watch.measure : null);
+
 export const isPositionWatch = (watch: WatchSpec | null | undefined) =>
   watch?.kind === "position" || watch?.kind === "run";
 
@@ -66,7 +82,8 @@ export function expiryLabel(day: string): string {
 // units
 // ---------------------------------------------------------------------------
 
-export function watchUnit(watch: WatchSpec): DistanceUnit {
+export function watchUnit(watch: WatchSpec): DistanceUnit | "ratio" {
+  if (watch.kind === "option") return OPTION_MEASURES[watch.measure].unit;
   if ((watch.kind === "position" || watch.kind === "run") && watch.measure === "pnl") return "rupees";
   return ("unit" in watch && watch.unit) || "points";
 }
@@ -76,6 +93,7 @@ export function formatAmount(value: number | null | undefined, unit: DistanceUni
   const text = Math.abs(value).toLocaleString("en-IN", { maximumFractionDigits: 2 });
   const sign = value < 0 ? "-" : "";
   if (unit === "rupees") return `${sign}₹${text}`;
+  if (unit === "ratio") return `${sign}${text}`;
   return unit === "percent" ? `${sign}${text}%` : `${sign}${text} points`;
 }
 
@@ -92,6 +110,7 @@ export function watchRuleKind(watch: WatchSpec, condition: Condition | undefined
   if (!condition || condition.hysteresis || condition.right.kind !== "constant") return null;
   const crossing = ["", "crosses_above", "crosses_below"].includes(condition.op);
   const name = field(condition);
+  if (watch.kind === "option") return name === "ltp" && crossing ? "level" : null;
   if (name === "ltp" && crossing) {
     const near = "measure" in watch && ["stop", "target", "rule"].includes(watch.measure);
     return !near ? "level" : condition.op === "crosses_below" ? "near" : null;
@@ -113,6 +132,7 @@ export function newWatchRule(kind: WatchRuleKind, percent = false): Condition {
 }
 
 function measured(watch: WatchSpec): string {
+  if (watch.kind === "option") return OPTION_MEASURES[watch.measure].label.replace(/^(?!IV)./, (letter) => letter.toLowerCase());
   if (watch.kind === "legs" || watch.kind === "atm") return "premium";
   return watch.measure === "premium" ? "premium" : "P&L";
 }

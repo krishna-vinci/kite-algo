@@ -255,3 +255,33 @@ def test_protection_uses_its_own_session_after_entering_quote_queue():
 
     asyncio.run(scenario())
     assert batcher.calls == 2
+
+
+def test_each_quote_waits_for_its_turn_between_processes(monkeypatch):
+    from backend.broker_api.core import redis_events
+    from backend.market.sources import kite_source
+
+    class Redis:
+        def __init__(self):
+            self.answers, self.asked = [None, True], []
+
+        async def set(self, key, value, *, nx, px):
+            self.asked.append((key, nx, px))
+            return self.answers.pop(0) if self.answers else None
+
+    redis = Redis()
+    monkeypatch.setattr(redis_events, "get_redis", lambda: redis)
+
+    async def read(keys):
+        return {key: len(redis.asked) for key in keys}
+
+    batcher = QuoteBatcher(interval=0, turn=kite_source.take_quote_turn)
+    # The other process holds the first turn; this quote goes out on the next one.
+    assert asyncio.run(batcher.request(["NSE:A"], read, protection=True)) == {"NSE:A": 2}
+    assert redis.asked[0] == ("kite:quote:turn", True, 1100)
+
+    # A turn that never comes, or no Redis at all, delays a quote but never stops it.
+    monkeypatch.setattr(kite_source, "QUOTE_TURN_SECONDS", 0.05)
+    assert asyncio.run(batcher.request(["NSE:A"], read))["NSE:A"] > 2
+    monkeypatch.setattr(redis_events, "get_redis", lambda: (_ for _ in ()).throw(OSError("down")))
+    assert "NSE:A" in asyncio.run(batcher.request(["NSE:A"], read))

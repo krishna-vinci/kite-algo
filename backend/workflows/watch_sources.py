@@ -24,7 +24,7 @@ from backend.alerts.predicates import Observation
 from backend.workflows.trading_time import market_hours, to_ist
 from backend.workflows.watch import spot_key
 
-__all__ = ["OptionChains", "PositionBook", "RunSource", "formula_for", "watched_source"]
+__all__ = ["OptionChains", "OptionSource", "PositionBook", "RunSource", "formula_for", "watched_source"]
 
 logger = logging.getLogger("alerts.watch")
 
@@ -385,6 +385,62 @@ class RunSource:
         if rule:
             value = distance(value, rule["threshold"], rule["operator"])
         return Observation(ts=at, epoch_id=self.epoch_id, ltp=value, received_at=now)
+
+
+class OptionSource:
+    """One number of the recorded option chain, once for every new sample.
+
+    Samples are five minutes apart. After a missed one, or when the nearest
+    expiry changes, the next number starts a new comparison, so nothing is said
+    to have crossed a level while nobody was looking."""
+
+    POLL_S = 15.0
+    max_gap_s = 660.0  # samples are five minutes apart, so quieter than a price feed
+
+    def __init__(self, spec: dict, archive: Any, clock: Callable[[], datetime], epoch: str) -> None:
+        self.spec, self.archive, self.clock, self.epoch_id = spec, archive, clock, epoch
+        self._started = False
+        self._last: Optional[Any] = None
+        self._run = 0
+
+    async def start(self) -> None:
+        self._started = True
+
+    async def stop(self) -> None:
+        self._started = False
+
+    def retarget(self, tokens: Dict[int, str]) -> None:
+        """No market prices are read here."""
+
+    def wanted(self) -> List[str]:
+        return []
+
+    async def next_observation(self) -> Optional[Observation]:
+        await asyncio.sleep(self.POLL_S)
+        return await asyncio.to_thread(self.read) if self._started else None
+
+    def read(self) -> Optional[Observation]:
+        from backend.workflows.option_archive import MAX_AGE, STEP
+
+        now = self.clock()
+        samples = self.archive.samples(now)
+        newest = samples[-1] if samples else None
+        if newest is None or now - newest.observed_at > MAX_AGE:
+            return None
+        if self._last is not None and newest.slot <= self._last.slot:
+            return None
+        if self.spec["measure"] == "iv_rank":
+            value = self.archive.iv_rank(newest)[0]
+        else:
+            value = self.archive.values(newest, self.spec.get("instrument")).get(f"option.{self.spec['measure']}")
+        if value is None:
+            return None
+        if self._last is not None and (
+            newest.slot - self._last.slot != STEP or newest.expiry != self._last.expiry
+        ):
+            self._run += 1
+        self._last = newest
+        return Observation(ts=newest.observed_at, epoch_id=f"{self.epoch_id}:{self._run}", ltp=round(value, 4))
 
 
 # ---------------------------------------------------------------------------

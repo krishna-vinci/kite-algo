@@ -26,6 +26,7 @@ import { Label } from "@/components/ui/label";
 import { AdvancedDefinitionEditor } from "@/features/alerts/components/advanced-definition-editor";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import { ConditionEditor } from "@/features/alerts/components/condition-editor";
+import { holdsMessages } from "@/features/alerts/components/channel-timing";
 import { InstrumentPicker } from "@/features/alerts/components/instrument-picker";
 import { Choices, RuleFields, SELECT_CLASS, ruleKind } from "@/features/alerts/components/rule-fields";
 import { UniverseTargetingEditor } from "@/features/alerts/components/universe-targeting-editor";
@@ -73,7 +74,7 @@ import {
   timeframeOptions,
   type FrequencyChoice,
 } from "@/features/alerts/lib/plain-language";
-import { describeWatchRule, findPosition, newWatchRule, watchRuleIssue } from "@/features/alerts/lib/watch";
+import { describeWatchRule, findPosition, newWatchRule, optionMeasure, watchRuleIssue } from "@/features/alerts/lib/watch";
 import type { LifecycleState } from "@/features/alerts/lib/status";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 import { useDirtyGuard } from "@/features/alerts/lib/use-dirty-guard";
@@ -595,7 +596,7 @@ export function UnifiedAlertEditor({
               label="What to watch" value={targetingUniverse ? "instruments" : draft.targeting}
               options={[
                 { value: "instruments", label: "Stock or contract" },
-                { value: "options", label: "Options together" },
+                { value: "options", label: "Options" },
                 { value: "position", label: "My position" },
               ]}
               onChange={(next) => {
@@ -603,7 +604,11 @@ export function UnifiedAlertEditor({
               }}
             />
             {draft.targeting === "options" ? (
-              <OptionsPicker scope={scope} watch={watch} onChange={(next) => setDraft((current) => ({ ...current, watch: next }))} />
+              <OptionsPicker scope={scope} watch={watch} onChange={(next) => setDraft((current) => ({
+                ...current, watch: next,
+                // Another number needs its own level, in its own unit.
+                ...(optionMeasure(next) !== optionMeasure(current.watch) ? { conditions: [newWatchRule("level")] } : {}),
+              }))} />
             ) : draft.targeting === "position" ? (
               <PositionPicker
                 scope={scope} watch={watch}
@@ -723,6 +728,15 @@ export function UnifiedAlertEditor({
                 </label>
               ),
             )}
+            {draft.alert.urgent || enabledChannels.some((channel) => channels.includes(channel.name) && holdsMessages(channel)) ? (
+              <label className="flex w-fit items-center gap-2 border-t pt-3 text-sm max-sm:py-1.5">
+                <Checkbox
+                  checked={Boolean(draft.alert.urgent)}
+                  onCheckedChange={(checked) => patchAlert({ urgent: checked === true })}
+                />
+                Urgent: send it right away, also in quiet hours
+              </label>
+            ) : null}
             {channelsQuery.error ? (
               <p role="alert" className="text-xs text-destructive">
                 {alertsErrorMessage(channelsQuery.error, "Your destinations could not be loaded.")}

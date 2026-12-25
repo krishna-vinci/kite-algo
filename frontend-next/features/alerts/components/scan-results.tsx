@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAlertsUniverseMutations } from "@/features/alerts/hooks/use-alerts-queries";
 import { alertSeedHref } from "@/features/alerts/lib/authoring";
-import { readingText, resultRows, resultsCsv, type ResultRow } from "@/features/alerts/lib/scan-results";
+import { momentText, readingText, resultRows, resultsCsv, type ResultRow } from "@/features/alerts/lib/scan-results";
 import type { AlertsScreenerRunMember } from "@/features/alerts/types";
 import { CandleChart } from "@/features/market/components/candle-chart";
 import { useCandles } from "@/features/market/hooks/use-market-queries";
@@ -21,6 +21,7 @@ import { cn } from "@/lib/utils";
 
 const day = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
 export const shortDay = (iso: string) => day.format(new Date(`${iso.slice(0, 10)}T12:00:00+05:30`));
+const CANDLE_WORDS: Record<string, string> = { "60minute": "1-hour candles", "15minute": "15-minute candles", "5minute": "5-minute candles" };
 const NO_LINES: never[] = [];
 const ignore = () => {};
 
@@ -53,7 +54,8 @@ function Why({ row }: Readonly<{ row: ResultRow }>) {
                       check.met === !check.unwanted ? null : check.met === null ? "could not be checked" : "not met",
                       readingText(check) ? `was ${readingText(check)}` : null,
                       check.limit != null ? `against ${check.limit.toLocaleString("en-IN", { maximumFractionDigits: 2 })}` : null,
-                      check.on ? `on ${shortDay(check.on)}` : null,
+                      check.on ? `on ${momentText(check.on)}` : null,
+                      check.candles && row.key.startsWith("NSE:") ? CANDLE_WORDS[check.candles] ?? null : null,
                     ].filter(Boolean).join(", ")}
                   </span>
                 </li>

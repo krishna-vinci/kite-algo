@@ -357,6 +357,8 @@ export type AlertTriggerDraft = {
   reminder_interval_s: number | null;
   notify_if_already_true: boolean;
   max_per_session: number | null;
+  /** Goes out at once, also in quiet hours. */
+  urgent?: boolean;
 };
 
 export type AlertTargeting = "instruments" | "universe" | "options" | "position";
@@ -530,6 +532,7 @@ function alertToDocument(alert: AlertTriggerDraft, stageId: string): Record<stri
   applyOptional(document, "reminder_interval_s", alert.reminder_interval_s);
   applyOptional(document, "max_per_session", alert.max_per_session);
   if (alert.notify_if_already_true) document.notify_if_already_true = true;
+  if (alert.urgent) document.urgent = true;
   return document;
 }
 
@@ -653,6 +656,8 @@ export function buildDocument(
   applyOptional(alert, "max_per_session", draft.alert.max_per_session);
   if (draft.alert.notify_if_already_true) alert.notify_if_already_true = true;
   else delete alert.notify_if_already_true;
+  if (draft.alert.urgent) alert.urgent = true;
+  else delete alert.urgent;
 
   return document;
 }
@@ -926,7 +931,7 @@ export function documentToDraft(document: Record<string, unknown> | null): Draft
       session: String(document.session ?? ""),
       clock: stage.clock != null ? String(stage.clock) : "candle_close",
       timeframe: stage.timeframe != null ? String(stage.timeframe) : "",
-      targeting: !watch ? targeting : watch.kind === "legs" || watch.kind === "atm" ? "options" : "position",
+      targeting: !watch ? targeting : ["legs", "atm", "option"].includes(watch.kind) ? "options" : "position",
       instruments: watch ? [] : instruments,
       ...(watch ? { watch } : {}),
       universe: {
@@ -953,6 +958,7 @@ export function documentToDraft(document: Record<string, unknown> | null): Draft
           typeof alert.reminder_interval_s === "number" ? alert.reminder_interval_s : null,
         notify_if_already_true: Boolean(alert.notify_if_already_true),
         max_per_session: typeof alert.max_per_session === "number" ? alert.max_per_session : null,
+        ...(alert.urgent === true ? { urgent: true } : {}),
       },
     },
   };

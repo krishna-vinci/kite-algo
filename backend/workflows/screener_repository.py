@@ -817,7 +817,7 @@ def _group_evidence(events: Sequence[AttachmentEvent], suppressed: int) -> dict:
     """Group event evidence; ``members`` marks it as a group event."""
     shared = (
         "screener", "attachment_id", "trigger", "run_id", "scheduled_for",
-        "message", "message_kind",
+        "message", "message_kind", "urgent",
     )
     per_member = (
         "instrument_key", "action", "rank", "prev_rank", "rank_delta",
@@ -1028,6 +1028,7 @@ def _compute_attachment_transitions(
                     "message": spec.message,
                     "values": {k: v for k, v in member_values.items() if k in ("close", "change_pct", "turnover", "score", "candle_ts")},
                     "message_kind": "screener_attachment",
+                    "urgent": spec.urgent,
                 },
                 channel_ids=tuple(dict.fromkeys(channel_ids.values())),
             )

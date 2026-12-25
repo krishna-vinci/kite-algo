@@ -302,6 +302,8 @@ def _document_yaml_payload(document: Any) -> dict:
             item["max_per_session"] = alert.max_per_session
         if getattr(alert, "session_cap_reset", None) is not None:
             item["session_cap_reset"] = alert.session_cap_reset
+        if getattr(alert, "urgent", False):
+            item["urgent"] = True
         alerts.append(item)
     payload["alerts"] = alerts
 
@@ -423,6 +425,13 @@ def _require_str(raw: dict, key: str, path: str, *, allow_empty: bool = False) -
     value = raw[key]
     if not isinstance(value, str) or (not allow_empty and not value):
         raise _fail(f"{path}.{key}", f"must be a non-empty string, got {value!r}")
+    return value
+
+
+def _flag(raw: dict, field: str, path: str) -> bool:
+    value = raw.get(field, False)
+    if not isinstance(value, bool):
+        raise _fail(f"{path}.{field}", "must be a boolean")
     return value
 
 
@@ -637,7 +646,7 @@ def _screener_spec(raw: Any) -> ScreenerSpec:
         raise _fail("document.screener", "must be a mapping")
     _check_keys(
         raw,
-        {"schedule", "rank", "top_n", "attachments", "freshness_limit",
+        {"schedule", "rank", "top_n", "attachments", "live", "freshness_limit",
          "freshness_limit_s"},  # _s is the canonical-JSON (seconds) form
         "document.screener",
     )
@@ -662,6 +671,10 @@ def _screener_spec(raw: Any) -> ScreenerSpec:
     if top_n is not None:
         if isinstance(top_n, bool) or not isinstance(top_n, int) or not (1 <= top_n <= 1000):
             raise _fail("document.screener.top_n", "must be an integer in [1, 1000]")
+
+    live = raw.get("live", False)
+    if not isinstance(live, bool):
+        raise _fail("document.screener.live", "must be true or false")
 
     if "freshness_limit_s" in raw and raw.get("freshness_limit_s") is not None:
         freshness_limit_s = raw["freshness_limit_s"]
@@ -690,6 +703,7 @@ def _screener_spec(raw: Any) -> ScreenerSpec:
         top_n=top_n,
         attachments=attachments,
         freshness_limit_s=freshness_limit_s,
+        live=live,
     )
 
 
@@ -732,7 +746,7 @@ def _attachment_spec(raw: Any, path: str) -> AttachmentSpec:
     _check_keys(
         raw,
         {"id", "trigger", "channels", "top_n", "rank_delta", "entry_rank",
-         "exit_rank", "exit_after", "initial_match", "message"},
+         "exit_rank", "exit_after", "initial_match", "message", "urgent"},
         path,
     )
     att_id = _require_str(raw, "id", path)
@@ -760,6 +774,7 @@ def _attachment_spec(raw: Any, path: str) -> AttachmentSpec:
     initial_match = raw.get("initial_match", False)
     if not isinstance(initial_match, bool):
         raise _fail(f"{path}.initial_match", "must be a boolean")
+    urgent = _flag(raw, "urgent", path)
     message = _optional_str(raw, "message", path)
     if trigger == "top_n" and top_n is None:
         raise _fail(f"{path}.top_n", "is required for trigger 'top_n'")
@@ -794,6 +809,7 @@ def _attachment_spec(raw: Any, path: str) -> AttachmentSpec:
         exit_rank=exit_rank,
         exit_after=exit_after,
         initial_match=initial_match,
+        urgent=urgent,
         message=message,
     )
 
@@ -1305,7 +1321,7 @@ def _alert(raw: Any, index: int) -> AlertSpec:
             "rearm_direction", "notify_if_already_true",
             "expires", "expires_at", "channels", "message", "scope",  # scope: reserved
             # Phase 4 F10
-            "max_per_session", "session_cap_reset",
+            "max_per_session", "session_cap_reset", "urgent",
         },
         path,
     )
@@ -1410,4 +1426,5 @@ def _alert(raw: Any, index: int) -> AlertSpec:
         message=message,
         max_per_session=max_per_session,
         session_cap_reset=session_cap_reset,
+        urgent=_flag(raw, "urgent", path),
     )

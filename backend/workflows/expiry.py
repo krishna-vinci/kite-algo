@@ -16,6 +16,7 @@ from sqlalchemy import select, update
 from backend.alerts.engine import _parse_dt
 from backend.workflows.repository import (
     IN_FORCE_STATUSES,
+    DomainConflict,
     TERMINAL_SUBSCRIPTION_STATES,
     AlertSubscription,
     Workflow,
@@ -24,7 +25,7 @@ from backend.workflows.repository import (
 from backend.workflows.trading_time import market_hours, to_ist
 from backend.workflows.watch import static_keys
 
-__all__ = ["end_finished_alerts"]
+__all__ = ["end_finished_alerts", "resume_snoozed_alerts"]
 
 #: Exchanges whose contracts carry an expiry date.
 DATED_EXCHANGES = ("NFO", "BFO", "MCX", "CDS", "BCD")
@@ -44,7 +45,8 @@ def _contracts(sub: Any, watch: Optional[dict]) -> Sequence[str]:
     if watch is None:
         keys: Sequence[str] = [sub.instrument_key]
     else:
-        keys = static_keys(watch) if watch["kind"] in ("legs", "position") else []
+        keys = static_keys(watch) if watch["kind"] in ("legs", "position") else [
+            watch["instrument"]] if watch.get("instrument") else []
     return [key for key in keys if key.partition(":")[0] in DATED_EXCHANGES]
 
 
@@ -62,6 +64,37 @@ def _expiry(sub: Any, watch: Optional[dict], expiries: Dict[str, date]) -> tuple
 def _alert_spec(document: Any, alert_id: str) -> dict:
     alerts = (document or {}).get("alerts") or []
     return next((a for a in alerts if isinstance(a, dict) and a.get("id") == alert_id), {})
+
+
+def resume_snoozed_alerts(repo: Any, session_factory: Callable[[], Any], *, now: datetime) -> int:
+    """Switch on again every alert whose snooze is over; returns how many.
+
+    It is an ordinary resume, so what the price did meanwhile fires nothing."""
+    with session_factory() as session:
+        rows = session.execute(
+            select(WorkflowRevision.workflow_id, AlertSubscription.config)
+            .join(WorkflowRevision, AlertSubscription.revision_id == WorkflowRevision.id)
+            .join(Workflow, WorkflowRevision.workflow_id == Workflow.id)
+            .where(
+                AlertSubscription.state == "paused",
+                WorkflowRevision.status.in_(IN_FORCE_STATUSES),
+                Workflow.archived_at.is_(None),
+            )
+        ).all()
+        due = {
+            str(workflow_id) for workflow_id, config in rows
+            if (until := _parse_dt((config or {}).get("snoozed_until"))) is not None and until <= now
+        }
+        resumed = 0
+        for workflow_id in sorted(due):
+            try:
+                with session.begin_nested():
+                    repo.set_workflow_paused(workflow_id, False, db=session)
+                resumed += 1
+            except DomainConflict:
+                continue  # it was changed or finished in the meantime
+        session.commit()
+        return resumed
 
 
 def end_finished_alerts(

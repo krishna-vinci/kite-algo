@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from typing import Any, Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -50,6 +51,7 @@ from backend.api.routers.worker_signals import (
     ProducerCreateRequest,
     _producer_payload,
 )
+from backend.screeners.scan_lane import ScanBusy, scan_lane
 
 router = APIRouter(prefix="/alerts", tags=["Alerts (operator)"])
 
@@ -381,6 +383,32 @@ async def get_screener_run(
     }
 
 
+async def _scan_answer(request: Request, owner: str, key: str, work: Any = None, *args: Any, **kwargs: Any) -> Any:
+    """Queue ``work`` for the scan lane, unless ``key`` is there already, and wait
+    a little. None means it is still going: ask again with the same key."""
+    lane = scan_lane(request.app)
+    try:
+        if work is not None:
+            lane.submit(owner, key, work, *args, **kwargs)
+        done, result = await lane.answer(owner, key)
+    except ScanBusy as exc:
+        raise HTTPException(status_code=429, detail=_screener_helper("SCANS_BUSY")) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="This result is no longer held. Try the scan again.") from exc
+    return result if done else None
+
+
+async def _scan_trial_answer(request: Request, owner: str, key: str, work: Any = None) -> dict:
+    answer = await _scan_answer(request, owner, f"trial:{key}", work)
+    return {"ok": True, "trial_id": key} if answer is None else answer
+
+
+@router.get("/screeners/trials/{trial_id}")
+async def scan_trial_result(request: Request, trial_id: str, scope: str = Depends(require_operator_scope)):
+    """The result of a preview or past test that took longer than one request."""
+    return await _scan_trial_answer(request, scope, trial_id)
+
+
 class ScanTrialRequest(BaseModel):
     """A scan as the form holds it, saved or not."""
 
@@ -389,7 +417,8 @@ class ScanTrialRequest(BaseModel):
 
 
 def _scan_trial(request: Request, scope: str, document: dict):
-    """The compiled scan, its stocks, and a pipeline that fetches nothing."""
+    """The compiled scan, its stocks, and a pipeline that stores nothing. It reads
+    today's prices, candles within the day or delivery files only for rules that need them."""
     from backend.screeners.runner import ScreenerPipeline
     from backend.workflows.compiler import WorkflowValidationError, compile_document
     from backend.workflows.parser import WorkflowParseError, parse_workflow_dict
@@ -408,7 +437,8 @@ def _scan_trial(request: Request, scope: str, document: dict):
     if not resolved.get("__resolution_ok__", True) or not members:
         raise HTTPException(status_code=409, detail="The stock list has no stocks loaded yet. Refresh it first.")
     pipeline = ScreenerPipeline(
-        candle_history=scheduler.pipeline.candle_history, window_bars=scheduler.pipeline.window_bars
+        candle_history=scheduler.pipeline.candle_history, window_bars=scheduler.pipeline.window_bars,
+        market=getattr(scheduler.pipeline, "market", None), options=getattr(scheduler.pipeline, "options", None),
     )
     return compiled, members, pipeline, scheduler
 
@@ -445,7 +475,7 @@ async def preview_screener(
             ],
         }
 
-    return await asyncio.to_thread(run)
+    return await _scan_trial_answer(request, scope, uuid4().hex, run)
 
 
 @router.post("/screeners/past-results")
@@ -465,7 +495,7 @@ async def screener_past_results(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"ok": True, **found}
 
-    return await asyncio.to_thread(run)
+    return await _scan_trial_answer(request, scope, uuid4().hex, run)
 
 
 def _screener_warm_context(request: Request, scope: str, workflow_id: str):
@@ -501,8 +531,9 @@ async def screener_data_status(
     complete" without running the scan, so the operator can tell missing data
     apart from a genuine zero-match result.
     """
-    scheduler, document, members, resolved = _screener_warm_context(
-        request, scope, workflow_id
+    # Many small database reads: never on the event loop.
+    scheduler, document, members, resolved = await asyncio.to_thread(
+        _screener_warm_context, request, scope, workflow_id
     )
     warmer = getattr(scheduler.pipeline, "warmer", None)
     if warmer is None:
@@ -514,8 +545,8 @@ async def screener_data_status(
             "note": "this deployment has no candle warmer configured",
         }
     required = scheduler.pipeline.history_bars(document)
-    status = warmer.data_status(
-        members, session=str(getattr(document, "session", "") or ""), required_bars=required
+    status = await asyncio.to_thread(
+        warmer.data_status, members, session=str(getattr(document, "session", "") or ""), required_bars=required
     )
     needed = [row for row in status if row["warming"]]
     return {
@@ -552,18 +583,21 @@ async def warm_screener_candles(
     anything left over is reported as skipped so a second call continues.
     """
     enforce_same_origin(request)
-    scheduler, document, members, _resolved = _screener_warm_context(
-        request, scope, workflow_id
+    scheduler, document, members, _resolved = await asyncio.to_thread(
+        _screener_warm_context, request, scope, workflow_id
     )
     warmer = getattr(scheduler.pipeline, "warmer", None)
     if warmer is None:
         raise HTTPException(
             status_code=503, detail="this deployment has no candle warmer configured"
         )
-    outcome = await asyncio.to_thread(
+    outcome = await _scan_answer(
+        request, scope, f"candles:{workflow_id}",
         warmer.ensure_members, members, session=str(getattr(document, "session", "") or ""),
         required_bars=scheduler.pipeline.history_bars(document),
     )
+    if outcome is None:
+        return {"ok": True, "workflow_id": workflow_id, "status": "running"}
     return {
         "ok": True,
         "workflow_id": workflow_id,
@@ -579,26 +613,33 @@ async def trigger_screener_run(
     session_factory: Any = Depends(_alerts_db),
     idempotency_key: Optional[str] = Query(None),
 ):
-    """Manual run. The same idempotency key returns the original run."""
+    """Manual run. The same idempotency key returns the original run, or joins it
+    while it is ``running`` or still ``waiting`` behind another scan."""
     enforce_same_origin(request)
     _require_screener(session_factory, workflow_id, scope)
     scheduler = _screener_helper("_scheduler")(request)
     workflow, revision = _screener_helper("_owned_screener_revision")(
         request, scope, workflow_id
     )
-    # Off the event loop: a run may warm bounded candle history (network I/O)
-    # before evaluating, and blocking the API loop for that would stall every
-    # other request.
-    run = await asyncio.to_thread(
-        scheduler.execute_manual, workflow, revision, idempotency_key=idempotency_key
-    )
+    run_key = idempotency_key or uuid4().hex
+
+    def execute() -> tuple:
+        return (scheduler.execute_manual(workflow, revision, idempotency_key=run_key),)
+
+    # Never on the event loop or the app's shared threads: a run can read the
+    # broker for minutes before it evaluates.
+    answer = await _scan_answer(request, scope, f"run:{workflow_id}:{run_key}", execute)
+    run = answer[0] if answer else None
     if run is None:
         existing = scheduler.run_repo.get_run_by_occurrence(
-            scope, f"{workflow.id}:manual:{idempotency_key}"
+            scope, f"{workflow.id}:manual:{run_key}"
         )
+        run_id = str(existing.id) if existing is not None else None
+        if answer is None:
+            return {"ok": True, "run_id": run_id, "status": "running" if run_id else "waiting"}
         return {
             "ok": True,
-            "run_id": str(existing.id) if existing is not None else None,
+            "run_id": run_id,
             "status": "already_finalized",
             "detail": "the run for this idempotency key already exists",
         }

@@ -17,6 +17,15 @@ const REASONS: Record<string, string> = {
   beyond_top_n: "matches, below the cut",
   left_the_stock_list: "no longer in the stock list",
   rank_value_missing: "no value to rank by",
+  no_price_today: "no trade today",
+  price_basis_changed: "price changed by a split or bonus",
+  delivery_unknown: "delivery not published",
+  no_intraday_candles: "a candle within the day is missing",
+  no_candle_yet: "no finished candle yet today",
+  intraday_limit: "past the first 60 matches",
+  option_data_old: "option data is not current",
+  company_dates_unknown: "company dates could not be read",
+  no_option_data: "no longer near the money",
 };
 
 /** Why a stock is not on the list, in words. Unknown codes still read as words. */

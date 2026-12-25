@@ -34,6 +34,11 @@ reclaimed by another worker — the repository raises
 :class:`backend.workflows.repository.LeaseConflict`; the worker logs it,
 counts it as ``fenced`` in the ``run_once`` summary, and moves on.
 
+Holding: a message that is not urgent waits while its destination has quiet
+hours or a daily time (``backend.notifications.preferences``). It goes back to
+``pending`` with ``last_error='held'`` and no attempt is recorded. Everything
+that waited goes out as one message, also when the alert has ended meanwhile.
+
 Secret handling (pinned contract): channel rows carry ``secret_env`` — the
 name of the env var holding the secret. The worker merges that pointer into
 the destination before send (``token_env`` for telegram, ``url_env`` for
@@ -72,12 +77,13 @@ from backend.notifications.adapters import (
 from backend.notifications.message import (
     build_message,
     build_breadth_message,
+    build_bundle_message,
     build_run_message,
     build_screener_group_message,
-    build_screener_message,
     format_event_time,
 )
-from backend.notifications.repository import Delivery, SqlAlchemyNotificationRepository
+from backend.notifications.preferences import KEY as PREFERENCES, hold_until, quiet_until
+from backend.notifications.repository import HELD, Delivery, SqlAlchemyNotificationRepository
 from backend.workflows.repository import LeaseConflict, SignalEvent
 
 logger = logging.getLogger(__name__)
@@ -178,6 +184,7 @@ def make_resolver(
             instrument_key = str(subscription.get("instrument_key") or "-")
             template = subscription.get("message")
             expires_at = subscription.get("expires_at")
+            urgent = bool(subscription.get("urgent"))
             evidence = dict(event.evidence or {})
             subject, body = build_message(
                 rule_name=str(rule_name or "alert"),
@@ -191,7 +198,9 @@ def make_resolver(
             # Workflow-level event (no alert subscription exists): the context
             # lives entirely in the evidence, discriminated by message_kind.
             expires_at = None
+            urgent = bool((event.evidence or {}).get("urgent"))
             if event.run_id == "assistant-delivery":
+                urgent = True  # the owner confirmed this exact time
                 # Opt-in assistant pushes are sent only while the owner's stored
                 # confirmation still covers this message, channel and time.
                 from backend.assistant.delivery import push_deadline
@@ -209,6 +218,9 @@ def make_resolver(
             kind = evidence.get("message_kind")
             ist_str, utc_str = format_event_time(event.fired_at)
             if kind == "strategy_run":
+                # What a strategy sends itself may need action, and so does a failure.
+                key = str(event.occurrence_key)
+                urgent = ":news:" not in key or ":failed:" in key
                 # Run-scoped hosted-strategy notification: render the caller text
                 # with the run id; no workflow/alert shape is imposed.
                 subject, body = build_run_message(
@@ -235,24 +247,13 @@ def make_resolver(
                     ist_str=ist_str,
                     utc_str=utc_str,
                 )
-            elif kind == "screener_attachment" and evidence.get("members"):
-                # One run changed several instruments: one grouped message.
-                subject, body = build_screener_group_message(
-                    screener_name=str(evidence.get("screener") or "screener"),
-                    evidence=evidence,
-                    event_id=event.id,
-                    ist_str=ist_str,
-                    utc_str=utc_str,
-                )
             elif kind == "screener_attachment":
-                screener_name = str(evidence.get("screener") or "screener")
-                subject, body = build_screener_message(
-                    screener_name=screener_name,
+                # One run is one message, however many instruments it changed.
+                subject, body = build_screener_group_message(
+                    screener_name=str(evidence.get("screener") or "Scan"),
                     evidence=evidence,
                     event_id=event.id,
                     ist_str=ist_str,
-                    utc_str=utc_str,
-                    instrument_key=str(evidence.get("instrument_key") or "-"),
                 )
             else:
                 return None
@@ -264,6 +265,9 @@ def make_resolver(
             "subject": subject,
             "body": body,
             "expires_at": expires_at,
+            "urgent": urgent,
+            "preferences": (channel.destination or {}).get(PREFERENCES),
+            "fired_at": event.fired_at,
         }
 
     return resolve
@@ -308,7 +312,11 @@ class DeliveryWorker:
             "expired": 0,
             "fenced": 0,
         }
+        waited: dict[str, list[Delivery]] = {}
         for delivery in claimed:
+            if str(delivery.last_error or "").startswith(HELD):
+                waited.setdefault(delivery.channel_id, []).append(delivery)
+                continue
             # A batch claim is only a snapshot. Slow provider calls, large
             # batches, and fake-clock tests must not reuse the batch-start
             # timestamp for expiry, lease fencing, or retry scheduling.
@@ -336,9 +344,74 @@ class DeliveryWorker:
                 )
                 summary["fenced"] += 1
                 continue
-            if status in summary:
-                summary[status] += 1
+            if status in summary or status == "held":
+                summary[status] = summary.get(status, 0) + 1
+        for channel_id, group in waited.items():
+            bundle_now = now if explicit_now else self._now()
+            group = group + self.notification_repo.claim_held(channel_id, bundle_now)
+            for status in await self._send_bundle(channel_id, group, bundle_now, live_clock=not explicit_now):
+                summary[status] = summary.get(status, 0) + 1
         return summary
+
+    async def _send_bundle(
+        self, channel_id: str, group: list[Delivery], now: dt.datetime, *, live_clock: bool
+    ) -> list[str]:
+        """Send what waited for quiet hours or the daily time as one message."""
+        statuses: list[str] = []
+        channel = self.notification_repo.get_channel(channel_id)
+        quiet = quiet_until((channel.destination or {}).get(PREFERENCES), now) if channel is not None else None
+        ready: list[tuple[Delivery, dict]] = []
+        for delivery in group:
+            try:
+                if quiet is not None:  # the sender was down and quiet hours began again
+                    self.notification_repo.hold(delivery, quiet, now=now)
+                    statuses.append("held")
+                    continue
+                context = self.resolver(delivery.id)
+                if context is None or channel is None:
+                    self._record_outcome(delivery, DeliveryOutcome(
+                        status="permanent", detail=UNRESOLVABLE_CONTEXT_DETAIL), now)
+                    statuses.append("failed")
+                    continue
+                ready.append((delivery, dict(context)))
+            except LeaseConflict:
+                statuses.append("fenced")
+            except Exception as exc:
+                logger.exception("held delivery %s could not be prepared", delivery.id)
+                statuses.append(self._record_unexpected(delivery, exc, now, held=True))
+        if not ready:
+            return statuses
+        if live_clock:
+            now = self._now()
+        current = []
+        for delivery, context in ready:
+            try:
+                self._assert_claim_is_current(delivery, now)
+                current.append((delivery, context))
+            except LeaseConflict:
+                statuses.append("fenced")
+        if not current:
+            return statuses
+        context = current[0][1]
+        try:
+            subject, body = self._render(current[0][0], context, now) if len(current) == 1 else (
+                build_bundle_message([item for _delivery, item in current]))
+            adapter = self.adapter_factory(str(context.get("provider") or channel.provider))
+            outcome = await adapter.send(
+                context.get("destination") or merge_secret_env(channel.provider, channel.destination, channel.secret_env),
+                subject, body)
+        except Exception as exc:
+            logger.exception("bundle for channel %s failed", channel_id)
+            outcome = DeliveryOutcome(status="unknown", detail=str(exc) or type(exc).__name__)
+        done = self._now() if live_clock else now
+        # One wait for all, so that a retry is one message again.
+        jitter = random.random()
+        for delivery, _context in current:
+            try:
+                statuses.append(self._record_outcome(delivery, outcome, done, held=True, jitter=jitter))
+            except LeaseConflict:
+                statuses.append("fenced")
+        return statuses
 
     def _now(self) -> dt.datetime:
         return _as_utc(self.clock())
@@ -393,6 +466,12 @@ class DeliveryWorker:
                 now=now,
             )
             return "expired"
+
+        if not context.get("urgent"):
+            until = hold_until(context.get("preferences"), now)
+            if until is not None:
+                self.notification_repo.hold(delivery, until, now=now)
+                return "held"
 
         channel = self.notification_repo.get_channel(delivery.channel_id)
         if channel is None:
@@ -465,7 +544,10 @@ class DeliveryWorker:
             event_id=delivery.event_id,
         )
 
-    def _record_outcome(self, delivery: Delivery, outcome: DeliveryOutcome, now: dt.datetime) -> str:
+    def _record_outcome(
+        self, delivery: Delivery, outcome: DeliveryOutcome, now: dt.datetime,
+        *, held: bool = False, jitter: Optional[float] = None,
+    ) -> str:
         attempt_no = int(delivery.attempts or 0) + 1
         outcome_status = str(getattr(outcome, "status", "") or "unknown")
         detail = truncate_text(str(getattr(outcome, "detail", "") or ""), DETAIL_MAX_CHARS)
@@ -498,8 +580,10 @@ class DeliveryWorker:
                     last_error = MAX_ATTEMPTS_DETAIL
                     detail = truncate_text(f"{MAX_ATTEMPTS_DETAIL}; {detail}", DETAIL_MAX_CHARS)
                 else:
-                    jitter = random.random() * self.jitter_fraction * delay
-                    next_attempt_at = now + dt.timedelta(seconds=delay + jitter)
+                    spread = random.random() if jitter is None else jitter
+                    next_attempt_at = now + dt.timedelta(seconds=delay * (1 + spread * self.jitter_fraction))
+                    if held:  # it goes out with the others again
+                        last_error = f"{HELD}: {detail}"
 
         self.notification_repo.record_attempt(
             delivery.id,
@@ -524,13 +608,15 @@ class DeliveryWorker:
         prior_unknowns = self.notification_repo.count_attempts(delivery.id, outcome="unknown")
         return prior_unknowns >= self.max_unknown_retries
 
-    def _record_unexpected(self, delivery: Delivery, exc: Exception, now: dt.datetime) -> str:
+    def _record_unexpected(
+        self, delivery: Delivery, exc: Exception, now: dt.datetime, *, held: bool = False
+    ) -> str:
         """Best-effort record of an unexpected exception as an unknown outcome."""
         try:
             return self._record_outcome(
                 delivery,
                 DeliveryOutcome(status="unknown", detail=str(exc) or type(exc).__name__),
-                now,
+                now, held=held,
             )
         except LeaseConflict:
             raise  # fenced: counted by run_once

@@ -43,6 +43,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.notifications.preferences import KEY as PREFERENCES
 from backend.workflows.repository import Base, LeaseConflict, SignalEvent
 
 __all__ = [
@@ -52,6 +53,7 @@ __all__ = [
     "DELIVERY_STATUSES",
     "DEFAULT_LEASE_SECONDS",
     "LeaseConflict",
+    "HELD",
     "RunNotificationError",
     "SqlAlchemyNotificationRepository",
 ]
@@ -68,6 +70,8 @@ class RunNotificationError(Exception):
 
 DELIVERY_STATUSES = ("pending", "delivering", "delivered", "retrying", "failed", "expired")
 DEFAULT_LEASE_SECONDS = 120
+#: ``last_error`` of a message waiting for quiet hours or the daily bundle.
+HELD = "held"
 
 
 def _uuid() -> str:
@@ -218,7 +222,9 @@ class SqlAlchemyNotificationRepository:
     @staticmethod
     def _apply_channel_update(channel, provider, destination, secret_env, enabled):
         channel.provider = provider
-        channel.destination = dict(destination or {})
+        # Changing where messages go keeps when they may go.
+        kept = {PREFERENCES: channel.destination[PREFERENCES]} if PREFERENCES in (channel.destination or {}) else {}
+        channel.destination = {**kept, **(destination or {})}
         channel.secret_env = secret_env
         channel.enabled = bool(enabled)
         return channel
@@ -315,9 +321,9 @@ class SqlAlchemyNotificationRepository:
         finally:
             session.close()
 
-    def _claim_deliveries(self, session, now, limit, lease_seconds):
+    def _claim_deliveries(self, session, now, limit, lease_seconds, guard=None):
         lease_until = now + timedelta(seconds=max(1, lease_seconds))
-        guard = self._claimable_guard(now)
+        guard = self._claimable_guard(now) if guard is None else guard
         order_by = (Delivery.created_at.asc(), Delivery.id.asc())
 
         bind = session.bind
@@ -353,6 +359,54 @@ class SqlAlchemyNotificationRepository:
             if result.rowcount == 1:
                 claimed.append(session.get(Delivery, delivery_id))
         return claimed
+
+    def set_preferences(self, owner_id: str, channel_id: str, preferences: dict) -> Optional["ChannelReference"]:
+        """Store when a destination may be messaged. Applies to messages from now on."""
+        session = self._session()
+        try:
+            channel = session.get(ChannelReference, channel_id)
+            if channel is None or channel.owner_id != owner_id:
+                return None
+            rest = {key: value for key, value in (channel.destination or {}).items() if key != PREFERENCES}
+            channel.destination = {**rest, **({PREFERENCES: preferences} if preferences else {})}
+            session.commit()
+            return channel
+        finally:
+            session.close()
+
+    def hold(self, delivery: "Delivery", until: datetime, *, now: datetime) -> None:
+        """Put a claimed message back until ``until``. This is not a send attempt."""
+        session = self._session()
+        try:
+            moved = session.execute(
+                update(Delivery)
+                .where(
+                    Delivery.id == delivery.id, Delivery.status == "delivering",
+                    Delivery.lease_until == delivery.lease_until, Delivery.lease_until > now,
+                )
+                .values(status="pending", next_attempt_at=until, lease_until=None, last_error=HELD, updated_at=now)
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            session.commit()
+        finally:
+            session.close()
+        if not moved:
+            raise LeaseConflict(f"delivery {delivery.id}: lease expired or reclaimed")
+
+    def claim_held(self, channel_id: str, now: datetime, *, limit: int = 200) -> List["Delivery"]:
+        """Claim the other held messages of a destination that are due, to send as one."""
+        session = self._session()
+        try:
+            guard = and_(
+                Delivery.channel_id == channel_id, Delivery.last_error.startswith(HELD), self._claimable_guard(now))
+            claimed = self._claim_deliveries(session, now, int(limit), DEFAULT_LEASE_SECONDS, guard=guard)
+            session.commit()
+            return claimed
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
 
     def record_attempt(
         self,

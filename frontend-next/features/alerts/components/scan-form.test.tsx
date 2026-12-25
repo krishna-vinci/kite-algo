@@ -7,7 +7,7 @@ import {
   patchAlertsWorkflow, previewScan, triggerAlertsScreenerRun,
 } from "@/features/alerts/api";
 import capabilities from "@/features/alerts/lib/scan-capabilities.fixture.json";
-import { emptyScan, makeRule, type ScanDraft } from "@/features/alerts/lib/scan";
+import { RULE_TEMPLATES, emptyScan, makeRule, type ScanDraft } from "@/features/alerts/lib/scan";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 
 import { ScanForm } from "./scan-form";
@@ -72,6 +72,40 @@ describe("ScanForm", () => {
     expect(screen.getByRole("listitem", { name: "Bearish engulfing candle" })).toBeInTheDocument();
   });
 
+  it("adds rules within the day and repeats in market hours", async () => {
+    show(start({ must: [breakout()] }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add a rule within the day" }));
+    fireEvent.click(screen.getByRole("button", { name: "Price crosses the day's VWAP" }));
+    fireEvent.change(screen.getByLabelText("Candles within the day"), { target: { value: "5minute" } });
+    fireEvent.change(screen.getByLabelText("Run it"), { target: { value: "5m" } });
+    expect(screen.getByRole("button", { name: "Test on the past" })).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(/Use today’s price so far/));
+    fireEvent.click(screen.getByRole("button", { name: "Save and run" }));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalled());
+    expect(sent().stages[1]).toMatchObject({ timeframe: "5minute", input: "scan" });
+    expect(sent().screener).toMatchObject({ live: true, schedule: { every: "5m", calendar: "nse_equity" } });
+  });
+
+  it("says that repeating a scan of completed days finds nothing new", async () => {
+    show(start({ must: [breakout()] }));
+    fireEvent.change(await screen.findByLabelText("Run it"), { target: { value: "15m" } });
+    expect(screen.getByText(/change once a day/)).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(/Use today’s price so far/));
+    expect(screen.queryByText(/change once a day/)).not.toBeInTheDocument();
+  });
+
+  it("offers option values for the option list only", async () => {
+    show(start({
+      universe: { union: [{ kind: "index", name: "NIFTY options near the money" }], exclude: [], deduplicate: true },
+      rank: { by: { kind: "field", name: "option.oi_change_pct" }, direction: "desc" },
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Fresh option selling/ }));
+    expect(screen.getByRole("listitem", { name: "Open interest change today is at least 10%" })).toBeInTheDocument();
+    expect(screen.queryByText("Then, within the day")).not.toBeInTheDocument();
+    expect(within(screen.getByLabelText("Rank by")).queryByText("RSI")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save and run" })).toBeEnabled();
+  });
+
   it("tries the unsaved scan and marks the result old when a rule changes", async () => {
     vi.mocked(previewScan).mockResolvedValue({
       ok: true, status: "partial", coverage: { expected: 500, evaluated: 498 }, data_freshness: { candle_dates: ["2026-12-24"] }, not_checked: { no_data: 2 },
@@ -120,6 +154,11 @@ describe("ScanForm", () => {
       { id: "top", trigger: "top_n", channels: ["phone"], top_n: 5 }, { id: "entry", trigger: "entry", channels: ["phone"] },
     ]);
     expect(triggerAlertsScreenerRun).not.toHaveBeenCalled();
+  });
+
+  it("does not offer a past test for company dates", async () => {
+    show(start({ must: [makeRule(RULE_TEMPLATES.find((item) => item.group === "Company dates")!.seed, features)] }));
+    expect(await screen.findByText(/Company dates cannot be tested on the past/)).toBeInTheDocument();
   });
 
   it("never saves twice when switching on fails", async () => {

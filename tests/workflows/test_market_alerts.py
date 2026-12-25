@@ -242,3 +242,32 @@ def test_a_chosen_end_date_ends_the_alert_quietly(world):
     assert end(world, service, at(24, 15, 31)) == 1
     with world[0]() as session:
         assert session.query(SignalEvent).count() == 0
+
+
+def test_a_snoozed_alert_goes_on_by_itself_and_fires_nothing_it_missed(world):
+    from backend.workflows.expiry import resume_snoozed_alerts
+    from backend.workflows.repository import snoozed_until
+
+    factory, repo = world
+    workflow, _ = watch(world)
+    until = at(24, 11, 0)
+
+    def pause(paused, until=None):
+        with factory() as session:
+            repo.set_workflow_paused(workflow.id, paused, db=session, until=until)
+            session.commit()
+
+    def stored():
+        with factory() as session:
+            return snoozed_until(session, workflow.id)
+
+    pause(True, until)
+    assert stored() == until.isoformat() and repo.list_active_subscriptions() == []
+    assert resume_snoozed_alerts(repo, factory, now=at(24, 10, 59)) == 0
+    assert resume_snoozed_alerts(repo, factory, now=until) == 1
+    (sub,) = repo.list_active_subscriptions()
+    assert "watching_since" in sub.config and "snoozed_until" not in sub.config and stored() is None
+    # Pausing again without a time, or resuming early, forgets the old snooze.
+    pause(True, until)
+    pause(True)
+    assert stored() is None and resume_snoozed_alerts(repo, factory, now=at(25, 11, 0)) == 0

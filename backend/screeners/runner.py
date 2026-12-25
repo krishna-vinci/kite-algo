@@ -13,6 +13,9 @@ Honest data semantics:
 
 - coherent cutoff: only completed daily candles with ``ts <= as_of`` are
   consumed — a run never sees future or incomplete candles;
+- today's prices so far are added only when the scan asks for them, and are
+  marked as unfinished; candles within the day are read after the daily rules,
+  for the stocks that passed them, and only completed ones count;
 - missing data is NOT a failed match: a member without data, with unknown
   conditions (insufficient history, missing fundamentals) or without a rank
   value is EXCLUDED with a typed reason and reported in run coverage;
@@ -33,6 +36,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import time
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -51,12 +56,14 @@ from backend.screeners.candle_warming import (
     daily_session_is_final,
 )
 from backend.alerts import predicates as _predicates
-from backend.alerts.explain import describe_condition, describe_reading, describe_value
-from backend.alerts.rule_features import CROSS_SECTION
+from backend.alerts.explain import candle_words, describe_condition, describe_reading, describe_value
+from backend.alerts.rule_features import CROSS_SECTION, DELIVERY
 from backend.workflows.feature_engine import FeatureSpec, feature_series, required_history, series_value
 from backend.workflows.feature_planner import build_subscription_plan, collect_operand_specs, stage_chain
 from backend.workflows.models import Operand, WorkflowDocument
-from backend.workflows.registry import MAX_SCAN_BARS, feature_params, operand_uses_fundamentals
+from backend.workflows.registry import (
+    MAX_SCAN_BARS, TIMEFRAME_SECONDS, feature_params, is_option_scan, operand_uses_fundamentals, uses_events,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +80,18 @@ NIFTY = "NSE:NIFTY 50"
 # Fewer than this many stocks with a return do not make a sector average.
 MIN_SECTOR_STOCKS = 3
 SPARE_BARS = 10
+# Stocks one scan reads candles within the day for, and for how long. Each takes
+# one of the three history requests a second the whole app shares.
+MAX_INTRADAY_STOCKS = 60
+INTRADAY_SECONDS = 90.0
+# A previous close this far from the stored one means a split or a bonus.
+PRICE_BASIS_GAP = 0.02
+DAY_MINUTES = 375
+UNKNOWN_REASONS = (
+    "insufficient_history", "condition_unknown", "fundamentals_unknown", "delivery_unknown",
+    "no_intraday_candles", "no_candle_yet", "intraday_limit", "option_data_old", "no_option_data",
+    "company_dates_unknown",
+)
 # How long after a match its result is measured, in sessions.
 RESULT_SESSIONS = (1, 5, 20)
 
@@ -82,12 +101,13 @@ class _Plan:
     """What one scan reads and evaluates."""
 
     terminal: Any
-    ancestors: tuple = ()
     specs: tuple = ()
     aliases: tuple = ()
     depth: int = 1
     bars: int = DEFAULT_WINDOW_BARS
     uses_weekly: bool = False
+    stages: tuple = ()  # the stages this plan evaluates
+    intraday: tuple = ()  # (candle size, _Plan) for candles within the day
 
 
 class _KnownAt(dict):
@@ -201,8 +221,12 @@ class ScreenerPipeline:
         candle_history,
         window_bars: int = _DEFAULT_WINDOW_BARS,
         warmer: Any = None,
+        market: Any = None,
+        options: Any = None,
     ) -> None:
         self.candle_history = candle_history
+        self.market = market  # MarketReads: today's prices, candles within the day, delivery
+        self.options = options  # OptionArchive
         self.window_bars = max(30, int(window_bars))
         self.warmer = warmer
 
@@ -222,6 +246,8 @@ class ScreenerPipeline:
         fundamentals context (production: FundamentalsLoader). The result is
         pure — persistence and attachments live with the caller.
         """
+        if is_option_scan(document):
+            return self._evaluate_options(document, members, as_of)
         plan = self._plan(document)
         terminal = plan.terminal
         session = str(getattr(document, "session", "") or "")
@@ -251,10 +277,14 @@ class ScreenerPipeline:
         # observations several sessions apart into a one-day move or cross.
         calendar = getattr(self.candle_history, "completed_nse_days", None)
         days = calendar(as_of, plan.bars) if session == "nse_equity" and calendar else None
-        others = self._cross_section(plan, universe_members, as_of, session=session, days=days)
+        today, barred = None, {}
+        if document.screener is not None and document.screener.live and days is not None:
+            days, today, barred = self._today(plan, universe_members, as_of, days, session)
+        others = self._cross_section(plan, universe_members, as_of, session=session, days=days, today=today)
 
+        events = self.market.events(as_of) if self.market is not None and uses_events(document) else None
         for key in universe_members:
-            bars, dropped_forming = self._bars(key, as_of, session=session, days=days, limit=plan.bars)
+            bars, dropped_forming = self._bars(key, as_of, session=session, days=days, limit=plan.bars, today=today)
             forming_excluded += dropped_forming
             if bars:
                 latest_ts = bars[-1].ts
@@ -266,23 +296,27 @@ class ScreenerPipeline:
                     MemberResult(
                         instrument_key=key,
                         matched=None,
-                        exclusion_reason="no_data",
+                        exclusion_reason=barred.get(key, "no_data"),
                         values={"expected_bars": plan.bars},
                     )
                 )
                 continue
             context = dict(context_loader(key) or {}) if context_loader is not None else {}
+            if events is not None:
+                context.update(events(key))
             result = self._evaluate_member(document, plan, key, bars, context, as_of, others)
             if result.exclusion_reason == "insufficient_history" and key in young:
                 result.exclusion_reason = "listed_recently"
             results.append(result)
 
+        if plan.intraday:
+            self._within_the_day(document, plan, results, as_of)
         if terminal is not None and document.screener is not None and document.screener.rank is not None:
             self._rank(results, document.screener.rank, document.screener.top_n)
 
-        evaluated = sum(1 for r in results if r.exclusion_reason != "no_data")
+        evaluated = sum(1 for r in results if r.exclusion_reason not in ("no_data", *barred.values()))
         unavailable = expected - evaluated
-        unknown_conditions = sum(1 for r in results if r.exclusion_reason in ("insufficient_history", "condition_unknown", "fundamentals_unknown"))
+        unknown_conditions = sum(1 for r in results if r.exclusion_reason in UNKNOWN_REASONS)
         rank_missing = sum(1 for r in results if r.exclusion_reason == "rank_value_missing")
         passed = [r for r in results if r.passed]
         complete = unavailable == 0 and unknown_conditions == 0 and rank_missing == 0
@@ -311,6 +345,11 @@ class ScreenerPipeline:
             freshness["input_members_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
         # A maximum alone can conceal a late member behind another symbol.
         freshness["candle_dates"] = sorted(candle_dates)
+        if today:
+            freshness["today_so_far"] = max(bar.received_at for bar, _close in today.values()).isoformat()
+        candles = [r.values["intraday_ts"] for r in results if "intraday_ts" in r.values]
+        if candles:
+            freshness["intraday_ts"] = max(candles)
         weekly = {tuple(r.values["weekly_close_dates"]) for r in results if "weekly_close_dates" in r.values}
         if weekly:
             freshness["weekly_close_dates"] = list(next(iter(weekly))) if len(weekly) == 1 else []
@@ -349,14 +388,22 @@ class ScreenerPipeline:
                 "Past results need rules based on price and volume. Only the latest company "
                 "results are stored, so using them for earlier days would be looking ahead."
             )
+        if uses_events(document):
+            raise ValueError("Past results cannot use company dates. Only dates still to come are known.")
+        if is_option_scan(document):
+            raise ValueError("Past results are for stocks. The option archive is too short to test a scan on.")
         sessions = max(5, min(int(sessions), 250))
         plan = self._plan(document, extra_bars=sessions)
         if plan.terminal is None:
             raise ValueError("This scan has no rules to test.")
+        if plan.intraday:
+            raise ValueError("Past results need rules on daily candles. Candles within the day are not stored.")
+        if room := self._delivery_reach(plan):
+            sessions = min(sessions, room)
         session = str(getattr(document, "session", "") or "")
         calendar = getattr(self.candle_history, "completed_nse_days", None)
         days = calendar(as_of, plan.bars) if session == "nse_equity" and calendar else None
-        others = self._cross_section(plan, members, as_of, session=session, days=days)
+        others = self._cross_section(plan, members, as_of, session=session, days=days, tail=sessions + 1)
         rank = document.screener.rank if document.screener else None
         top_n = document.screener.top_n if document.screener else None
 
@@ -435,7 +482,8 @@ class ScreenerPipeline:
 
     # ------------------------------------------------------------------
     def _bars(
-        self, instrument_key: str, as_of: datetime, *, session: str = "", days=None, limit: Optional[int] = None
+        self, instrument_key: str, as_of: datetime, *, session: str = "", days=None, limit: Optional[int] = None,
+        today: Optional[dict] = None,
     ) -> tuple[List[Observation], int]:
         """Bars a run may consume, and how many were dropped as still forming.
 
@@ -446,7 +494,11 @@ class ScreenerPipeline:
         until the exchange has closed and the provider row has settled
         (``applies_daily_finality``). For NSE equities, use consecutive sessions
         ending at the last verified close, including on manual intraday runs.
+        ``today`` holds each stock's unfinished candle when the scan asked for it;
+        a stock without one has no bars at all.
         """
+        if today is not None and instrument_key not in today:
+            return [], 0
         # A stored candle on a day the calendar calls closed is dropped below, so
         # read a few more than needed or the oldest session would be missing.
         wanted = limit or self.window_bars
@@ -477,7 +529,152 @@ class ScreenerPipeline:
                     break
                 consumed.append(by_day[day])
             consumed.reverse()
+        if today is not None and consumed:
+            consumed.append(today[instrument_key][0])
         return consumed, forming
+
+    def _today(self, plan: _Plan, members: Sequence[str], as_of: datetime, days: list, session: str) -> tuple:
+        """Completed days before today, today's unfinished candles, and why a stock has none.
+
+        Before the market opens, or on a day without trading, there is no "today"
+        and the scan reads the last completed day."""
+        day = as_of.astimezone(IST).date()
+        hours = self.market.hours(day) if self.market is not None else None
+        if hours is None or as_of.astimezone(IST).time() < hours[0]:
+            return days, None, {}
+        days = [item for item in days if item != day]
+        wanted = [*members, *([NIFTY] if any(s.function == "vs_nifty" for s in plan.specs) else [])]
+        found = self.market.quotes(wanted, as_of)
+        today, barred = {}, {}
+        for key in wanted:
+            if key not in found:
+                barred[key] = "no_price_today"
+                continue
+            stored, _ = self._bars(key, as_of, session=session, days=days, limit=1)
+            before, close = _finite(stored[-1].close) if stored else None, found[key][1]
+            if before and close and abs(close / before - 1.0) > PRICE_BASIS_GAP:
+                barred[key] = "price_basis_changed"
+                continue
+            today[key] = found[key]
+        return days, today, barred
+
+    def _within_the_day(self, document: WorkflowDocument, plan: _Plan, results: List[MemberResult], as_of: datetime) -> None:
+        """Check the rules on 5, 15 or 60 minute candles, for stocks that met the daily ones."""
+        started = time.monotonic()
+        rank = document.screener.rank if document.screener else None
+        waiting = [result for result in results if result.passed]
+        if rank is not None:
+            best_first = rank.direction == "desc"
+            waiting.sort(key=lambda r: (-(r.score or 0.0) if best_first else r.score or 0.0, r.instrument_key))
+        local = as_of.astimezone(IST)
+        hours = self.market.hours(local.date()) if self.market is not None else None
+        open_today = hours is not None and local.time() >= hours[0]
+        calendar = getattr(self.candle_history, "completed_nse_days", None)
+
+        def drop(result: MemberResult, reason: str) -> None:
+            result.matched, result.passed, result.exclusion_reason = None, False, reason
+
+        for position, result in enumerate(waiting):
+            if position >= MAX_INTRADAY_STOCKS or time.monotonic() - started > INTRADAY_SECONDS:
+                drop(result, "intraday_limit")
+                continue
+            for size, layer in plan.intraday:
+                per_day = DAY_MINUTES * 60 / TIMEFRAME_SECONDS[size]
+                days = list(calendar(as_of, max(2, math.ceil(layer.bars / per_day) + 1))) if calendar else []
+                if open_today and local.date() not in days:
+                    days.append(local.date())
+                try:
+                    candles = self.market.candles(result.instrument_key, size, days, as_of) if self.market else []
+                except Exception:
+                    logger.warning("no %s candles for %s", size, result.instrument_key, exc_info=True)
+                    candles = []
+                if not candles:
+                    drop(result, "no_intraday_candles")
+                    break
+                if open_today and bar_session_date(candles[-1].ts) != local.date():
+                    drop(result, "no_candle_yet")
+                    break
+                series = self._series(layer, result.instrument_key, candles, {}, local.date())
+                points = [
+                    ScanPoint(candles[index], {}, _KnownAt(series, index))
+                    for index in range(max(0, len(candles) - layer.depth), len(candles))
+                ]
+                matched = self._matches(layer, points)
+                if matched is None:
+                    drop(result, "insufficient_history")
+                    break
+                if not matched:
+                    result.matched, result.passed, result.exclusion_reason = False, False, "condition_filter"
+                    break
+                ended = candles[-1].ts + timedelta(seconds=TIMEFRAME_SECONDS[size])
+                result.values["intraday_ts"] = max(result.values.get("intraday_ts", ""), ended.isoformat())
+                result.values["checks"] = result.values.get("checks", []) + _checks(layer, points, size)
+
+    # ------------------------------------------------------------------
+    def _evaluate_options(self, document: WorkflowDocument, members: Sequence[str], as_of: datetime) -> dict:
+        """Check option contracts against the recorded five-minute samples."""
+        terminal = self._terminal_stage(document)
+        stages = (terminal, *stage_chain(document, terminal.id)) if terminal is not None else ()
+        plan = _Plan(terminal, depth=max((scan_depth(stage) for stage in stages), default=1), stages=stages)
+        local = as_of.astimezone(IST)
+        calendar = getattr(self.candle_history, "completed_nse_days", None)
+        last = next(iter(calendar(as_of, 1)), None) if calendar else None
+        hours = self.market.hours(local.date()) if self.market is not None else None
+        samples = self.options.current(as_of, hours, last) if self.options is not None else []
+        ranks = [self.options.iv_rank(sample) for sample in samples[-plan.depth:]]
+        rank = document.screener.rank if document.screener else None
+        results: List[MemberResult] = []
+        for key in [str(member) for member in members]:
+            if not samples or not plan.stages:
+                results.append(MemberResult(key, None, "option_data_old" if plan.stages else "no_pipeline_stage"))
+                continue
+            points = []
+            for sample, (iv_rank, _sessions) in zip(samples[-plan.depth:], ranks):
+                context = self.options.values(sample, key)
+                if iv_rank is not None:
+                    context["option.iv_rank"] = iv_rank
+                points.append(ScanPoint(Observation(
+                    ts=sample.slot, epoch_id="options", close=context.get("option.premium"), final=True), context, {}))
+            newest = points[-1].context
+            values = {**newest, "close": newest.get("option.premium"), "change_pct": newest.get("option.premium_change_pct"), "candle_ts": samples[-1].observed_at.isoformat()}
+            if key not in samples[-1].contracts:
+                results.append(MemberResult(key, None, "no_option_data", values))
+                continue
+            matched = self._matches(plan, points)
+            if not matched:
+                results.append(MemberResult(
+                    key, matched, "condition_unknown" if matched is None else "condition_filter", values))
+                continue
+            values["checks"] = _checks(plan, points, "5minute")
+            score = self._score(rank.by, points[-1].obs, newest, {}) if rank else None
+            if rank is not None and score is None:
+                results.append(MemberResult(key, True, "rank_value_missing", values))
+                continue
+            if score is not None:
+                values["score"] = score
+            results.append(MemberResult(key, True, None, values, score=score, passed=True))
+        if rank is not None:
+            self._rank(results, rank, document.screener.top_n)
+        counted = {name: sum(r.exclusion_reason == name for r in results) for name in (*UNKNOWN_REASONS, "rank_value_missing")}
+        missing = counted.pop("rank_value_missing")
+        without = counted.pop("option_data_old") + counted.pop("no_option_data")
+        unknown = sum(counted.values())
+        complete = bool(results) and not (without or missing or unknown)
+        coverage = {
+            "expected": len(results), "evaluated": len(results) - without, "unavailable": without,
+            "unknown_conditions": unknown, "rank_value_missing": missing,
+            "qualifying": sum(r.passed for r in results), "complete": complete,
+        }
+        freshness = {"as_of": as_of.isoformat(), "candle_max_ts": None, "candle_dates": []}
+        if samples:
+            freshness.update(
+                candle_max_ts=samples[-1].observed_at.isoformat(), option_expiry=samples[-1].expiry,
+                iv_rank_sessions=ranks[-1][1],
+            )
+        return {
+            "members": results, "coverage": coverage, "data_freshness": freshness,
+            "status": "complete" if complete else "partial" if len(results) > without else "failed",
+        }
 
     @staticmethod
     def _ts(bar: Any) -> Optional[datetime]:
@@ -555,31 +752,78 @@ class ScreenerPipeline:
         if terminal is None:
             return _Plan(None, bars=self.window_bars, uses_weekly=uses_weekly)
         subscription = build_subscription_plan(document, terminal.id)
-        ancestors = tuple(stage for stage, _timeframe in subscription.layers)
+        chain = (terminal, *(stage for stage, _timeframe in subscription.layers))
+        daily = tuple(stage for stage in chain if stage.timeframe in (None, "day"))
+        intraday = []
+        for size in sorted({stage.timeframe for stage in chain if stage not in daily}, key=lambda s: -TIMEFRAME_SECONDS[s]):
+            stages = tuple(stage for stage in chain if stage.timeframe == size)
+            inside = tuple(spec for timeframe, spec in subscription.specs if timeframe == size)
+            reach = max(scan_depth(stage) for stage in stages)
+            intraday.append((size, _Plan(
+                stages[0], specs=inside, depth=reach, stages=stages,
+                bars=min(MAX_SCAN_BARS, required_history(inside)[1] + reach - 1),
+            )))
         needs = {("day", "", spec) for timeframe, spec in subscription.specs if timeframe == "day"}
         if rank is not None:
             collect_operand_specs(rank.by, "day", needs)
         specs = tuple({spec.feature_id: spec for _tf, _tag, spec in needs}.values())
-        depth = max(scan_depth(stage) for stage in (terminal, *ancestors))
+        depth = max((scan_depth(stage) for stage in daily), default=1)
         _least, wanted = required_history(specs)
         bars = max(self.window_bars, min(MAX_SCAN_BARS, wanted + depth - 1) + extra_bars)
         aliases = tuple((name, feature_id) for name, timeframe, feature_id in subscription.stage_aliases if timeframe == "day")
-        return _Plan(terminal, ancestors, specs, aliases, depth, bars, uses_weekly)
+        return _Plan(terminal, specs, aliases, depth, bars, uses_weekly, daily, tuple(intraday))
 
-    def _cross_section(self, plan: _Plan, members: Sequence[str], as_of: datetime, *, session: str, days) -> dict:
+    @staticmethod
+    def _delivery_reach(plan: _Plan) -> int:
+        """Past sessions the delivery files kept in memory can cover, or 0 without such a rule."""
+        from backend.screeners.market_reads import DELIVERY_DAYS
+
+        spans = [int(feature_params(s.function, s.params).get("period", 0)) for s in plan.specs if s.function in DELIVERY]
+        return max(5, DELIVERY_DAYS - max(spans) - plan.depth - 2) if spans else 0
+
+    def _delivery(self, plan: _Plan, members: Sequence[str], days, today: Optional[dict], tail: int) -> dict:
+        """Delivery percentages as they were known at each close: the day before's."""
+        wanted = [spec for spec in plan.specs if spec.function in DELIVERY]
+        if not wanted or self.market is None or not days:
+            return {spec.feature_id: {} for spec in wanted}
+        spans = {spec.feature_id: int(feature_params(spec.function, spec.params).get("period", 0)) for spec in wanted}
+        now = [bar_session_date(bar.ts) for bar, _close in (today or {}).values()][:1]
+        dates = [*now, *days]  # newest first; the newest day's own file is never read
+        read = self.market.delivery(dates[1 : tail + max(spans.values()) + 1])
+        out: dict = {}
+        for spec in wanted:
+            over = spans[spec.feature_id]
+            values: Dict[str, dict] = {}
+            for key in members:
+                rows = values.setdefault(key, {})
+                for index, day in enumerate(dates[:tail]):
+                    # The average leaves out the day it is compared with.
+                    used = dates[index + 2 : index + 2 + over] if over else dates[index + 1 : index + 2]
+                    found = [read(key, item) for item in used]
+                    if len(found) == (over or 1) and None not in found:
+                        rows[day] = sum(found) / len(found)
+            out[spec.feature_id] = values
+        return out
+
+    def _cross_section(
+        self, plan: _Plan, members: Sequence[str], as_of: datetime, *, session: str, days,
+        today: Optional[dict] = None, tail: int = 0,
+    ) -> dict:
         """Values that compare a stock with others: ``{feature_id: {stock: {day: value}}}``.
 
         Every return covers the same sessions for both sides. A side that has no
         candle on either end is left out, never estimated.
         """
-        wanted = [spec for spec in plan.specs if spec.function in CROSS_SECTION]
+        offset = max((spec.offset for spec in plan.specs if spec.function in DELIVERY), default=0)
+        out = self._delivery(plan, members, days, today, tail + plan.depth + offset)
+        wanted = [spec for spec in plan.specs if spec.function in CROSS_SECTION and spec.function not in DELIVERY]
         if not wanted:
-            return {}
+            return out
         periods = {int(feature_params(spec.function, spec.params)["period"]) for spec in wanted}
         needs_list = any(spec.function != "vs_nifty" for spec in wanted)
 
         def returns(key: str) -> Dict[int, dict]:
-            bars, _ = self._bars(key, as_of, session=session, days=days, limit=plan.bars)
+            bars, _ = self._bars(key, as_of, session=session, days=days, limit=plan.bars, today=today)
             closes = [(bar_session_date(bar.ts), _finite(bar.close)) for bar in bars]
             out: Dict[int, dict] = {}
             for period in periods:
@@ -595,7 +839,6 @@ class ScreenerPipeline:
         sectors: Dict[str, str] = {}
         if any(spec.function == "vs_sector" for spec in wanted):
             sectors = getattr(self.candle_history, "sectors", dict)()
-        out: dict = {}
         for spec in wanted:
             period = int(feature_params(spec.function, spec.params)["period"])
             values: Dict[str, dict] = {key: {} for key in members}
@@ -677,7 +920,7 @@ class ScreenerPipeline:
     @staticmethod
     def _matches(plan: _Plan, points: Sequence[ScanPoint]) -> Optional[bool]:
         """Whether the newest point meets every layer. Unknown stays unknown."""
-        flags = [evaluate_scan_stage(stage, points) for stage in (plan.terminal, *plan.ancestors)]
+        flags = [evaluate_scan_stage(stage, points) for stage in plan.stages]
         return None if None in flags else all(flags)
 
     def _evaluate_member(
@@ -703,6 +946,8 @@ class ScreenerPipeline:
             "volume": _finite(getattr(latest, "volume", None)),
             "candle_ts": self._ts(latest).isoformat() if self._ts(latest) else None,
         }
+        if getattr(latest, "received_at", None) is not None:
+            values["so_far"] = latest.received_at.isoformat()
         if plan.uses_weekly:
             weekly = self._weekly_change(bars, as_of_day)
             if weekly is not None:
@@ -723,6 +968,13 @@ class ScreenerPipeline:
                 str(k).startswith("fundamentals.") for k in context
             ):
                 reason = "fundamentals_unknown"
+            elif uses_events(document) and not any(str(k).startswith("event.") for k in context):
+                reason = "company_dates_unknown"
+            elif any(
+                point.features.get(spec.feature_id) is None
+                for point in points for spec in plan.specs if spec.function in DELIVERY
+            ):
+                reason = "delivery_unknown"
             elif len(bars) < plan.depth or any(
                 point.features.get(spec.feature_id) is None for point in points for spec in plan.specs
             ):
@@ -793,19 +1045,22 @@ def _summary(entries: Sequence[dict], ahead: int) -> dict:
     }
 
 
-def _checks(plan: _Plan, points: Sequence[ScanPoint]) -> List[dict]:
+def _checks(plan: _Plan, points: Sequence[ScanPoint], size: str = "day") -> List[dict]:
     """Why a stock matched: each rule in words with the values that were used."""
     rows = []
-    for stage in (plan.terminal, *plan.ancestors):
-        for group, cond, met, value, level, point in _predicates.scan_checks(stage, points):
-            row = {"rule": describe_condition(cond), "name": describe_value(cond.left), "met": met, "value": value}
-            if value is not None:
-                row["shown"] = describe_reading(cond, value)
-            if group == "not_conditions":
-                row["unwanted"] = True
-            if cond.right.kind != "value":
-                row["against"], row["limit"] = describe_value(cond.right), level
-            if point is not points[-1]:
-                row["on"] = bar_session_date(point.obs.ts).isoformat()
-            rows.append(row)
+    with candle_words(size):
+        for stage in plan.stages:
+            for group, cond, met, value, level, point in _predicates.scan_checks(stage, points):
+                row = {"rule": describe_condition(cond), "name": describe_value(cond.left), "met": met, "value": value}
+                if size != "day":
+                    row["candles"] = size
+                if value is not None:
+                    row["shown"] = describe_reading(cond, value)
+                if group == "not_conditions":
+                    row["unwanted"] = True
+                if cond.right.kind != "value":
+                    row["against"], row["limit"] = describe_value(cond.right), level
+                if point is not points[-1]:
+                    row["on"] = bar_session_date(point.obs.ts).isoformat() if size == "day" else point.obs.ts.isoformat()
+                rows.append(row)
     return rows

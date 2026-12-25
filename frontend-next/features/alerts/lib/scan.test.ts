@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import capabilities from "@/features/alerts/lib/scan-capabilities.fixture.json";
 import {
-  READY_MADE, RULE_TEMPLATES, applyReadyMade, documentToScan, emptyScan, makeRule, offeredTemplates, ruleIssue, ruleText, scanIssues,
+  OPTIONS_LIST, OPTION_READY_MADE, READY_MADE, RULE_TEMPLATES, applyReadyMade, documentToScan, emptyScan, makeRule, offeredTemplates, ruleIssue, ruleText, scanIssues,
   scanToDocument, type ScanDraft,
 } from "@/features/alerts/lib/scan";
-import { resultRows, resultsCsv } from "@/features/alerts/lib/scan-results";
+import { pricesText, resultRows, resultsCsv } from "@/features/alerts/lib/scan-results";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 
 const server = capabilities as unknown as AlertsCapabilities;
@@ -25,8 +25,18 @@ describe("scan rules", () => {
     }
   });
 
+  it.each(["inside", "option"] as const)("offers finished %s rules", (place) => {
+    const offered = offeredTemplates(server, place);
+    expect(offered.length).toBeGreaterThan(10);
+    for (const { seed, title } of offered) {
+      const rule = makeRule(seed, features);
+      expect(ruleIssue(rule, features), title).toBeNull();
+      expect(ruleText(rule, features, place), title).not.toMatch(/undefined|NaN|\{|_|\bdays?\b(?! before)/);
+    }
+  });
+
   it("offers every listed calculation somewhere", () => {
-    const used = new Set(RULE_TEMPLATES.flatMap(({ seed }) => [seed.left, seed.right]).flatMap((side) => (Array.isArray(side) ? [side[0]] : [])));
+    const used = new Set([...RULE_TEMPLATES, ...offeredTemplates(server, "inside")].flatMap(({ seed }) => [seed.left, seed.right]).flatMap((side) => (Array.isArray(side) ? [side[0]] : [])));
     const missing = Object.keys(features).filter((name) => features[name].listed !== false && !used.has(name));
     // Reached through "Compare any two values", where they read better than as rules of their own.
     expect(missing.sort()).toEqual(["atr", "minus_di", "plus_di", "volume_sma", "wma"]);
@@ -38,13 +48,15 @@ describe("scan rules", () => {
     ["Supertrend direction", "Supertrend 10/3 points up"],
     ["Average money traded", "20-day average turnover is at least ₹10,00,00,000"],
     ["Market cap", "Market cap is at least ₹5,000 crore"],
+    ["Results are coming up", "Days to the results is at most 5 days"],
   ])("reads %s as a sentence", (title, sentence) => {
     expect(ruleText(makeRule(RULE_TEMPLATES.find((item) => item.title === title)!.seed, features), features)).toBe(sentence);
   });
 
   it("opens every ready-made scan exactly as it was saved", () => {
-    for (const ready of READY_MADE) {
-      const draft = applyReadyMade(draftWith({ name: "" }), ready, features);
+    const options = draftWith({ name: "", universe: { union: [{ kind: "index", name: OPTIONS_LIST }], exclude: [], deduplicate: true } });
+    for (const ready of [...READY_MADE, ...OPTION_READY_MADE]) {
+      const draft = applyReadyMade(OPTION_READY_MADE.includes(ready) ? options : draftWith({ name: "" }), ready, features);
       expect(scanIssues(draft, features), ready.title).toEqual([]);
       const reopened = documentToScan(scanToDocument(draft));
       expect(reopened.ok && without(reopened.draft), ready.title).toEqual(without(draft));
@@ -89,6 +101,27 @@ describe("scan rules", () => {
     expect(result.ok ? "" : result.reason).toContain(reason);
   });
 
+  it("reads rules within the day in candles, and refuses groups it cannot show", () => {
+    const draft = draftWith({ live: true, must: [makeRule({ left: "close", op: "gt", right: 1 }, features)], inside: { size: "5minute", rules: [
+      makeRule({ left: "high", op: "crosses_above", right: ["highest", { period: 20 }], span: { kind: "within", bars: 3 } }, features)] } });
+    expect(ruleText(draft.inside.rules[0], features, "inside")).toBe("Candle's high crosses above previous 20-candle high within the last 3 candles");
+    const document = scanToDocument(draft) as { stages: Array<Record<string, unknown>> };
+    expect(document.stages[1]).toMatchObject({ timeframe: "5minute", input: "scan" });
+    document.stages[1].conditions = { any: [] , not: [{ left: { field: "close" }, op: "gt", right: 1 }] };
+    expect(documentToScan(document)).toMatchObject({ ok: false, reason: expect.stringContaining("within the day") });
+  });
+
+  it("keeps stock rules and option rules apart", () => {
+    const stockRule = makeRule({ left: "close", op: "gt", right: 1 }, features);
+    const optionRule = makeRule({ left: "option.iv", op: "gt", right: 10 }, features);
+    const universe = { union: [{ kind: "index" as const, name: OPTIONS_LIST }], exclude: [], deduplicate: true };
+    const rank = { by: { kind: "field" as const, name: "option.iv" }, direction: "desc" as const };
+    expect(scanIssues(draftWith({ universe, rank, must: [optionRule] }), features)).toEqual([]);
+    expect(scanIssues(draftWith({ universe, rank, must: [optionRule, stockRule] }), features)[0]).toContain("do not work on option contracts");
+    expect(scanIssues(draftWith({ must: [optionRule] }), features)[0]).toContain("need the option list");
+    expect(scanIssues(draftWith({ universe, must: [optionRule] }), features)).toEqual(["Rank option contracts by an option value."]);
+  });
+
   it("asks for what is missing", () => {
     const blank = makeRule({ left: "close", op: "gt", right: Number.NaN }, features);
     expect(scanIssues(emptyScan(), features)).toEqual(["Add at least one rule a stock must meet."]);
@@ -98,6 +131,15 @@ describe("scan rules", () => {
 });
 
 describe("scan results", () => {
+  it.each([
+    [{ candle_dates: ["2026-12-23", "2026-12-24"] }, "the 24 Dec close"],
+    [{ candle_dates: ["2026-12-28"], today_so_far: "2026-12-28T05:35:00+00:00" }, "prices at 28 Dec, 11:05 (day not finished)"],
+    [{ candle_dates: ["2026-12-24"], intraday_ts: "2026-12-28T05:30:00+00:00" }, "the 24 Dec close and candles up to 28 Dec, 11:00"],
+    [{ candle_dates: [], candle_max_ts: "2026-12-24T09:55:25+00:00", option_expiry: "2026-12-29", iv_rank_sessions: 4 },
+      "option prices recorded 24 Dec, 15:25, IV rank still building history (4 of 60 days)"],
+    [{}, null],
+  ])("says which prices were used", (freshness, text) => expect(pricesText(freshness)).toBe(text));
+
   const member = (key: string, values: object) => ({ instrument_key: key, passed: true, exclusion_reason: null, rank: 1, score: 1, values: values as Record<string, unknown> });
 
   it("makes one column for each value and none for a yes-or-no shape", () => {

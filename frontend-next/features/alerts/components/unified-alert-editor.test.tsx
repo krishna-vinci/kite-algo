@@ -255,6 +255,22 @@ describe("the alert form", () => {
     expect(savedDocument().alerts[0].channels).toEqual(["telegram_ops"]);
   });
 
+  it("offers urgent only where a message could be kept waiting", async () => {
+    vi.mocked(fetchAlertsChannels).mockResolvedValue({
+      ok: true,
+      channels: [
+        { channel_id: "c1", name: "loud", provider: "telegram", enabled: true, secret_env: "T", destination: {} },
+        { channel_id: "c2", name: "calm", provider: "telegram", enabled: true, secret_env: "T", destination: { preferences: { quiet_from: "22:00", quiet_to: "07:00" } } },
+      ],
+    } as never);
+    create();
+    fireEvent.click(await screen.findByRole("checkbox", { name: /loud/ }));
+    expect(screen.queryByRole("checkbox", { name: /Urgent/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: /calm/ }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Urgent/ }));
+    expect(screen.getByRole("checkbox", { name: /Urgent/ })).toBeChecked();
+  });
+
   it("keeps a stored destination visible after it was turned off", async () => {
     const draft = draftWithInstrument();
     create({ ...draft, alert: { ...draft.alert, channels: ["old_phone"] } });
@@ -406,9 +422,21 @@ describe("calculated numbers", () => {
     ] } as never);
   });
 
+  it("watches one number of the option chain, asking again when the number changes", async () => {
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "Options" }));
+    fireEvent.click(screen.getByRole("radio", { name: "IV and open interest" }));
+    fireEvent.change(screen.getByLabelText("NIFTY option number"), { target: { value: "pcr" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Goes above" }));
+    fireEvent.change(screen.getByLabelText("Level"), { target: { value: "1.3" } });
+    expect(screen.getByTestId("alert-summary")).toHaveTextContent("NIFTY options put-call ratio near the money goes above 1.3");
+    fireEvent.change(screen.getByLabelText("NIFTY option number"), { target: { value: "atm_iv" } });
+    expect(screen.getByLabelText("Level")).toHaveValue(null);
+  });
+
   it("adds a call and a put of one strike into one number", async () => {
     create();
-    fireEvent.click(await screen.findByRole("radio", { name: "Options together" }));
+    fireEvent.click(await screen.findByRole("radio", { name: "Options" }));
     // The old price rule never becomes a premium rule.
     expect(screen.getByText("Choose the contracts.")).toBeInTheDocument();
     fireEvent.change(await screen.findByLabelText("Strike price"), { target: { value: await screen.findByText("24,000").then(() => "24000") } });
@@ -424,7 +452,7 @@ describe("calculated numbers", () => {
 
   it("follows the money without asking for a strike, and says what a strike change does", async () => {
     create();
-    fireEvent.click(await screen.findByRole("radio", { name: "Options together" }));
+    fireEvent.click(await screen.findByRole("radio", { name: "Options" }));
     fireEvent.click(screen.getByRole("radio", { name: "Follow the money" }));
     expect(screen.getByText(/the change itself never fires/)).toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: "% today" })).not.toBeInTheDocument();

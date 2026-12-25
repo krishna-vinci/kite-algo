@@ -27,10 +27,11 @@ from __future__ import annotations
 import contextlib
 import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from backend.alerts.explain import describe_stage
@@ -74,6 +75,7 @@ from backend.workflows.parser import (
 from backend.workflows.repository import (
     IN_FORCE_STATUSES,
     pause_held,
+    snoozed_until,
     TERMINAL_SUBSCRIPTION_STATES,
     DomainConflict,
     IdempotencyConflict,
@@ -581,6 +583,7 @@ async def list_workflows(
         activity = _activity_for_workflows(
             session, [workflow.id for workflow in workflows]
         )
+        snoozes = {key: snoozed_until(session, key) for key, state in lifecycles.items() if state == "paused"}
     for row in rows:
         row.update(activity.get(row["workflow_id"], {}))
         row["freshness"] = freshness.get(row["workflow_id"], _empty_freshness())
@@ -592,6 +595,7 @@ async def list_workflows(
             row["lifecycle_state"] = "draft"
         else:
             row["lifecycle_state"] = lifecycles.get(row["workflow_id"], "active")
+            row["snoozed_until"] = snoozes.get(row["workflow_id"])
     return {"ok": True, "scope": scope, "workflows": rows}
 
 
@@ -628,6 +632,8 @@ async def get_workflow(
         # workflow that was explicitly paused. Report the effective state, and
         # keep the raw revision status alongside it.
         payload["lifecycle_state"] = _lifecycle_state(session, workflow, payload)
+        if payload["lifecycle_state"] == "paused":
+            payload["snoozed_until"] = snoozed_until(session, workflow_id)
         if include_yaml and revision is not None:
             try:
                 document = parse_workflow_dict(revision.document)
@@ -941,11 +947,18 @@ async def archive_workflow(
 async def pause_workflow(
     request: Request,
     workflow_id: str,
+    until: Optional[datetime] = None,
     scope: str = Depends(require_operator_scope),
     session_factory: Any = Depends(_alerts_db),
 ):
+    """Pause until resumed, or with ``until`` for a while (an alert only)."""
+    if until is not None:
+        until = until.astimezone(timezone.utc) if until.tzinfo else until.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        if not now < until <= now + timedelta(days=31):
+            raise HTTPException(status_code=422, detail="Choose a time within the next month.")
     return _set_state(
-        request, workflow_id, scope, session_factory, "paused"
+        request, workflow_id, scope, session_factory, "paused", until
     )
 
 
@@ -982,7 +995,10 @@ def watch_workflow_again(
     return {"ok": True, "workflow_id": workflow_id, "state": "active", "updated": restarted}
 
 
-def _set_state(request: Request, workflow_id: str, scope: str, session_factory: Any, state: str):
+def _set_state(
+    request: Request, workflow_id: str, scope: str, session_factory: Any, state: str,
+    until: Optional[datetime] = None,
+):
     enforce_same_origin(request)
     with session_factory() as session:
         workflow = session.get(WorkflowModel, workflow_id)
@@ -991,7 +1007,9 @@ def _set_state(request: Request, workflow_id: str, scope: str, session_factory: 
         try:
             revision, updated = SqlAlchemyWorkflowRepository(
                 session_factory
-            ).set_workflow_paused(workflow_id, state == "paused", db=session)
+            ).set_workflow_paused(workflow_id, state == "paused", db=session, until=until)
+            if until is not None and _is_screener(revision):
+                raise DomainConflict("A scan can be paused, not snoozed.")
         except DomainConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         # Commit expires the instance on a default session, and the session is
@@ -1280,6 +1298,7 @@ def _replace_in_force(
     repository = SqlAlchemyWorkflowRepository(session_factory)
     with session_factory() as session:
         paused = pause_held(session, workflow_id, expected_id)
+        until = snoozed_until(session, workflow_id)
         activated = repository.activate_revision(workflow_id, revision_id, db=session)
         created = EvaluationService(repository, session_factory).ensure_subscriptions(
             activated, db=session
@@ -1290,7 +1309,8 @@ def _replace_in_force(
         with contextlib.suppress(DomainConflict):
             repository.watch_again(workflow_id, db=session)
         if paused:
-            repository.set_workflow_paused(workflow_id, True, db=session)
+            repository.set_workflow_paused(
+                workflow_id, True, db=session, until=datetime.fromisoformat(until) if until else None)
         session.commit()
     return created
 
@@ -2391,6 +2411,35 @@ async def upsert_channel(
         secret_env=payload.secret_env,
         enabled=bool(payload.enabled),
     )
+    return {"ok": True, "channel": serialize_channel(channel).model_dump()}
+
+
+class ChannelPreferences(BaseModel):
+    quiet_from: Optional[str] = None
+    quiet_to: Optional[str] = None
+    daily_at: Optional[str] = None
+    strategy: Optional[str] = None
+
+
+@router.put("/channels/{channel_id}/preferences")
+def set_channel_preferences(
+    request: Request,
+    channel_id: str,
+    payload: ChannelPreferences,
+    scope: str = Depends(require_operator_scope),
+    notification_repo: Any = Depends(_notification_repo_dep),
+):
+    """Quiet hours, one daily message, and strategy news for one destination."""
+    from backend.notifications.preferences import clean
+
+    enforce_same_origin(request)
+    try:
+        preferences = clean(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    channel = notification_repo.set_preferences(scope, channel_id, preferences)
+    if channel is None:
+        raise HTTPException(status_code=404, detail="Channel not found")
     return {"ok": True, "channel": serialize_channel(channel).model_dump()}
 
 
