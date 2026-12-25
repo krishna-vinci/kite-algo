@@ -1,6 +1,9 @@
 """Exercise the examples through the SDK with synthetic worker API replies."""
 
-from datetime import date, datetime, time, timedelta
+import json
+from datetime import date, datetime, time, timedelta, timezone
+from inspect import signature
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -9,7 +12,9 @@ import pytest
 from backend.options.market.service import OptionsMarketService
 from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
 from backend.strategies import cadence as calendar
+from backend.strategies import service
 from backend.strategies.session_decisions import Begin, Commit
+from examples.hosted_platform import options_intraday_premium as intraday_premium
 from examples.hosted_platform.autonomy import h1_paper_spread, monthly_etf, monthly_rotation
 from kite_algo_worker import hosted as sdk
 from kite_algo_worker.cadence import IST, Cadence
@@ -38,7 +43,8 @@ def hosted(tmp_path, monkeypatch):
             if method == "POST" and path == "/worker/market/cadence/preview":
                 payload = calendar.preview_cadence(data["trigger"], date.fromisoformat(data["day"]))
             else:
-                payload = respond(method, path, data, kwargs.get("headers"))
+                payload = respond(method, path, data, kwargs.get("headers"), **(
+                    {"query": kwargs.get("params")} if "query" in signature(respond).parameters else {}))
             return SimpleNamespace(status_code=200, content=b"{}", json=lambda: payload)
 
         monkeypatch.setattr(client.session, "request", request)
@@ -348,3 +354,152 @@ def test_monthly_rotation_uses_only_verified_full_pool(hosted, receipt, monkeypa
     check_result(monthly_rotation.main, hosted({"workflow_revision_id": "v"}, respond, binding=binding),
                  None if issue else "executed")
     assert calls == ([] if issue else ["plan"])
+
+
+@pytest.fixture
+def premium(hosted, monkeypatch, receipt):
+    """One intraday premium evaluation at 10:21 IST against a small synthetic chain."""
+    read = receipt("executed")
+
+    def run(params, *, at=(10, 21), book=None, events=(), context_down=False, chain=None):
+        chain = chain or ReadyMadeChain()
+        for row in chain.rows:
+            for packet in (row["ce"], row["pe"]):
+                packet["lot_size"] = 65
+                packet.setdefault("book", {"bid": packet["ltp"] - 0.05, "ask": packet["ltp"] + 0.05,
+                                           "bid_qty": 650, "ask_qty": 650})
+        moment = chain.now.astimezone(IST).replace(hour=at[0], minute=at[1], second=5, microsecond=0)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment.astimezone(tz)
+
+        monkeypatch.setattr(intraday_premium, "datetime", Clock)
+        monkeypatch.setattr(sdk, "datetime", Clock)
+        first = moment.replace(hour=9, minute=15, second=0)
+        proposals, logged = [], []
+
+        def respond(method, path, data, headers, query=None):
+            if path == "/worker/runs/run-pilot/positions":
+                return {**PAPER_BOOK, "option_runs_coverage": {"coverage": "known"}, **(book or {})}
+            if path == "/worker/runs/run-pilot/progress":
+                return {"recorded": True}
+            if path == "/worker/runs/run-pilot/decision-events":
+                logged.append(data)
+                return {}
+            if path.startswith("/worker/market-data/") and context_down:
+                raise ConnectionError("market data down")
+            if path == "/worker/market-data/candles":
+                # The 10:20 bar has not arrived and the index alternates by two points.
+                return {"data": [{"t": (first + timedelta(minutes=i)).isoformat(), "c": 100 + 2 * (i % 2)}
+                                 for i in range(65)]}
+            if path == "/worker/market-data/movers":
+                stocks = [{"symbol": f"S{i}", "weight_pct": 2.0 + (i < 10), "change_pct": -1.0 if i else 5.0,
+                           "points": -1.0 if i else 60.0} for i in range(50)]
+                return {"data": {"stocks": stocks, "index_change_points": 11.0,
+                                 "breadth": {"advancers": 1, "decliners": 49, "unchanged": 0}}}
+            if path == "/worker/market-data/indices":
+                return {"data": [{"ltp": 13.2}]}
+            if path == "/worker/market-data/calendar":
+                # The real source refuses a one-day range.
+                assert query["from"] < query["to"] and query["importance"] == "high,medium"
+                return {"data": [{"name": name, "importance": rating, "time_exact": True,
+                                  "time": (moment.replace(hour=hour, minute=0) + timedelta(days=day))
+                                  .astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+                                 for name, rating, hour, day in events]}
+            market = OptionsMarketService(chain)
+            if path == "/worker/options/chain/NIFTY" or path.endswith("/chain"):
+                return market.get_chain("NIFTY", "nearest")
+            if path == "/worker/options/strategies/preview":
+                return build_ready_made(market, ReadyMadeRequest.model_validate(data), now=chain.now)
+            if path == "/worker/proposals":
+                proposals.append(data["payload"])
+                return {"status": "validated", "plan": {"plan_id": "frozen"}}
+            if path == "/worker/executions/request-pilot":
+                return read()
+            assert (method, path) == ("POST", "/worker/executions"), path
+            return {"request_id": "request-pilot", "status": "queued"}
+
+        code = intraday_premium.main(hosted(params, respond))
+        decision, = [row for row in logged if "intraday_premium" in row["metadata"]]
+        assert sum("strategy_report" in row["metadata"] for row in logged) == 1
+        return code, proposals, decision
+
+    return run
+
+
+STRADDLE = {"shape": "straddle", "wing_points": 10, "index_limit_points": 8}
+STRANGLE = {**STRADDLE, "shape": "strangle", "delta": 0.4}
+
+
+@pytest.mark.parametrize(("params", "strikes"), [
+    (STRADDLE, [(100, "SELL"), (100, "SELL"), (110, "BUY"), (90, "BUY")]),
+    (STRANGLE, [(105, "SELL"), (95, "SELL"), (115, "BUY"), (85, "BUY")]),
+])
+def test_intraday_premium_enters_hedged_with_server_exits_and_records_context(premium, params, strikes):
+    code, (payload,), decision = premium(params)
+    assert code == 0 and decision["action"] == "enter"
+    details = decision["metadata"]["intraday_premium"]
+    assert [(leg["strike"], leg["side"]) for leg in details["legs"]] == strikes
+    assert payload["structure_units"] == 1 and payload["protection_policy"]["naked"] is False
+    rules = {(rule["metric"], rule["threshold"]) for rule in payload["protection_policy"]["rules"]}
+    assert rules == {("index_ltp", 92), ("index_ltp", 108), ("nse_minutes", 910), ("strategy_mtm", -3000)}
+    context = details["context"]
+    assert context["missing"] == [] and context["india_vix"] == 13.2
+    assert context["path"]["net_points"] == 0 and context["path"]["travel_points"] == 120
+    assert context["stocks"]["decliners"] == 49
+    assert context["stocks"]["top10_points"] == 51 and context["stocks"]["rest_points"] == -40
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ({"at": (10, 31)}, "outside the entry window"),
+    ({"events": [("RBI Interest Rate Decision", "medium", 10, 0)]}, "RBI Interest Rate Decision is on"),
+    ({"events": [("Budget speech", "high", 12, 0)]}, "Budget speech is on"),
+    ({"book": {"option_runs": [{"status": "entered"}]}}, "not known and flat"),
+    ({"book": {"positions": [{"net_quantity": 65}]}}, "not known and flat"),
+])
+def test_intraday_premium_skips_without_proposing(premium, case, reason):
+    _, proposals, decision = premium(STRADDLE, **case)
+    assert proposals == [] and decision["action"] == "skip" and reason in decision["summary"]
+
+
+@pytest.mark.parametrize("problem", ["expiry_day", "no_quote", "narrow_wing", "stale_chain"])
+def test_intraday_premium_refuses_an_unusable_chain(premium, problem):
+    chain, params = ReadyMadeChain(), STRADDLE
+    if problem == "expiry_day":
+        chain.per_expiry = {chain.now.astimezone(IST).date().isoformat(): chain.per_expiry[chain.expiry]}
+    elif problem == "no_quote":
+        chain.rows[3]["ce"]["book"] = None
+    elif problem == "narrow_wing":
+        params = {**STRADDLE, "wing_points": 12}
+    else:
+        chain.rows[3]["ce"]["updated_at"] = (chain.now - timedelta(hours=1)).isoformat()
+    _, proposals, decision = premium(params, chain=chain)
+    assert proposals == [] and decision["action"] == "skip"
+    assert {"expiry_day": "expiry day", "no_quote": "two-sided quote", "narrow_wing": "wings are",
+            "stale_chain": "option preview"}[problem] in decision["summary"]
+
+
+def test_intraday_premium_trades_without_optional_context_and_names_the_gap(premium):
+    code, proposals, decision = premium(STRADDLE, context_down=True)
+    assert code == 0 and len(proposals) == 1
+    assert len(decision["metadata"]["intraday_premium"]["context"]["missing"]) == 4
+
+
+def test_intraday_premium_records_events_that_do_not_block(premium):
+    code, proposals, decision = premium(STRADDLE, events=[
+        ("GDP y/y", "high", 16, 0), ("WPI y/y", "medium", 12, 0), ("RBI Interest Rate Decision", "medium", 10, 1),
+    ])
+    assert code == 0 and len(proposals) == 1
+    events = decision["metadata"]["intraday_premium"]["context"]["events"]
+    assert [event["name"] for event in events] == ["GDP y/y", "WPI y/y"]
+
+
+def test_intraday_premium_fees_and_settings_schema():
+    # 100 sold and 100 bought at 65 units over two orders: 40 brokerage, 4.62 exchange, 0.01 SEBI, GST, STT, stamp.
+    assert intraday_premium.fees_inr(6500, 6500, 2) == pytest.approx(62.6, abs=0.1)
+    source = Path(intraday_premium.__file__)
+    schema = service.validate_parameters_schema(json.loads(source.with_suffix(".schema.json").read_text()))
+    service.validate_source(source.read_text())
+    assert schema["required"] == ["shape"]

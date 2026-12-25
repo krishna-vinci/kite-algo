@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Practice intraday NIFTY straddle or strangle, hedged",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["shape"],
+  "properties": {
+    "shape": {
+      "type": "string",
+      "enum": ["straddle", "strangle"],
+      "description": "Straddle sells the at-the-money call and put. Strangle sells a call and put further out. Both buy protective wings."
+    },
+    "entry_time": {
+      "type": "string",
+      "pattern": "^(?:09|1[0-4]):[0-5][0-9]$",
+      "default": "10:20",
+      "description": "Entry time in IST. Set the daily schedule to the same time."
+    },
+    "entry_window_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 30,
+      "default": 10,
+      "description": "Skip the day if the run starts later than this after the entry time."
+    },
+    "wing_points": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 600,
+      "multipleOf": 50,
+      "description": "Distance from each short strike to its protective wing. Default 500 for a straddle, 300 for a strangle."
+    },
+    "delta": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 0.45,
+      "description": "Strangle only. Absolute delta of each short strike. Default 0.20."
+    },
+    "stop_inr": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 3000,
+      "description": "Close everything when the open loss reaches this many rupees. Prices can move past it before the exit fills."
+    },
+    "index_limit_points": {
+      "type": "number",
+      "minimum": 50,
+      "maximum": 1000,
+      "default": 250,
+      "description": "Close everything when NIFTY moves this far from its entry level in either direction."
+    },
+    "skip_dates": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+      "description": "Days you do not want to trade, such as the Budget or an RBI decision (YYYY-MM-DD)."
+    }
+  }
+}
