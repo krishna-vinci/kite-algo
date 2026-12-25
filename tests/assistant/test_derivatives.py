@@ -74,3 +74,16 @@ def test_missing_leg_and_stale_greeks():
     assert report([s], [], Selection(), NOW)["metrics"]["premium"] is None
     with pytest.raises(ValueError):
         Selection(strike=25000)
+
+
+def test_atm_window_distinguishes_missing_oi_zero_and_fallback_iv():
+    sample = snapshot()
+    legs = sample[2]["legs"]
+    legs[0].update(oi=0, iv_source="expiry_fallback")
+    legs[1].update(oi=-1, iv=float("inf"))
+    legs[2].update(oi=None, in_window=False)
+    legs[3].update(oi="unknown", source="pinned_tick")
+    result = report([sample], [], Selection(), NOW)
+    coverage = next(r for r in result["card"]["rows"] if r["label"].startswith("ATM window"))
+    assert coverage["value"] == "10 quoted · 8 with per-strike IV · 9 with OI"
+    assert result["metrics"]["oi_change"] == 40

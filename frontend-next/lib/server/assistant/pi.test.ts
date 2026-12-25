@@ -121,6 +121,26 @@ it("picks explanation and strategy guidance from fact types and redacted words",
   expect(sentPrompt()).not.toContain("For options");
 });
 
+it("keeps option structures distinct and strategy changes out of reach", async () => {
+  const ask = () => planStrategy({ text: "why did the strangle lose", previous: null, previous_text: null }, signal());
+  const idea = "A straddle uses the same strike for both options, while a strangle uses different strikes.";
+  says({ intents: ["performance"], explanation: idea });
+  expect(await ask()).toEqual({ intents: ["performance"], explanation: idea });
+  expect(sentPrompt()).toContain("a strangle (different strikes)");
+  expect(sentPrompt()).not.toContain("journal entries are memory");
+  expect(sentPrompt()).toContain("A request to change, start, stop or approve something is unsupported");
+  says({ intents: ["performance"], explanation: "A strangle uses two strikes." });
+  expect((await ask()).explanation).toBe("");
+});
+
+it("treats partial coverage, single readings and estimates as limits on an explanation", async () => {
+  const result = { focus: "unanswerable", lead: "f1", support: [] };
+  says(result);
+  const facts = ["rsi_range", "point_adds", "listed"].map((type, i) => ({ id: `f${i + 1}`, type, text: "Sample" }));
+  expect(await explain("Has RSI been rising all week?", facts, signal())).toEqual(result);
+  for (const rule of ["partial coverage", "only one reading", "They are estimates"]) expect(sentPrompt()).toContain(rule);
+});
+
 it("plans research from tool names only and keeps every required one", async () => {
   says({ tools: ["breadth", "movement"] });
   expect(await planResearch([], signal())).toEqual({ tools: ["breadth", "movement"] });
@@ -155,6 +175,13 @@ it("returns supported observations and sends time frames only for the supplied t
   expect(sentPrompt()).toContain("latest completed session hour");
   expect(sentPrompt()).toContain("one short sentence");
   expect(sentPrompt()).not.toContain("technicals facts use daily closes");
+});
+
+it("allows an observation limited to the covered stocks", async () => {
+  const line = { text: "The covered stocks are mostly higher, while the latest hour is evenly split.", refs: ["f1", "f2"] };
+  says({ lines: [line] });
+  expect(await synthesise(research, signal())).toEqual({ lines: [line] });
+  expect(sentPrompt()).toContain("say the covered stocks, not the whole index");
 });
 
 it.each([
@@ -198,6 +225,14 @@ it.each([
 ])("refuses the notebook format %j", async (value) => {
   says(value);
   await expect(suggestNotebook("anything", signal())).rejects.toThrow("Invalid notebook format");
+});
+
+it("reports another index, timing or delivery as a notebook gap", async () => {
+  const draft = { sections: ["leaders"], schedule: "manual", gaps: ["Bank Nifty breadth", "Hourly schedule", "Email delivery"] };
+  says(draft);
+  expect(await suggestNotebook("NIFTY leaders and Bank Nifty breadth hourly by email", signal())).toEqual(draft);
+  expect(sentPrompt()).toContain("Never use a similar section in its place");
+  expect(sentPrompt()).toContain("Sending, alerts and orders are gaps");
 });
 
 it("replaces unsafe gap wording without hiding that something is missing", async () => {

@@ -8,9 +8,18 @@ from uuid import uuid4
 
 import pytest
 
-from backend.assistant import analysis, newsy, pi, price_history, service, store
+from backend.assistant import (
+    agents,
+    analysis,
+    newsy,
+    pi,
+    price_history,
+    service,
+    store,
+)
 from backend.assistant.router import Message
 from backend.market.cache import MarketCache
+from backend.market.envelope import MarketSourceUnavailable
 from backend.market.market_hours import IST
 
 NOW = datetime(2026, 12, 24, 12, tzinfo=IST)
@@ -89,6 +98,98 @@ def test_returns_with_no_live_quote_use_the_close_date_in_ist(monkeypatch):
     assert card["as_of"] == "2026-12-23"
     assert "through 2026-12-23" in answer and "+10.00%" in answer
     assert history.await_count == 1
+
+
+def quoted(history, prices, is_open=False):
+    """A source whose live quotes work, including on a holiday."""
+    quotes = {name: dict(ltp=price) for name, price in prices.items()}
+    return SimpleNamespace(
+        cache=MarketCache(),
+        is_market_open=AsyncMock(return_value=is_open),
+        kite=SimpleNamespace(
+            history=history, equity_quotes=AsyncMock(return_value=quotes)
+        ),
+    )
+
+
+def test_holiday_returns_with_a_quote_use_the_last_bar_date_in_ist(monkeypatch):
+    monkeypatch.setattr(store, "now", lambda: NOW)
+    history = AsyncMock(
+        return_value=[
+            bar(NOW.replace(hour=0, day=d).astimezone(timezone.utc), close)
+            for d, close in [(16, 100), (23, 110)]
+        ]
+    )
+    deps = quoted(history, {"INFY": 110})
+    # The second read comes from the cache and must keep the same date.
+    for _ in range(2):
+        card, answer = asyncio.run(
+            price_history.period_returns(deps, ["INFY"], "Infosys one week", ["1W"])
+        )
+        assert card["as_of"] == "2026-12-23"
+        assert "through 2026-12-23" in answer and "+10.00%" in answer
+        assert "unverified saved" not in answer
+    sent = agents.digest("market_returns", card, answer)
+    assert "As of the 2026-12-23 close IST." in sent and agents.HISTORICAL in sent
+
+
+def test_open_market_returns_keep_the_live_price_and_quote_time():
+    started = datetime.now(IST)
+    midnight = started.replace(hour=0, minute=0, second=0, microsecond=0)
+    history = AsyncMock(
+        return_value=[
+            bar(midnight - timedelta(days=8), 100),
+            bar(midnight - timedelta(days=1), 105),
+        ]
+    )
+    card, answer = asyncio.run(
+        price_history.period_returns(
+            quoted(history, {"INFY": 110}, is_open=True),
+            ["INFY"],
+            "Infosys one week",
+            ["1W"],
+        )
+    )
+    assert "+10.00%" in answer and "closes through" not in answer
+    assert datetime.fromisoformat(card["as_of"]) >= started
+
+
+def test_returns_with_different_last_bar_dates_are_not_compared(monkeypatch):
+    monkeypatch.setattr(store, "now", lambda: NOW)
+
+    async def history(symbol, *_):
+        last = 23 if "INFY" in symbol else 22
+        return [bar(NOW.replace(day=d), 100) for d in (14, last)]
+
+    with pytest.raises(price_history.Unavailable, match="different dates"):
+        asyncio.run(
+            price_history.period_returns(
+                quoted(history, {"INFY": 100, "TCS": 100}),
+                ["INFY", "TCS"],
+                "INFY and TCS one week",
+                ["1W"],
+            )
+        )
+
+
+@pytest.mark.parametrize("check", ["market_returns", "market_candles"])
+def test_saved_daily_bars_are_marked_unverified_for_reader_and_model(
+    monkeypatch, check
+):
+    monkeypatch.setattr(store, "now", lambda: NOW)
+    saved = [bar(NOW.replace(hour=0, day=d), c) for d, c in [(16, 100), (23, 110)]]
+    monkeypatch.setattr(price_history, "_stored_daily", AsyncMock(return_value=saved))
+    deps = quoted(AsyncMock(side_effect=MarketSourceUnavailable("kite", "down")), {})
+    if check == "market_returns":
+        read = price_history.period_returns(deps, ["INFY"], "Infosys one week", ["1W"])
+    else:
+        question = "INFY daily close from 2026-12-16 to 2026-12-23"
+        read = price_history.report(deps, ["INFY"], question, NOW)
+    card, answer = asyncio.run(read)
+    assert "+10.00%" in answer and "unverified" in card["source"]
+    assert price_history.UNVERIFIED in card["warnings"]
+    assert "unverified saved" in " ".join(card["rows"][0].values())
+    assert price_history.UNVERIFIED in agents.digest(check, card, answer, card["title"])
 
 
 def test_hourly_rsi_never_uses_daily_data_or_forming_bars(chat):

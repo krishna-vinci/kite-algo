@@ -40,6 +40,9 @@ def test_custom_range_adds_custom_entry() -> None:
 def test_get_returns_for_kite_and_yahoo_symbols(deps) -> None:
     result = asyncio.run(get_returns(deps, ["NIFTY 50", "^GSPC"], ["1D", "1W"]))
     assert set(result.data) == {"NIFTY 50", "^GSPC"} and set(result.data["NIFTY 50"]) == {"1D", "1W"}
+    # The bar dates are for in-process callers. The shared envelope keeps its shape.
+    assert set(result.last_bar_days) == {"NIFTY 50", "^GSPC"} and all(result.last_bar_days.values())
+    assert set(result.to_envelope()) == {"data", "as_of", "source", "stale", "warnings"}
 
 
 def test_bad_periods_and_symbol_limits() -> None:

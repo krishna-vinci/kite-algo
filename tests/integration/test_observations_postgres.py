@@ -117,3 +117,24 @@ def test_straddle_uses_latest_observed_pair_and_same_time_prior(sessions, monkey
     assert result["metrics"]["premium"] == 100
     assert result["metrics"]["comparables"] == 1
     assert result["card"]["rows"][-1]["value"] == "Scheduled"
+
+
+def test_first_valid_open_interest_ignores_bad_earlier_quotes(sessions, monkeypatch):  # noqa: F811
+    with sessions.begin() as db:
+        db.execute(text("""
+            CREATE TABLE exchange_calendar_sessions(exchange text, segment text, session_date date,
+                opens_at time, closes_at time, verified boolean, calendar_version int);
+            INSERT INTO exchange_calendar_sessions VALUES ('NSE','CM','2026-12-21','09:15','15:30',true,1);
+            CREATE TABLE assistant_option_samples(slot timestamptz PRIMARY KEY,observed_at timestamptz,payload jsonb);
+        """))
+        for minutes, value in ((15, -1), (10, 0), (5, 180)):
+            db.execute(text("""
+                INSERT INTO assistant_option_samples VALUES (:t, :t, jsonb_build_object('legs',
+                    jsonb_build_array(jsonb_build_object('identity','2026-12-22:NIFTY26D2225000CE:25000','oi',:oi))))
+            """), {"t": NOW - timedelta(minutes=minutes), "oi": value})
+    monkeypatch.setattr(observations, "open_run_legs", lambda factory: OpenRunLegs())
+    observations._record(NOW, sessions, chain(), {})
+    with sessions() as db:
+        payload = db.scalar(text("SELECT payload FROM assistant_option_samples WHERE slot=:slot"), {"slot": NOW})
+        leg = next(x for x in payload["legs"] if x["strike"] == 25000)
+        assert leg["oi"] == 200 and leg["oi_first_seen"] == 0

@@ -24,7 +24,14 @@ SCHEMA = import_module("backend.alembic.versions.20261222_assistant_workspace").
 
 @pytest.fixture
 def database(sessions, monkeypatch):  # noqa: F811
-    Base.metadata.create_all(sessions.kw["bind"])
+    # The shared registry also contains unrelated models depending on import order.
+    tables = (
+        "workflows", "workflow_revisions", "alert_subscriptions", "signal_events",
+        "channel_references", "deliveries", "delivery_attempts",
+    )
+    Base.metadata.create_all(
+        sessions.kw["bind"], tables=[Base.metadata.tables[name] for name in tables]
+    )
     with sessions.begin() as db:
         db.execute(text(SCHEMA))
     monkeypatch.setenv("KITE_ASSISTANT_ENABLED", "1")
@@ -157,6 +164,57 @@ def test_worker_drops_late_and_quiet_hour_pushes(database, channel, quiet, minut
     queue(database, channel, quiet=quiet)
     summary, sent = send(database, NOW + timedelta(minutes=minutes))
     assert summary["expired"] == 1 and sent == []
+
+
+def test_strategy_news_change_keeps_confirmed_push_and_future_delivery(database, channel):
+    queue(database, channel)
+    repo = SqlAlchemyNotificationRepository(database)
+    repo.set_preferences(OWNER, channel, {"strategy": "problems"})
+    summary, sent = send(database, NOW + timedelta(minutes=1))
+    assert summary["delivered"] == len(sent) == 1
+    later = NOW + timedelta(minutes=2)
+    record(database, "another", now=later, explicit=True)
+    delivery.tick(database, later)
+    assert len(pushes(database)) == 2
+
+
+def test_destination_quiet_hours_group_triggers_until_both_windows_end(database, channel):
+    repo = SqlAlchemyNotificationRepository(database)
+    repo.set_preferences(OWNER, channel, {"quiet_from": "20:00", "quiet_to": "06:00"})
+    opt_in(database, channel)
+    night = NOW.replace(hour=20)
+    for key in ("one", "two"):
+        record(database, key, now=night, explicit=True)
+    delivery.tick(database, night)
+    delivery.tick(database, NOW.replace(day=22, hour=6))
+    assert pushes(database) == []
+    morning = NOW.replace(day=22, hour=7)
+    delivery.tick(database, morning)
+    delivery.tick(database, morning + timedelta(seconds=30))
+    [push] = pushes(database)
+    assert push["subject"] == "Kite research: 2 updates"
+    assert len(send(database, morning + timedelta(minutes=1))[1]) == 1
+
+
+def test_new_destination_quiet_start_expires_queued_push(database, channel):
+    queue(database, channel)
+    repo = SqlAlchemyNotificationRepository(database)
+    repo.set_preferences(OWNER, channel, {"quiet_from": "10:15", "quiet_to": "11:00"})
+    summary, sent = send(database, NOW.replace(minute=15))
+    assert summary["expired"] == 1 and not sent
+
+
+def test_quiet_digest_stays_in_app_without_a_late_push(database, channel):
+    opt_in(database, channel, interrupt="none")
+    repo = SqlAlchemyNotificationRepository(database)
+    repo.set_preferences(OWNER, channel, {"quiet_from": "16:00", "quiet_to": "16:30"})
+    record(database)
+    evening = NOW.replace(hour=16, minute=15)
+    delivery.tick(database, evening)
+    delivery.tick(database, evening + timedelta(minutes=15))
+    view = delivery.listing(database, OWNER, evening + timedelta(minutes=15))
+    assert view["status"] == "Ready" and len(view["digests"]) == 1
+    assert pushes(database) == []
 
 
 def test_retargeted_channel_needs_a_new_confirmation(database, channel):

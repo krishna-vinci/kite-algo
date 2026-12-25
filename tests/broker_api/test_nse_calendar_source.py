@@ -199,14 +199,33 @@ def test_canonical_year_rows_cover_weekends_holidays_and_weekdays_deterministica
     assert regular["opens_at"] == "09:15:00"
     assert regular["closes_at"] == "15:30:00"
     assert regular["verified"] is True
-    # No SPECIAL sessions are ever invented.
-    assert all(row["session_type"] in {"REGULAR", "HOLIDAY"} for row in rows)
+    assert [row["session_date"] for row in rows if row["session_type"] == "SPECIAL"] == [
+        date(2026, 2, 1), date(2026, 11, 8),
+    ]
     # Leap year produces exactly 366 rows.
     assert len(build_canonical_year_rows([], 2024)) == 366
     # Deterministic ordering and stable SHA.
     rows_again = build_canonical_year_rows(parse_cm_holidays(_payload(*_2026_HOLIDAYS), 2026), 2026)
     assert render_canonical_csv(rows) == render_canonical_csv(rows_again)
     assert [row["session_date"] for row in rows] == sorted(row["session_date"] for row in rows)
+
+
+@pytest.mark.parametrize("year", [2025, 2026])
+def test_budget_session_opens_only_the_announced_weekend_day(year):
+    budget = date(year, 2, 1)
+    rows = {row["session_date"]: row for row in build_canonical_year_rows([budget], year)}
+    assert rows[budget] == dict(session_date=budget, session_type="SPECIAL", verified=True,
+                                opens_at="09:15:00", closes_at="15:30:00")
+    assert rows[date(year, 2, 8)]["session_type"] == "HOLIDAY"
+
+
+def test_muhurat_overrides_holiday_master_only_on_the_announced_sunday():
+    session = date(2026, 11, 8)
+    rows = {row["session_date"]: row for row in build_canonical_year_rows([session], 2026)}
+    assert rows[session] == dict(session_date=session, session_type="SPECIAL", verified=True,
+                                 opens_at="14:20:00", closes_at="15:30:00")
+    for day in (1, 15):
+        assert rows[date(2026, 11, day)]["session_type"] == "HOLIDAY"
 
 
 def test_official_source_client_uses_required_headers_and_timeouts():
@@ -292,10 +311,41 @@ def test_synchronize_imports_one_new_version_when_source_changed():
     sessions = parse_canonical_csv(csv_text, schema_version="nse_cm_sessions_v1")
     assert len(sessions) == 365 + 2  # 2026 rows + two preserved 2025 rows (the 2026 SPECIAL replaced a generated row)
     assert import_mock.call_args.kwargs["official_source_document_sha256"] == hashlib.sha256(raw).hexdigest()
-    assert import_mock.call_args.kwargs["source_reference"] == NSE_HOLIDAY_API_URL
+    reference = import_mock.call_args.kwargs["source_reference"]
+    assert reference.startswith(NSE_HOLIDAY_API_URL)
+    assert "CMTR72349.pdf" in reference and "CMTR76941.pdf" in reference
+    assert "CMTR65729.pdf" not in reference
+    assert next(row for row in sessions if row["session_date"] == date(2026, 11, 8))["session_type"] == "SPECIAL"
     state_calls = [call for call in conn.log if "INSERT INTO public.exchange_calendar_refresh_state" in call[0]]
     assert len(state_calls) == 1
     assert conn.commits >= 1
+
+
+def test_scheduled_refresh_corrects_past_budget_holiday_once_and_keeps_verified_hours():
+    raw = _official_payload_bytes(_payload(*_FULL_YEAR))
+    prior, current = date(2025, 2, 1), date(2026, 2, 1)
+    conn = _conn(active_rows=[
+        _active_row(prior, "HOLIDAY"),
+        _active_row(date(2025, 2, 8), "HOLIDAY"),
+        _active_row(current, "SPECIAL", "09:20", "15:25"),
+    ])
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    imported = Mock(return_value={"calendar_version": 3})
+    with patch_object(nse_module, "import_calendar_csv", imported):
+        synchronize_official_calendar(conn, [2026, 2027], _FakeClient(raw), now, scheduled=True)
+        sessions = parse_canonical_csv(imported.call_args.args[1], schema_version="nse_cm_sessions_v1")
+        assert "CMTR65729.pdf" in imported.call_args.kwargs["source_reference"]
+        by_day = {s["session_date"]: s for s in sessions}
+        assert by_day[prior]["session_type"] == "SPECIAL"
+        assert by_day[date(2025, 2, 8)]["session_type"] == "HOLIDAY"
+        assert by_day[current]["opens_at"] == "09:20:00"
+        conn = _conn(active_rows=[
+            _active_row(s["session_date"], s["session_type"], s["opens_at"], s["closes_at"])
+            for s in sessions
+        ])
+        result = synchronize_official_calendar(conn, [2026, 2027], _FakeClient(raw), now, scheduled=True)
+        assert result["status"] == "unchanged"
+        assert imported.call_count == 1
 
 
 def test_synchronize_skips_import_when_canonical_rows_are_unchanged():

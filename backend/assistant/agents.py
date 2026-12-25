@@ -134,10 +134,20 @@ def mentioned(text):
 
 def scope_gap(text):
     if re.search(r"\bnifty[ -]?(?:(?!50\b)\d+|next\s*\d+|midcap\w*|smallcap\w*)\b", text, re.I):
+        if re.search(r"\b(?:ema|sma|rsi|cross(?:es|ing|over)?)\b", text, re.I):
+            return ("Chat can’t scan that index for a technical rule. The scan needs a verified universe and "
+                    "consecutive completed candles for its members. In Screeners, select the matching universe "
+                    "if available and review the rule there. I haven’t run or saved a scan.")
         return "I need verified members and prices for that index. Breadth covers NIFTY 50 and Bank Nifty only."
     if re.search(r"\bnifty (?:it|pharma|auto|metal|energy|fmcg|fin service|psu|realty|financial)\b", text, re.I):
         return ("I need the constituents of that sector index. To check a subset of NIFTY 50 instead, "
                 "name it explicitly, for example ‘NIFTY 50 IT stocks’.")
+    if re.search(r"\b(?:iv|implied volatility)[ -]?(?:rank|percentile)\b", text, re.I):
+        return ("I can’t verify IV rank or percentile. It needs a comparable history for the same "
+                "instrument and expiry convention. A single archived IV reading can’t supply that history.")
+    if re.search(r"\b(?:pcr|put[ /-]call ratio|max pain)\b", text, re.I):
+        return ("Chat needs a complete option chain for the requested expiry to calculate that. "
+                "The archived ATM window covers only nearby strikes.")
     if re.search(r"\bstrangles?\b", text, re.I):
         return ("The archived options check covers same-strike straddles only. A strangle requires separate "
                 "call and put strikes, the expiry, a time window and matching quotes for both legs.")
@@ -254,7 +264,7 @@ def _news_card(items, about, now):
         )
         for item in items
     ]
-    count = f"{len(rows)} matching headlines" if rows else "No matching headlines"
+    count = "1 matching headline" if len(rows) == 1 else f"{len(rows) or 'No'} matching headlines"
     summary = f"{count} for {about} in a limited 24-hour sample. No other company was checked."
     return dict(
         title=f"{about} news",

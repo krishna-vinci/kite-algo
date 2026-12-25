@@ -51,6 +51,13 @@ ACCEPTED_TRADING_DATE_FORMATS = ("%d-%b-%Y", "%d-%b-%y", "%d %B, %Y", "%Y-%m-%d"
 REGULAR_OPEN = "09:15:00"
 REGULAR_CLOSE = "15:30:00"
 
+# NSE CM normal market windows confirmed by circular. CAS cutoffs can be earlier.
+_CM_SPECIAL = {
+    date(2025, 2, 1): (REGULAR_OPEN, REGULAR_CLOSE, "CMTR65729"),
+    date(2026, 2, 1): (REGULAR_OPEN, REGULAR_CLOSE, "CMTR72349"),
+    date(2026, 11, 8): ("14:20:00", "15:30:00", "CMTR76941"),
+}
+
 
 class NseCalendarSourceError(RuntimeError):
     """Raised when the official NSE source cannot be trusted (fail closed)."""
@@ -152,19 +159,25 @@ def parse_cm_holidays(payload: Any, year: int) -> List[date]:
     return sorted(holidays)
 
 
+def _special_session(day: date) -> Dict[str, Any]:
+    opens, closes, _ = _CM_SPECIAL[day]
+    return dict(session_date=day, session_type="SPECIAL", opens_at=opens, closes_at=closes, verified=True)
+
+
 def build_canonical_year_rows(holidays: Iterable[date], year: int) -> List[Dict[str, Any]]:
     """Generate exactly 365 or 366 deterministic rows for ``year``.
 
     Weekdays default to verified REGULAR sessions; weekends and official CM
-    holidays are HOLIDAY rows without session times. SPECIAL sessions are never
-    invented here.
+    holidays are closed unless an exchange circular confirms a SPECIAL session.
     """
     year = int(year)
     holiday_dates = {day if isinstance(day, date) and not isinstance(day, datetime) else _parse_trading_date(day) for day in holidays}
     rows: List[Dict[str, Any]] = []
     day = date(year, 1, 1)
     while day <= date(year, 12, 31):
-        if day in holiday_dates or day.weekday() >= 5:
+        if day in _CM_SPECIAL:
+            rows.append(_special_session(day))
+        elif day in holiday_dates or day.weekday() >= 5:
             rows.append({"session_date": day, "session_type": "HOLIDAY", "opens_at": None, "closes_at": None, "verified": True})
         else:
             rows.append({"session_date": day, "session_type": "REGULAR", "opens_at": REGULAR_OPEN, "closes_at": REGULAR_CLOSE, "verified": True})
@@ -203,8 +216,8 @@ def _load_active_calendar_sessions(conn: Any) -> tuple[Optional[int], List[Dict[
 def merge_with_active_calendar(conn: Any, generated_rows: List[Dict[str, Any]], refreshed_years: Iterable[int]) -> List[Dict[str, Any]]:
     """Merge regenerated years with every session of the active version.
 
-    Dates outside the refreshed years are preserved as-is; verified SPECIAL
-    sessions inside refreshed years survive regeneration.
+    Preserve verified SPECIAL sessions and historical rows, except for known
+    holiday misclassifications confirmed by a CM circular.
     """
     _, active_rows = _load_active_calendar_sessions(conn)
     return _merge_rows(active_rows, generated_rows, refreshed_years)
@@ -221,6 +234,10 @@ def _merge_rows(active_rows, generated_rows, refreshed_years):
             row = {**row, "session_date": session_date}
         if session_date.year in refreshed:
             continue
+        # The scheduled refresh never regenerates previous years. Correct only
+        # an existing holiday, without adding dates outside the imported range.
+        if session_date in _CM_SPECIAL and row["session_type"] == "HOLIDAY":
+            row = _special_session(session_date)
         merged[session_date] = row
 
     for row in generated_rows:
@@ -416,6 +433,10 @@ def synchronize_official_calendar(
             return {"status": "failure", "released": False, "changed": False, "official_source_sha256": official_sha, "error": message}
 
     merged_rows = _merge_rows(active_rows, generated_rows, refreshed_years)
+    for row in merged_rows:
+        day = row["session_date"]
+        if day in _CM_SPECIAL and row == _special_session(day):
+            source_reference += f" + https://nsearchives.nseindia.com/content/circulars/{_CM_SPECIAL[day][2]}.pdf"
     canonical_csv = render_canonical_csv(merged_rows)
     canonical_sha = sha256_text(canonical_csv)
 

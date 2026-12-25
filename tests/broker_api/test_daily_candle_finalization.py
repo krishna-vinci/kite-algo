@@ -115,8 +115,8 @@ class DailyCandleFinalizationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_force_refreshes_tail_sessions_and_rate_limits_globally(self):
         ingestion = _FakeIngestion({
-            101: [{"status": "success", "fetched": 3, "inserted": 1, "updated": 2}],
-            202: [{"status": "success", "fetched": 3, "inserted": 1, "updated": 2}],
+            101: [{"status": "success", "last_session_date": "2026-09-04", "fetched": 3, "inserted": 1, "updated": 2}],
+            202: [{"status": "success", "last_session_date": "2026-09-04", "fetched": 3, "inserted": 1, "updated": 2}],
         })
         sleeps = []
 
@@ -168,9 +168,46 @@ class DailyCandleFinalizationTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(calls, [
             ("Sun 17:00", None, None),
-            ("Mon 08:45", date(2026, 9, 4), 1),
+            ("Mon 08:45", date(2026, 9, 4), 3),
             ("Mon 16:00", date(2026, 9, 7), None),
         ])
+
+    async def test_preopen_overwrites_only_recent_verified_sessions_in_one_request(self):
+        from unittest.mock import AsyncMock, patch
+        from backend.broker_api.market import daily_candle_finalization as finalizer
+        from backend.broker_api.market import index_history
+
+        ingestion = _FakeIngestion({101: [{"status": "success", "last_session_date": "2026-09-04", "fetched": 3, "updated": 3}]})
+        sessions = [
+            _session("2026-08-31"),
+            _session("2026-09-01"),
+            _session("2026-09-02"),
+            _session("2026-09-03", "HOLIDAY"),
+            _session("2026-09-04"),
+            dict(_session("2026-09-05"), verified=False),
+            _session("2026-09-07"),
+        ]
+        with (
+            patch.object(finalizer, "_load_calendar", return_value=sessions),
+            patch.object(finalizer, "load_finalization_instruments",
+                         return_value=[{"instrument_token": 101, "tradingsymbol": "AAA"}]),
+            patch.object(finalizer, "_load_kite_client"),
+            patch.object(finalizer, "CandleIngestion", return_value=ingestion),
+            patch.object(index_history, "repair_member_history", new_callable=AsyncMock) as warm,
+        ):
+            await finalizer._refresh_previous_close(
+                datetime(2026, 9, 7, 8, 45, tzinfo=IST), finalizer.run_daily_candle_finalization,
+            )
+
+        self.assertEqual(len(ingestion.calls), 1)
+        token, interval, kwargs = ingestion.calls[0]
+        self.assertEqual((token, interval), (101, "day"))
+        self.assertTrue(kwargs["force_refresh"])
+        # Three verified sessions back, and never the session about to open.
+        self.assertEqual(kwargs["from_date"].astimezone(IST), datetime(2026, 9, 1, tzinfo=IST))
+        self.assertEqual(kwargs["to_date"].astimezone(IST),
+                         datetime(2026, 9, 4, 23, 59, 59, tzinfo=IST))
+        warm.assert_not_awaited()
 
     async def test_preopen_skips_unverified_holiday_and_too_late_starts(self):
         from unittest.mock import AsyncMock, patch
@@ -202,6 +239,27 @@ class DailyCandleFinalizationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Previous close refresh timed out"):
                 await finalizer._refresh_previous_close(datetime(2026, 9, 7, 8, 45, tzinfo=IST), run)
         run.assert_awaited_once()
+
+    async def test_earlier_candles_cannot_confirm_a_missing_target_close(self):
+        from unittest.mock import AsyncMock, patch
+
+        from backend.broker_api.market.candle_ingestion import CandleIngestion, CandleStorage
+
+        ingestion = CandleIngestion(None)
+        earlier = dict(date=datetime(2026, 9, 3, tzinfo=IST), open=100, high=100, low=100, close=100)
+        target = dict(earlier, date=datetime(2026, 9, 4, tzinfo=IST))
+        fetch = AsyncMock(side_effect=[[earlier], [target, earlier]])
+        with patch.object(ingestion, "_fetch_historical_chunked", fetch), patch.object(
+            CandleStorage, "upsert_candles", return_value=(0, 1)
+        ):
+            result = await finalize_daily_candles(
+                [{"instrument_token": 101}, {"instrument_token": 102}],
+                session_date=date(2026, 9, 4),
+                tail_sessions=[date(2026, 9, 3), date(2026, 9, 4)],
+                ingestion=ingestion, retry_delays=(), sleep_fn=AsyncMock(),
+            )
+        self.assertEqual(result["status"], "partial_success")
+        self.assertEqual(result["failures"][0]["error"], "Missing daily close for 2026-09-04 IST")
 
     async def test_retries_are_bounded_and_failure_is_reported(self):
         ingestion = _FakeIngestion({

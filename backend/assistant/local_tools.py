@@ -102,7 +102,7 @@ _ORDINARY = re.compile(
     r"the|an?|and|of|markets?|stocks?|news|events?|reports?|brief|alerts?|portfolio|journal)\b",
     re.I,
 )
-_COMPANIES = {name.casefold() for symbol, names in newsy.ALIASES.items() for name in (symbol, *names)}
+_COMPANIES = {name.casefold(): symbol for symbol, names in newsy.ALIASES.items() for name in (symbol, *names)}
 
 
 class Setup(NamedTuple):
@@ -215,6 +215,203 @@ def automation(question):
         if drafting else "Your saved checks are listed here. Nothing was changed.",
         local_tool=dict(agent="automation", action="draft" if drafting else "list"),
     )
+
+
+# Alerts. A request becomes typed fields for the existing alert editor, or a search in Alerts. Only the user saves or changes one there.
+
+ALERT_HELP = (
+    "I can draft a price, RSI, EMA, SMA or candle percentage alert, such as “alert me when INFY crosses above 1600” or "
+    "“tell me when RELIANCE falls 2% on daily candles”. For a percentage, name the candle interval. For more than one "
+    "condition, use New alert in Alerts. Nothing was created."
+)
+_OPS = dict(above="crosses_above", over="crosses_above", below="crosses_below", under="crosses_below")
+_ALERT_ME = re.compile(
+    r"(?:(?:please|can you|could you) )*(?:(?:alert|notify|warn|ping|remind) me (?:when|if|once|whenever)"
+    r"|tell me (?:when|once|whenever)|let me know (?:when|if|once|whenever)"
+    r"|(?:set(?: up)?|create|add|make) an alert (?:when|if|for when)) (?P<rule>.+)",
+    re.I,
+)
+_LEVEL = re.compile(
+    r"(?P<name>.+?)(?:['’]s)?(?: (?:(?:share |stock )?price|ltp|(?P<rsi>(?:daily )?rsi)(?: ?\(?(?P<period>\d{1,3})\)?)?))? "
+    r"(?:(?:(?:cross(?:es)?|breaks?|goes|go|moves?|gets?|rises?|climbs?|drops?|falls?|dips?|slips?) )?"
+    r"(?P<side>above|over|below|under)|cross(?:es)?|breaks?|hits?|reach(?:es)?|touch(?:es)?)"
+    r" (?P<currency>rs\.? ?|inr |₹ ?)?(?P<value>(?:\d{1,3}(?:,\d{2,3})*,\d{3}|\d+)(?:\.\d+)?)"
+    r"(?P<suffix> ?(?:/-|rupees|rs))?(?:,? (?:please|thanks))?(?P<rest>.*)",
+    re.I,
+)
+_AVERAGE = re.compile(
+    r"(?P<name>.+?) (?:price |close |(?P<left>ema|sma) ?(?P<first>\d{1,3}) )?"
+    r"cross(?:es)?(?: (?P<side>above|below|over|under))? (?:its |the )?"
+    r"(?P<metric>ema|sma) ?(?P<period>\d{1,3})", re.I,
+)
+_CHANGE = re.compile(
+    r"(?P<name>.+?) (?P<verb>rises?|gains?|drops?|falls?|loses?)(?: by)? "
+    r"(?P<value>\d+(?:\.\d+)?) ?(?:%|percent)", re.I,
+)
+_CANDLE = re.compile(
+    r" on (?:the )?(daily|(?:1|3|5|10|15|30|60)[ -]?(?:m|min|minute)s?|hourly)(?: candles?| bars?| chart)?$", re.I,
+)
+
+
+# A rule about a level that was not understood in full. It is declined, never shortened.
+_LEVELISH = re.compile(
+    r"\b(?:price|rsi|ema|sma|macd|vwap|volume|cross(?:es)?|closes?|above|over|below|under|hits?|reach(?:es)?|"
+    r"touch(?:es)?|rises?|falls?|drops?|gains?|loses?)\b.*\d",
+    re.I,
+)
+# Follows, private panels and questions about the past already have their own replies.
+_ELSEWHERE = re.compile(
+    r"\b(?:my|our|breadth|stocks|markets?|advanc\w*|declin\w*|gainers?|losers?|holdings?|portfolio|positions?|"
+    r"strateg(?:y|ies)|setups?|screeners?|reports?|news|results|straddles?|options?|premium|p&l|pnl|"
+    r"was|were|did|crossed|closed|fell|dropped|rose|last|yesterday)\b",
+    re.I,
+)
+# Not one listed stock. The user picks the exact instrument in the editor.
+_UNLISTED = re.compile(
+    r"(?:india ?)?vix|(?:bank|fin|midcp)? ?nifty(?: ?\d+| bank)?|sensex|bankex|gold|silver|crude(?: ?oil)?|"
+    r"natural ?gas|copper|usd ?inr",
+    re.I,
+)
+_NOT_SYMBOLS = {"IT", "THIS", "THAT", "STOCK", "MARKET", "PRICE", "LTP", "RSI", "EMA", "SMA", "MACD", "VWAP", "VOLUME"}
+_FIND_ALERT = re.compile(
+    r"(?:(?:please|can you|could you) )*(?:pause|resume|stop|disable|enable|delete|remove|archive|edit|change|update|"
+    r"show|find|open|view|turn (?:off|on)) (?:me )?(?P<own>my |the )?(?P<name>.+?)(?: price| rsi)? alerts?",
+    re.I,
+)
+_NOT_A_NAME = re.compile(
+    r"\b(?:all|active|paused|saved|existing|drafts?|archived|new|price|rsi|and|or|except|but|not|how)\b|,", re.I
+)
+
+
+def _instrument(name):
+    """EXCHANGE:SYMBOL for one stated stock, or None. NSE is used when no exchange is named, and the reply says so."""
+    if _UNLISTED.fullmatch(name):
+        return None
+    if re.fullmatch(r"[A-Z]{3}:[A-Z0-9&-]{1,40}", name.upper()):
+        return name.upper()
+    symbol = _COMPANIES.get(name.casefold())
+    if not symbol and name not in _NOT_SYMBOLS and re.fullmatch(r"(?=.*[A-Z])[A-Z0-9&-]{2,20}", name):
+        symbol = name
+    return f"NSE:{symbol}" if symbol else None
+
+
+def _alert_draft(fields):
+    instrument = fields.get("instrument")
+    metric, op = fields["metric"], fields.get("op")
+    subject = instrument or "the instrument"
+    if metric == "change":
+        move = "rises" if op == "rises_pct" else "falls"
+        says = [f"Review an alert when {subject} {move} by at least {fields['value']:g}% from the preceding candle close."]
+    else:
+        average = metric in ("ema", "sma")
+        if average:
+            line = metric.upper()
+            what = f"{subject} " + (f"{line} {fields['period']}" if "than" in fields else "close")
+            level = f"{line} {fields.get('than', fields['period'])}"
+        else:
+            what = f"{subject} " + (f"RSI {fields['period']}" if metric == "rsi" else "price")
+            level = f"{fields['value']:,.10g}"
+        if op:
+            way = "above" if op == "crosses_above" else "below"
+            says = [f"Review an alert when {what} crosses {way} {level}."]
+            says.append("The lines must cross. A touch alone doesn’t count." if average else
+                        "Reaching the level counts. If already past it, the alert waits for a new crossing.")
+        else:
+            says = [f"Should {what} cross above or below {level}? Choose one to review the alert."]
+    if metric == "rsi" and fields["period"] == 14 and fields["timeframe"] == "day":
+        says.append("The defaults are RSI 14 and daily, and you can change both.")
+    if interval := fields.get("timeframe"):
+        label = {"day": "daily", "minute": "1-minute"}.get(interval, interval.replace("minute", "-minute"))
+        says.append(f"Checked at each {label} candle close.")
+    if not instrument:
+        says.append("Choose the exact instrument in the editor.")
+    elif instrument.startswith("NSE:"):
+        says.append("NSE is used unless you name another exchange.")
+    says.append("It notifies once unless you change that. Nothing is created until you save it.")
+    return dict(open="alerts", answer=" ".join(says), local_tool=dict(agent="alert", action="draft", alert=fields))
+
+
+def alert(question, prior=None):
+    """Turn fields for a single alert request, or None when the question is about something else."""
+    said = " ".join(question.split()).strip(" .?!")
+    pending = prior.get("alert") if isinstance(prior, dict) and prior.get("agent") == "alert" else None
+    if pending and not pending.get("op"):
+        if side := re.fullmatch(r"(?:crosses )?(above|over|below|under)", said, re.I):
+            return _alert_draft({**pending, "op": _OPS[side[1].lower()]})
+    if found := _FIND_ALERT.fullmatch(said):
+        name = found["name"]
+        instrument = _instrument(name)
+        if not instrument and (
+            not (found["own"] or _UNLISTED.fullmatch(name))
+            or len(name.split()) > 3 or _NOT_A_NAME.search(name) or _ELSEWHERE.search(name)
+        ):
+            return None
+        query = (instrument.split(":")[1] if instrument else name)[:40]
+        return dict(
+            open="alerts",
+            answer=f"I can’t change alerts here. Nothing changed. Find “{query}” in Alerts and make the change there.",
+            local_tool=dict(agent="alert", action="find", query=query),
+        )
+    asked = _ALERT_ME.fullmatch(said)
+    if not asked:
+        return None
+    rule = asked["rule"]
+    interval = None
+    if suffix := _CANDLE.search(rule):
+        label = suffix[1].lower()
+        if minutes := re.match(r"\d+", label):
+            interval = "minute" if minutes[0] == "1" else f"{minutes[0]}minute"
+        else:
+            interval = "day" if label == "daily" else "60minute"
+        rule = rule[:suffix.start()]
+    if match := _AVERAGE.fullmatch(rule) or _CHANGE.fullmatch(rule):
+        instrument = _instrument(match["name"])
+        if not instrument and not _UNLISTED.fullmatch(match["name"]):
+            return dict(open="alerts", answer=ALERT_HELP)
+        if match.re is _CHANGE:
+            value = float(match["value"])
+            if not interval or not 0 < value < 1e9:
+                return dict(open="alerts", answer=ALERT_HELP)
+            op = "rises_pct" if match["verb"].lower().startswith(("rise", "gain")) else "falls_pct"
+            fields = dict(metric="change", timeframe=interval, op=op, value=value)
+        else:
+            metric = match["metric"].lower()
+            right = int(match["period"])
+            if not 2 <= right <= 500:
+                return dict(open="alerts", answer=ALERT_HELP)
+            fields = dict(metric=metric, timeframe=interval or "day", period=right)
+            if match["left"]:
+                left = int(match["first"])
+                if match["left"].lower() != metric or left == right or not 2 <= left <= 500:
+                    return dict(open="alerts", answer=ALERT_HELP)
+                fields.update(period=left, than=right)
+            if match["side"]:
+                fields["op"] = _OPS[match["side"].lower()]
+        if instrument:
+            fields["instrument"] = instrument
+        return _alert_draft(fields)
+    match = _LEVEL.fullmatch(rule)
+    name = match["name"] if match else ""
+    instrument = _instrument(name)
+    if not instrument and not _UNLISTED.fullmatch(name):
+        if _ELSEWHERE.search(rule) or not _LEVELISH.search(rule):
+            return None
+        return dict(open="alerts", answer=ALERT_HELP)
+    value, period = float(match["value"].replace(",", "")), int(match["period"] or 14)
+    if interval and (not match["rsi"] or match["rsi"].lower().startswith("daily")):
+        return dict(open="alerts", answer=ALERT_HELP)
+    if match["rsi"] and (match["currency"] or match["suffix"]):
+        return dict(open="alerts", answer=ALERT_HELP)
+    if match["rest"] or not 2 <= period <= 500 or not 0 < value < (100 if match["rsi"] else 1e9):
+        return dict(open="alerts", answer=ALERT_HELP)
+    fields = dict(metric="rsi" if match["rsi"] else "price", value=value)
+    if instrument:
+        fields["instrument"] = instrument
+    if match["side"]:
+        fields["op"] = _OPS[match["side"].lower()]
+    if match["rsi"]:
+        fields.update(period=period, timeframe=interval or "day")
+    return _alert_draft(fields)
 
 
 def reply(question, now, *, agent=None, setup=None, prior=None):

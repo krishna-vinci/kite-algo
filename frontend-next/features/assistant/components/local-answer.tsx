@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
+import { alertSeedHref, parseAlertSeed } from "@/features/alerts/lib/authoring";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { istTime } from "@/features/assistant/components/evidence";
 import { AnswerBody, CoveredPeriod } from "@/features/assistant/components/journal-ask";
@@ -20,10 +21,10 @@ type Agent = LocalTool["agent"];
 type Mode = NonNullable<LocalTool["mode"]>;
 
 /** Where each kind is handled in full. Also the list of agents this page knows. */
-export const LOCAL_PLACES: Record<Agent, Place> = { strategy: "strategies", journal: "tools", portfolio: "tools", automation: "updates" };
-const TITLES: Record<Agent, string> = { strategy: "Strategy", journal: "Journal", portfolio: "Portfolio", automation: "Automation" };
+export const LOCAL_PLACES: Record<Agent, Place> = { strategy: "strategies", journal: "tools", portfolio: "tools", automation: "updates", alert: "alerts" };
+const TITLES: Record<Agent, string> = { strategy: "Strategy", journal: "Journal", portfolio: "Portfolio", automation: "Automation", alert: "Alert" };
 /** The modes each kind can read. A mode that is missing or not listed is chosen by the user, never replaced. */
-const MODES: Record<Agent, Mode[]> = { strategy: ["paper", "live", "dry_run"], journal: ["paper", "live"], portfolio: ["live"], automation: [] };
+const MODES: Record<Agent, Mode[]> = { strategy: ["paper", "live", "dry_run"], journal: ["paper", "live"], portfolio: ["live"], automation: [], alert: [] };
 const MODE_TEXT: Record<Mode, string> = { paper: "Practice", live: "Real money", dry_run: "Dry run" };
 /** JournalQuery.question limit. */
 const JOURNAL_MAX = 500;
@@ -68,6 +69,26 @@ async function read(turn: Turn, tool: LocalTool, { mode, strategyId, messageId }
     };
   }
   throw new Error("Choose what to read first.");
+}
+
+/** Fixed links into Alerts, or null when the fields are not understood. Nothing is read, saved or changed here. */
+function alertLinks(tool: LocalTool): { href: string; label: string }[] | null {
+  const q = tool.action === "find" ? tool.query?.trim() : "";
+  // Every state, because the alert to resume or edit may not be active.
+  if (q) return [{ href: `/alerts?${new URLSearchParams({ filter: "all", q })}`, label: `Find “${q}” in Alerts` }];
+  if (tool.action !== "draft" || !tool.alert) return null;
+  const { op, ...rule } = tool.alert;
+  const sides: string[] = op ? [op] : ["crosses_above", "crosses_below"];
+  const links = sides.flatMap((side) => {
+    const seed = parseAlertSeed({ ...rule, op: side });
+    if (!seed) return [];
+    const level = seed.metric === "ema" || seed.metric === "sma"
+      ? `${seed.metric.toUpperCase()} ${seed.than ?? seed.period}`
+      : seed.value?.toLocaleString("en-IN", { maximumFractionDigits: 10 });
+    const label = op ? "Review alert" : `Crosses ${side === "crosses_above" ? "above" : "below"} ${level}`;
+    return [{ href: alertSeedHref(seed), label }];
+  });
+  return links.length ? links : null;
 }
 
 function watchText(w: WatchRow): string {
@@ -210,6 +231,14 @@ export function LocalAnswer({ turn, tool, latest, onPick }: Readonly<{
     </Link>
   );
 
+  if (agent === "alert") {
+    const links = alertLinks(tool);
+    return links ? (
+      <div className="flex flex-wrap gap-1.5">
+        {links.map(({ href, label }) => <Link key={href} href={href} className={btn}>{label}</Link>)}
+      </div>
+    ) : link;
+  }
   if (tool.clarify) return link; // the reply above asks for the missing part
   if (off) return <p className="text-[13px] text-muted-foreground">Schedules and follows are turned off on this server.</p>;
   if (draft) {

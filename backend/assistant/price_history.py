@@ -23,6 +23,11 @@ DAYS = r"\b(?:past|last|previous|over)\s+(\d{1,4})\s+(?:calendar )?days?\b"
 STEP = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "1D": 1440}
 INTERVAL = r"\b(?:(\d+)[ -]?(min(?:ute)?s?|m|hours?|hr|h)|hourly|daily)\b"
 HELP = "Give an NSE ticker, interval and dates, for example INFY hourly RSI 14 over the last 30 days."
+UNVERIFIED = (
+    "Saved daily bars are unverified. Older prices may not be adjusted for splits or bonuses, "
+    "and the latest close may be the final traded minute, not the official close. "
+    "Treat these prices, returns and indicators as provisional."
+)
 
 
 def requested(text, scope):
@@ -144,7 +149,7 @@ class Unavailable(Exception):
 
 
 async def _stored_daily(factory, deps, symbol, start, end):
-    """Completed Kite days only. Never write to the shared market cache."""
+    """Unverified saved days. Show UNVERIFIED with them. Never write to the shared market cache."""
     if not factory:
         return []
     token = await deps.kite.resolve_token(symbol)
@@ -226,6 +231,8 @@ async def _one(deps, symbol, interval, start, end, emas, rsi, factory):
     values = technicals.indicators(series, emas, rsi or 14, max(1, len(series) - 1))
     fmt = "%Y-%m-%d" if interval == "1D" else "%Y-%m-%d %H:%M"
     label = f"{symbol} · {interval} · {len(series)} bars · {stamps[0]:{fmt}} to {stamps[-1]:{fmt}} IST"
+    if stored:
+        label += " · unverified saved bars"
     parts = [
         f"open {prices[stamps[0]][0]:g}",
         f"high {max(v[1] for v in prices.values()):g}",
@@ -256,7 +263,7 @@ async def report(deps, symbols, question, now, factory=None):
         ),
         return_exceptions=True,
     )
-    rows, times, warnings = [], [], []
+    rows, times, warnings, sources = [], [], [], set()
     for symbol, result in zip(symbols, results):
         if isinstance(result, asyncio.CancelledError):
             raise result
@@ -275,19 +282,30 @@ async def report(deps, symbols, question, now, factory=None):
                 )
             rows.append(row)
             times.append(ts)
+            sources.add(
+                "Saved daily bars (unverified)" if stored else "Kite historical candles"
+            )
     if not rows:
         raise ValueError(" ".join(warnings))
+    # Before the figures, so a shortened model digest still carries it.
+    caution = [UNVERIFIED] if "Saved daily bars (unverified)" in sources else []
     title = f"Historical prices · {start:%Y-%m-%d} to {end:%Y-%m-%d}"
     note = "Uses returned bars only. Gaps and corporate actions are not independently verified."
     summary = "\n".join(
-        [title, *(f"{r['label']} — {r['value']}" for r in rows), *warnings, note]
+        [
+            title,
+            *caution,
+            *(f"{r['label']} — {r['value']}" for r in rows),
+            *warnings,
+            note,
+        ]
     )
     return dict(
         title=title,
-        source="Kite historical candles",
+        source=" · ".join(sorted(sources)),
         rows=rows,
         as_of=min(times).isoformat(),
-        warnings=[*warnings, note],
+        warnings=[*caution, *warnings, note],
     ), summary
 
 
@@ -345,7 +363,29 @@ async def _close_returns(factory, deps, symbols, periods, *, saved):
         "derived",
         day,
         warnings=[
-            f"{source} through {day} IST. Live prices unavailable. Gaps are not independently verified."
+            *([UNVERIFIED] if saved else []),
+            f"{source} through {day} IST. Live prices unavailable. Gaps are not independently verified.",
+        ],
+    )
+
+
+def _dated(result):
+    """Use the last bar's date when it is not today. A holiday quote is fetched today but is older."""
+    days = set(result.last_bar_days.values())
+    if None in days or len(days) != 1:
+        raise Unavailable(
+            "The latest daily prices are missing or have different dates. Retry after prices refresh."
+        )
+    day = days.pop()
+    if day == store.now().astimezone(IST).date().isoformat():
+        return result
+    return MarketResult(
+        result.data,
+        result.source,
+        day,
+        warnings=[
+            *result.warnings,
+            f"Daily closes through {day} IST. No price from today is included. Gaps are not independently verified.",
         ],
     )
 
@@ -364,15 +404,19 @@ async def period_returns(deps, symbols, question, periods, factory=None):
         raise Unavailable(
             "Specify return periods such as 1D, 1W, 1M, 3M, 6M or 1Y. I could not verify every requested period."
         )
+    saved = False
     try:
         result = await returns.get_returns(deps, symbols, list(periods))
     except MarketSourceUnavailable:
+        saved = True
         result = await _close_returns(factory, deps, symbols, periods, saved=True)
     else:
         if result.stale:
             raise Unavailable("The returns source is stale. Retry after prices refresh.")
         if any("live price unavailable" in warning for warning in result.warnings):
             result = await _close_returns(factory, deps, symbols, periods, saved=False)
+        else:
+            result = _dated(result)
     rows = []
     for symbol in symbols:
         fields = []
@@ -384,6 +428,8 @@ async def period_returns(deps, symbols, question, periods, factory=None):
                 else "prior close unavailable"
             )
             fields.append(f"{period} {text}")
+        if saved:
+            fields.append("unverified saved closes")
         rows.append(dict(label=symbol, value=", ".join(fields)))
     note = "1D uses the previous close. Longer windows use the close on or before the calendar offset."
     summary = "\n".join(
@@ -393,6 +439,6 @@ async def period_returns(deps, symbols, question, periods, factory=None):
         title="Period returns",
         rows=rows,
         as_of=result.as_of,
-        source="Market returns",
+        source="Saved daily closes (unverified)" if saved else "Market returns",
         warnings=[note, *result.warnings],
     ), summary

@@ -110,7 +110,10 @@ AND_TODAY = (
 )
 # Phrases that are exactly one saved filter. Any other wording stays in the question and is refused later.
 # "RSI above 60 for 3 days" is a different condition, not a 3-day lookback.
-HELD = r"(?! (?:for|in)(?: the)?(?: last| past)? \d)"
+HELD = (
+    r"(?! (?:for|in)(?: the)?(?: last| past)? \d)"
+    r"(?!(?: (?:for|in|on|over|during|each|of|the|last|past|previous))+ \d+ days?\b)"
+)
 DAY = r"(?:today|(?:on|for) the day|(?:vs|versus|from|against) (?:the )?(?:yesterdays|previous) close)\b"
 PHRASES = {
     "day_up": rf"\b(?:still |also )?(?:up|higher|positive|green) {DAY}",
@@ -131,6 +134,16 @@ TREND = (
     rf"\b{TRENDING} (?:(?:the|their|its) )?(?:{LIST} (?:days? |periods? )?)?(?:rsi|emas?)\b"
     rf"|{INDICATOR}(?: (?:that is|which is|is|was|has|been|still|also))* (?:{TRENDING}|up|down|mov(?:ed|ing))\b"
     rf"|{INDICATOR}(?: (?:above|over|below|under) \d+)? and (?:still |also )?(?:rising|falling|declining|dropping)\b(?! faster)"
+)
+# "EMA 8, 16 and 50 sessions" could name EMA periods or a lookback. "EMA 8, 16, 50, 30-day return" is clear.
+UNCLEAR_DAYS = (
+    rf"\b(?:emas?(?: (?:periods?|to|of|with|at|as))* {LIST}|rsi(?: (?:periods?|to|of|at|as))* {NUM}) days?\b"
+    r"(?! (?:returns?|clos(?:e|ing)|price|change|performance|move|look ?back|contribut\w*|points)\b)"
+)
+NEWS_GAP = (
+    "I can match a 24-hour headline sample to a screen, but I can’t limit it to the screen’s own window. "
+    "A headline may be older than the move, and a match doesn’t show what caused it. "
+    "Try ‘NIFTY 50 last-hour gainers and related news’."
 )
 # Raised when words are left over. The question may be conversation rather than a screen.
 UNVERIFIED = (
@@ -170,13 +183,20 @@ def _normalize(question):
     for pattern, value in [
         (r"\bnifty (?:50|fifty)\b", "niftyfifty"),
         (r"\bit (?=(?:stocks|shares|sector|companies)\b)", "tech "),
+        # A leading "screen" asks for a list. "Screen those" points at an earlier one, so it is left alone.
+        (
+            r"^(?:(?:please|can you|could you) )*(?:screen|scan|check|find)\b"
+            r"(?! (?:for )?(?:those|these|them|it|that)\b)(?=.*\b(?:stocks|shares|niftyfifty)\b)",
+            "show",
+        ),
         (r"\bexponential moving averages?\b", "ema"),
         (rf"\bmoving averages? (?={LIST}\s*emas?\b)", ""),
         (r"\btrading (?=days?\b)", ""),
-        (rf"\bover (?={LIST}\s*{UNIT})", "in "),
         (r"\bhalf (?:an )?hour\b", "30 min"),
         (r"\b(?:an|one|1) hour and a half\b", "90 min"),
         (WORD_RE, lambda m: str(WORDS[m[0]])),
+        (r"\b(\d+) (?:trading )?sessions?\b", r"\1 days"),  # a lookback counts sessions
+        (rf"\bover (?={LIST}\s*{UNIT})", "in "),
         (r"\b(\d+) and a half\b", r"\1.5"),
         (r"\b(last|past|previous|an|a) (?=(?:hour|minute|day)\b)", r"\1 1 "),
         (
@@ -335,7 +355,7 @@ def parse_question(question: str, previous: dict | None = None) -> dict | None:
     if not (windows or tech or edit or has(r"\b(?:velocity|movement|hourly)\b")):
         return None
     if has(r"\b(?:news|headlines)\b"):
-        raise ValueError("I can match a 24-hour headline sample to a screen. Try ‘NIFTY 50 last-hour gainers and related news’.")
+        raise ValueError(NEWS_GAP)
     if has(
         r"\b(?:buy|sell|alert|notify|schedule|every|monitor|recommend|predict)\b"
     ):
@@ -354,6 +374,8 @@ def parse_question(question: str, previous: dict | None = None) -> dict | None:
         )
     if errors:
         raise ValueError(errors[0])
+    if has(UNCLEAR_DAYS):
+        raise ValueError("Say which number is the EMA or RSI period and which is the lookback, such as EMA 50 and return over 30 sessions.")
     if tokens and has(r"\b(?:or|either|no)\b"):
         raise ValueError(TWO_STEPS)  # filters always apply together, and never in reverse
     single = re.sub(PAIR, " gained ", text)
@@ -383,6 +405,7 @@ def parse_question(question: str, previous: dict | None = None) -> dict | None:
         "been",
         "given",
         "numbers",
+        "plus",
         "point",
         "taking",
         "market",

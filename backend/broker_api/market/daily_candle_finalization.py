@@ -36,6 +36,11 @@ PREOPEN_REFRESH = time(8, 45)
 PREOPEN_CUTOFF = time(9, 5)
 DEFAULT_FINALITY_DELAY = timedelta(minutes=15)
 DEFAULT_RETRY_DELAYS = (2.0, 10.0)
+# Kite can still revise a daily close after the 16:00 pass. Each pass re-reads
+# this many completed sessions in the same single request per instrument.
+# Older rows are left alone: rewriting only part of an adjusted series would
+# move the price break, not remove it.
+REVALIDATION_SESSIONS = 3
 
 
 @dataclass(frozen=True)
@@ -225,7 +230,12 @@ async def _ingest_with_retries(
         except Exception as exc:  # defensive for injected/custom ingestion implementations
             last = {"status": "error", "message": str(exc), "error": str(exc)}
         if str(last.get("status")) in {"success", "up_to_date"}:
-            return {**last, "attempts": attempt + 1}
+            target = to_date.astimezone(IST).date().isoformat()
+            if last.get("last_session_date") == target:
+                return {**last, "attempts": attempt + 1}
+            # Earlier candles in a multi-session request can succeed while the
+            # requested close is still unavailable. Use the existing retry bound.
+            last = {**last, "status": "no_data", "message": f"Missing daily close for {target} IST"}
         if attempt < len(retry_delays):
             await sleep_fn(float(retry_delays[attempt]))
     return {**last, "attempts": attempts}
@@ -288,7 +298,7 @@ async def finalize_daily_candles(
 async def run_daily_candle_finalization(
     *,
     source_lists: Sequence[str] | None = None,
-    tail_session_count: int = 3,
+    tail_session_count: int = REVALIDATION_SESSIONS,
     require_current_session: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -367,7 +377,11 @@ async def run_daily_candle_finalization(
 
 
 async def _refresh_previous_close(now: datetime, run_fn: Callable[..., Awaitable[dict[str, Any]]]) -> None:
-    """Re-read the previous completed session after overnight price revisions."""
+    """Re-read the latest completed sessions after overnight price revisions.
+
+    Covering more than one session also repairs, before trading, a provisional
+    close left behind when earlier passes were missed.
+    """
     started = monotonic()
     sessions = await asyncio.to_thread(_load_calendar, today=now.date())
     today = next((s for s in sessions if str(s["session_date"]) == now.date().isoformat()), None)
@@ -386,7 +400,7 @@ async def _refresh_previous_close(now: datetime, run_fn: Callable[..., Awaitable
     # Never repeat the post-close history warm-up in the morning.
     try:
         await asyncio.wait_for(
-            run_fn(require_current_session=False, tail_session_count=1, now=now),
+            run_fn(require_current_session=False, tail_session_count=REVALIDATION_SESSIONS, now=now),
             timeout=remaining,
         )
     except asyncio.TimeoutError as exc:
@@ -449,7 +463,7 @@ async def schedule_daily_candle_finalization(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Finalize broker daily candles after NSE close")
     parser.add_argument("--source-list", action="append", dest="source_lists")
-    parser.add_argument("--tail-sessions", type=int, default=3)
+    parser.add_argument("--tail-sessions", type=int, default=REVALIDATION_SESSIONS)
     return parser.parse_args()
 
 

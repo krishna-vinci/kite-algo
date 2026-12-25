@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_right
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -18,6 +19,13 @@ MAX_SYMBOLS = 20
 PERIOD_DAYS = {"1W": 7, "1M": 30, "3M": 91, "6M": 182, "1Y": 365}
 DEFAULT_PERIODS = ("1D", "1W", "1M", "3M", "1Y")
 ALLOWED_PERIODS = ("1D", *PERIOD_DAYS)
+
+
+@dataclass
+class ReturnsResult(MarketResult):
+    """Adds the IST date of each symbol's last close. Not part of the API envelope."""
+
+    last_bar_days: dict[str, str | None] = field(default_factory=dict)
 
 
 def parse_symbols(raw: str | None) -> list[str]:
@@ -49,6 +57,12 @@ def _pct(end: float, start: float | None) -> float | None:
     if start is None or start <= 0:
         return None
     return (end / start - 1.0) * 100.0
+
+
+def _last_bar_day(bars: list[dict[str, Any]]) -> str | None:
+    stamps = [datetime.fromisoformat(str(b["t"])) for b in bars if b.get("c") is not None]
+    days = [(s.astimezone(IST) if s.tzinfo else s).date() for s in stamps]
+    return max(days).isoformat() if days else None
 
 
 def compute_returns(
@@ -89,7 +103,7 @@ async def get_returns(
     periods: list[str],
     custom_from: str | None = None,
     custom_to: str | None = None,
-) -> MarketResult:
+) -> ReturnsResult:
     from_dt = parse_when(custom_from)
     to_dt = parse_when(custom_to, end_of_day=True)
     if to_dt is not None and from_dt is None:
@@ -109,20 +123,23 @@ async def get_returns(
             data = compute_returns(
                 bars, periods, from_dt.date() if from_dt else None, to_dt.date() if to_dt else None
             )
-            return Fetched(data, warnings, stale)
+            # Cached together, so the date always describes these exact returns.
+            return Fetched({"returns": data, "last_bar_day": _last_bar_day(bars)}, warnings, stale)
 
         return await deps.cache.get_or_fetch(
-            f"returns:{symbol}:{','.join(periods)}:{custom_key}", TTL_SECONDS, fetch, source=symbol_source(symbol)
+            f"returns:v2:{symbol}:{','.join(periods)}:{custom_key}", TTL_SECONDS, fetch, source=symbol_source(symbol)
         )
 
     results = await asyncio.gather(*(one(s) for s in symbols))
     data: dict[str, Any] = {}
+    last_bar_days: dict[str, str | None] = {}
     warnings: list[str] = []
     stale = False
     as_of = ""
     for symbol, result in zip(symbols, results):
-        data[symbol] = result.data
+        data[symbol] = result.data["returns"]
+        last_bar_days[symbol] = result.data["last_bar_day"]
         stale = stale or result.stale
         as_of = max(as_of, result.as_of)
         warnings.extend(f"{symbol}: {w}" for w in result.warnings)
-    return MarketResult(data, "derived", as_of, stale, warnings)
+    return ReturnsResult(data, "derived", as_of, stale, warnings, last_bar_days)

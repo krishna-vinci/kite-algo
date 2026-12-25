@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 
 from backend.market.market_hours import IST
+from backend.notifications.preferences import KEY as PREFERENCES
 from backend.strategies.redaction import redact_text
 
 log = logging.getLogger(__name__)
@@ -182,8 +183,10 @@ def _hash(value):
 
 
 def _fingerprint(channel):
-    """Channels are edited in place, so consent covers the target as well as the ID."""
-    return _hash([channel.provider, channel.destination or {}, channel.secret_env])
+    """Bind consent to the recipient. Timing and strategy news can change independently."""
+    target = dict(channel.destination or {})
+    target.pop(PREFERENCES, None)
+    return _hash([channel.provider, target, channel.secret_env])
 
 
 def _matches(channel, settings):
@@ -226,7 +229,8 @@ def _describe(settings):
             }[settings["interrupt"]]
         )
         lines.append(
-            "Unsent pushes are dropped after 2 hours, when quiet hours start or when you change these settings."
+            "Channel quiet hours also apply. Digests during quiet hours stay in the app. "
+            "Queued pushes expire after 2 hours, when either quiet period starts or when you change these settings."
         )
     else:
         lines.append("Nothing is sent outside the app.")
@@ -704,18 +708,23 @@ def _mark(db, owner, column, rows):
         )
 
 
-def _push_deadline(settings, fired_at):
+def _push_deadline(settings, fired_at, channel=None):
     """Latest send time for a push queued at fired_at, or None if it must not be sent."""
     fired = fired_at.astimezone(IST)
-    quiet = settings["quiet"]
-    if in_quiet(quiet, fired):
-        return None
+    preferences = (channel.destination or {}).get(PREFERENCES, {}) if channel is not None else {}
+    channel_quiet = None
+    if preferences.get("quiet_from"):
+        channel_quiet = dict(start=preferences["quiet_from"], end=preferences["quiet_to"])
     expires_on = date.fromisoformat(settings["expires_on"])
     limits = [
         fired + GRACE,
         datetime.combine(expires_on + timedelta(days=1), time(), IST),
     ]
-    if quiet:
+    for quiet in (settings["quiet"], channel_quiet):
+        if not quiet:
+            continue
+        if in_quiet(quiet, fired):
+            return None
         start = datetime.combine(fired.date(), time.fromisoformat(quiet["start"]), IST)
         limits.append(start if start > fired else start + timedelta(days=1))
     return min(limits)
@@ -742,7 +751,7 @@ def push_deadline(factory, owner, channel, occurrence_key, fired_at):
         or not _matches(channel, settings)
     ):
         return None
-    return _push_deadline(settings, fired_at)
+    return _push_deadline(settings, fired_at, channel)
 
 
 def _push(repo, db, owner, channel, rows, now, digest=None):
@@ -856,7 +865,7 @@ def _deliver(factory, owner, now):
                 or not _matches(target, settings)
             ):
                 status = "Channel unavailable"
-            elif not in_quiet(settings["quiet"], now):
+            elif _push_deadline(settings, now, target) is not None:
                 channel = target.name, settings["consent"]
         steps = []
         if channel and settings["interrupt"] != "none":

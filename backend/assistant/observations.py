@@ -11,6 +11,13 @@ from backend.shared.fastjson import dumps_str
 from backend.options.market.session_pins import open_run_legs
 
 
+def valid_oi(value):
+    """Zero is an observation. A missing or malformed quote has no baseline."""
+    if type(value) in (int, float) and 0 <= value < math.inf and int(value) == value:
+        return int(value)
+    return None
+
+
 def _age(now, value):
     try:
         return (now - datetime.fromisoformat(value)).total_seconds()
@@ -86,6 +93,7 @@ def sample(now, snapshot, tokens, symbols, baseline):
                     "source",
                 )
                 leg = {k: quote.get(k) for k in fields}
+                leg["oi"] = valid_oi(leg["oi"])
                 leg.update(
                     in_window=in_window,
                     expiry=expiry,
@@ -147,8 +155,8 @@ def _pinned_wings(db, payload, tracked, latest, baseline, now):
                 token=token,
                 updated_at=stamp.isoformat(),
                 ltp=ltp,
-                oi=tick.get("oi"),
-                oi_first_seen=baseline.get(identity, tick.get("oi")),
+                oi=valid_oi(tick.get("oi")),
+                oi_first_seen=baseline.get(identity, valid_oi(tick.get("oi"))),
                 source="pinned_tick",
             )
         )
@@ -185,7 +193,11 @@ def _record(now, factory, snapshot, latest):
                 text("""
             SELECT DISTINCT ON (leg->>'identity') leg->>'identity', leg->'oi'
             FROM assistant_option_samples, jsonb_array_elements(payload->'legs') leg
-            WHERE slot >= :start AND slot < :slot AND leg->>'oi' IS NOT NULL
+            WHERE slot >= :start AND slot < :slot
+              AND CASE WHEN jsonb_typeof(leg->'oi') = 'number'
+                       THEN (leg->>'oi')::numeric >= 0
+                        AND (leg->>'oi')::numeric = trunc((leg->>'oi')::numeric)
+                       ELSE false END
             ORDER BY leg->>'identity', slot
         """),
                 {"start": start, "slot": slot},

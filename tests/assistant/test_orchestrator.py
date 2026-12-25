@@ -391,7 +391,10 @@ def test_native_unknown_and_private_tools_never_execute(chat, name):
 
 @pytest.mark.parametrize("question,reason", [
     ("How many NIFTY 500 stocks advanced today?", "verified members"),
+    ("Screen NIFTY 500 for EMA 9 crossing above EMA 18", "consecutive completed candles"),
     ("Show me NIFTY 50 breadth on 2026-11-12", "historical constituents"),
+    ("Show NIFTY IV rank today", "comparable history"),
+    ("Give me NIFTY max pain for this expiry", "complete option chain"),
     ("How did the NIFTY strangle behave today?", "call and put strikes"),
 ])
 def test_cannot_substitute_another_index_date_or_structure(chat, question, reason):
@@ -403,7 +406,10 @@ def test_cannot_substitute_another_index_date_or_structure(chat, question, reaso
 def test_native_return_periods_must_match_the_actual_question(chat, monkeypatch, periods, permitted):
     from backend.market import returns
 
-    get = AsyncMock(return_value=MarketResult({"INFY": {"1W": 1, "3M": -2}}, "derived", BREADTH["as_of"]))
+    get = AsyncMock(return_value=returns.ReturnsResult(
+        {"INFY": {"1W": 1, "3M": -2}}, "derived", BREADTH["as_of"],
+        last_bar_days={"INFY": "2026-12-24"},
+    ))
     monkeypatch.setattr(returns, "get_returns", get)
     monkeypatch.setitem(agents.READS, "market_returns", agents._returns)
     chat.replies = [dict(native("market_returns"), periods=periods), {}]

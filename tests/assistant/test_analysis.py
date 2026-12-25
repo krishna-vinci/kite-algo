@@ -64,11 +64,47 @@ LAST_45 = recipe(windows=[45], direction="gainers")
     ("Which of Nifty 50's stocks gained, in the last forty-five minutes?", LAST_45),
     ("How many NIFTY 50 stocks gained in the last hour?", LAST_HOUR),
     ("NIFTY 50 IT stocks EMA 8, 16, 50 and RSI 14", TECH_DAILY),
+    ("Screen NIFTY 50 IT stocks for EMA 8, 16 and 50, RSI, return over 30 sessions and points contributed to NIFTY 50.",
+     TECH_DAILY),
+    ("screen nifty 50 it stocks for ema 8, 16 and 50, rsi, return over 30 days and points contributed to nifty 50",
+     TECH_DAILY),
+    ("Please scan NIFTY 50 tech stocks for EMAs 8/16/50, RSI 14, 30-session return and contribution to NIFTY 50 points",
+     TECH_DAILY),
+    ("Can you find NIFTY 50 IT shares with 8, 16 and 50 EMA, RSI, returns over the last thirty trading sessions, "
+     "plus points contributed to NIFTY 50?", TECH_DAILY),
+    # No default values here, so a dropped one would show.
+    ("Screen NIFTY 50 banks for EMA 9 and 21, RSI 7 and return over 20 sessions",
+     recipe(analysis="technicals", sector="banks", emas=[9, 21], rsi=7, lookback=20)),
+    ("Find NIFTY 50 IT stocks with RSI above 60 and return over 20 sessions",
+     recipe(analysis="technicals", sector="tech", lookback=20, filters=["rsi_gt_60"])),
 ])
 def test_actual_questions_keep_every_stated_value(question, expected):
     parsed = parse_question(question)
     assert parsed == expected
     analysis.validate(parsed)
+
+
+@pytest.mark.parametrize("question, reason", [
+    ("Screen NIFTY 50 IT stocks for EMA 8, 16 and 50 and return over 30", "Threshold"),
+    ("Screen NIFTY 50 IT stocks for return over 5% over 30 sessions and RSI", "Threshold"),
+    ("Screen NIFTY 50 IT stocks for RSI above 60 over 3 sessions", "Threshold"),
+    ("Screen NIFTY 50 IT stocks for RSI above 60 on each of the last 3 sessions", "Threshold"),
+    ("Screen NIFTY 50 IT stocks except Infosys for RSI and return over 30 sessions", "Exclusions"),
+    ("Screen NIFTY 50 IT stocks for RSI and return over 5 and 30 sessions", "Only one lookback"),
+    ("Screen NIFTY 50 IT stocks for RSI, profits and return over 30 sessions", "verify every condition"),
+    # 50 could be an EMA or the lookback.
+    ("Screen NIFTY 50 IT stocks for EMA 8, 16 and 50 sessions", "which is the lookback"),
+    ("Screen NIFTY 50 IT stocks for RSI 14 sessions", "which is the lookback"),
+    ("Screen these NIFTY 50 IT stocks for RSI", "verify every condition"),
+])
+def test_a_session_lookback_does_not_hide_another_condition(question, reason):
+    with pytest.raises(ValueError, match=reason):
+        parse_question(question)
+
+
+def test_sessions_can_edit_the_lookback():
+    edited = parse_question("Make that 20 sessions", analysis.validate(TECH_DAILY))
+    assert analysis.validate(edited) == analysis.validate(dict(TECH_DAILY, lookback=20))
 
 
 IT_DAILY = dict(analysis="technicals", sector="tech")
@@ -572,6 +608,37 @@ def test_a_compound_question_runs_and_its_filters_survive_edits(chat):
     assert edited["windows"] == [30] and edited["filters"] == ["day_down"]
     assert chat.ask("Show these over 15 minutes")["answer"] == analysis.GROUP_HELP
     chat.infer.assert_not_awaited()
+
+
+def test_a_screen_request_with_a_session_lookback_runs(chat):
+    turn = chat.ask(
+        "Screen NIFTY 50 IT stocks for EMA 8, 16 and 50, RSI, return over 30 sessions and points contributed to NIFTY 50."
+    )
+    assert turn["recipe"] == analysis.validate(TECH_DAILY)
+    chat.evaluate.assert_awaited_once()
+    chat.infer.assert_not_awaited()
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_screen_news_states_both_periods_and_no_cause(chat, monkeypatch, found):
+    rows = [dict(label="06 Jan 09:00 IST · A", value="A wins a contract", url="https://example.test/a")] if found else []
+    news = AsyncMock(return_value=(dict(rows=rows, warnings=[]), "Headline count."))
+    monkeypatch.setattr(service.agents, "screen_news", news)
+    chat.evaluate.side_effect = lambda *args, **kwargs: deepcopy(FRESH)
+    turn = chat.ask("NIFTY 50 gainers in the last hour and related news")
+    news.assert_awaited_once_with(["A", "B", "C", "D"])
+    assert "Headline count." in turn["answer"]
+    for text in (turn["answer"], " ".join(turn["card"]["warnings"])):
+        assert ("covers 60 minutes" in text and "last 24 hours" in text and "don’t show why" in text) is found
+
+
+def test_news_from_the_same_window_is_refused_with_the_reason():
+    for question in (
+        "NIFTY 50 gainers in the last hour and news in the same window",
+        "NIFTY 50 gainers in the last hour with news from the last hour",
+    ):
+        with pytest.raises(ValueError, match="can’t limit it to the screen’s own window.*doesn’t show what caused it"):
+            parse_question(question)
 
 
 def test_a_followup_filter_is_saveable_but_a_new_period_resets_it(chat):

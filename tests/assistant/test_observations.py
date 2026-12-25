@@ -56,3 +56,11 @@ def test_unknown_spot_stale_and_future_quotes_never_become_evidence():
     assert all(leg["strike"] >= 24850 for leg in result["legs"])
     snap["health"]["spot_live"] = False
     assert sample(NOW, snap, set(), set(), {})["status"] == "gap"
+
+
+def test_bad_oi_is_missing_and_zero_is_a_valid_first_observation():
+    snap = chain()
+    for row, oi in zip(snap["per_expiry"]["2026-12-22"]["rows"][1:], (0, -1, True, 10.5, "12", 240)):
+        row["CE"]["oi"] = oi
+    result = sample(NOW, snap, set(), set(), {})
+    assert [leg["oi_first_seen"] for leg in result["legs"][:6]] == [0, None, None, None, None, 240]

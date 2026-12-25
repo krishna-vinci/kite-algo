@@ -127,7 +127,7 @@ class CandleIngestion:
             candles = self._convert_records_to_candles(records)
             inserted, updated = CandleStorage.upsert_candles(instrument_token, interval, candles)
             
-            return {
+            result = {
                 'status': 'success',
                 'message': f'Ingested {len(records)} candles',
                 'from': from_utc.isoformat(),
@@ -136,6 +136,9 @@ class CandleIngestion:
                 'inserted': inserted,
                 'updated': updated
             }
+            if interval == "day" and force_refresh:
+                result["last_session_date"] = max(c["ts"] for c in candles).date().isoformat()
+            return result
             
         except Exception as e:
             logger.error(f"Ingestion failed for {instrument_token}|{interval}: {e}", exc_info=True)

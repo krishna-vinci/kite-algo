@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 import pytest
 
-from backend.assistant import agents, pi, service, store
+from backend.assistant import agents, local_tools, pi, service, store
 from backend.assistant.router import Message
 
 NOW = datetime.fromisoformat("2026-01-14T12:00:00+05:30")  # a Wednesday
@@ -160,6 +160,111 @@ def test_saved_checks_are_listed_or_drafted_only_when_enabled(chat, monkeypatch)
     # An exact schedule keeps its own preview.
     exact = chat.ask("Paper journal review after close")
     assert exact["workflow_request"] and "local_tool" not in exact
+
+
+def price(value, op=None, instrument="NSE:INFY"):
+    fields = dict(metric="price", value=value, instrument=instrument, op=op)
+    return {key: item for key, item in fields.items() if item is not None}
+
+
+def rsi(value, op, period=14):
+    return dict(metric="rsi", value=value, instrument="NSE:RELIANCE", op=op, period=period, timeframe="day")
+
+
+@pytest.mark.parametrize("text,fields", [
+    ("alert me when INFY crosses 1600", price(1600)),
+    ("Alert me when INFY crosses above ₹1,600.50.", price(1600.5, "crosses_above")),
+    ("let me know if INFY's price falls below 1500 please", price(1500, "crosses_below")),
+    ("alert me when NSE:INFY goes over 1600", price(1600, "crosses_above")),
+    ("tell me when RELIANCE RSI drops below 30", rsi(30, "crosses_below")),
+    ("tell me when RELIANCE RSI(21) rises above 70", rsi(70, "crosses_above", 21)),
+    # An index is not guessed. The user picks it in the editor.
+    ("alert me when NIFTY crosses above 25000", price(25000, "crosses_above", None)),
+])
+def test_a_simple_alert_becomes_a_draft_for_the_editor(chat, text, fields):
+    turn = chat.ask(text)
+    assert turn["local_tool"] == dict(agent="alert", action="draft", alert=fields)
+    assert turn["open"] == "alerts" and "Nothing is created until you save it" in turn["answer"]
+    assert ("above or below" in turn["answer"]) == ("op" not in fields)
+    assert ("defaults are RSI 14 and daily" in turn["answer"]) == (fields.get("period") == 14)
+    if fields.get("period") == 21:
+        assert "RSI 21" in turn["answer"] and "RSI 14" not in turn["answer"]
+    assert not chat.calls
+
+
+@pytest.mark.parametrize("rule,fields", [
+    ("EMA 9 crosses above EMA 18", dict(metric="ema", period=9, than=18, op="crosses_above", timeframe="day")),
+    ("price crosses SMA 50 on 15-minute candles", dict(metric="sma", period=50, timeframe="15minute")),
+    ("falls 2% on daily candles", dict(metric="change", value=2, op="falls_pct", timeframe="day")),
+    ("rises by 1.5% on 5m", dict(metric="change", value=1.5, op="rises_pct", timeframe="5minute")),
+    ("RSI drops below 30 on hourly candles", dict(metric="rsi", period=14, value=30, op="crosses_below", timeframe="60minute")),
+])
+def test_chat_preserves_alert_operands_and_clock(chat, rule, fields):
+    turn = chat.ask(f"Alert me when INFY {rule}")
+    assert turn["local_tool"]["alert"] == dict(instrument="NSE:INFY", **fields)
+    assert "Nothing is created" in turn["answer"] and not chat.calls
+    if "op" not in fields:
+        assert chat.ask("below", [turn])["local_tool"]["alert"] == dict(
+            instrument="NSE:INFY", op="crosses_below", **fields
+        )
+
+
+def test_a_typed_direction_completes_only_an_open_alert_choice(chat):
+    first = chat.ask("alert me when INFY crosses 1600")
+    turn = chat.ask("Below", [first])
+    assert turn["local_tool"]["alert"] == price(1600, "crosses_below") and not chat.calls
+    assert local_tools.alert("above", turn["local_tool"]) is None
+    assert local_tools.alert("above", dict(agent="journal")) is None
+
+
+@pytest.mark.parametrize("text", [
+    "alert me when INFY crosses 1600 and RSI is below 30",
+    "alert me when INFY crosses 1600 and it has news",
+    "alert me when INFY crosses above 1600 today",
+    "alert me when INFY crosses above 50 EMA",
+    "alert me when INFY and TCS cross 1600",
+    "alert me when INFY volume crosses 100000",
+    "alert me when INFY falls 2%",
+    "alert me when INFY falls 2% today",
+    "alert me when INFY EMA 9 crosses above SMA 18",
+    "alert me when INFY EMA 9 crosses above EMA 9",
+    "alert me when INFY EMA 9 crosses above EMA 18 and RSI is below 30",
+    "alert me when INFY crosses above EMA 14 on 2-minute candles",
+    "alert me when it crosses 1600",
+    "tell me when RSI drops below 30",
+    "tell me when RELIANCE RSI drops below 300",
+    "alert me when RELIANCE RSI crosses above ₹30",
+    "alert me when RELIANCE RSI(501) crosses below 30",
+    "alert me when INFY crosses 16,00",
+    "alert me when INFY is above 1600",
+])
+def test_an_alert_with_more_than_one_level_is_declined_not_shortened(chat, text):
+    turn = chat.ask(text)
+    assert "local_tool" not in turn and turn["open"] == "alerts"
+    assert "Nothing was created" in turn["answer"] and "INFY crosses above 1600" in turn["answer"]
+    assert not chat.calls
+
+
+@pytest.mark.parametrize("watches", ["0", "1"])
+@pytest.mark.parametrize("text,query", [
+    ("pause my INFY alert", "INFY"),
+    ("Please delete the INFY price alert", "INFY"),
+    ("resume my gap breakout alert", "gap breakout"),
+])
+def test_changing_a_named_alert_only_searches_for_it(chat, monkeypatch, watches, text, query):
+    monkeypatch.setenv("KITE_ASSISTANT_ENABLED", "1")
+    monkeypatch.setenv("KITE_ASSISTANT_WATCHES", watches)
+    turn = chat.ask(text)
+    assert turn["local_tool"] == dict(agent="alert", action="find", query=query)
+    assert "Nothing changed" in turn["answer"] and not chat.calls
+
+
+@pytest.mark.parametrize("text", [
+    "Show me my alerts", "Show my paused alerts", "Stop sending me alerts", "Alert me when my positions have news",
+    "Alert me when NIFTY breadth falls below 12", "Tell me when INFY crossed 1600", "Could you alert me if INFY falls?",
+])
+def test_other_requests_keep_their_own_replies(text):
+    assert local_tools.alert(text) is None
 
 
 @pytest.mark.parametrize("text", ["Cancel my orders", "Please exit my positions", "Pause my strategy"])

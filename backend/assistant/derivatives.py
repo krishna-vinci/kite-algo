@@ -2,13 +2,14 @@
 
 import asyncio
 from datetime import date, timedelta
+from math import isfinite
 from statistics import median
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 
 from backend.market.market_hours import IST
-from backend.assistant.observations import _age
+from backend.assistant.observations import _age, valid_oi
 
 
 class Selection(BaseModel):
@@ -82,8 +83,10 @@ def _pair(chain, strike):
 
 
 def _iv(leg):
-    if leg and leg.get("iv_source") == "per_strike" and (leg.get("iv") or 0) > 0:
-        return 100 * leg["iv"]
+    if leg and leg.get("iv_source") == "per_strike":
+        value = leg.get("iv")
+        if type(value) in (int, float) and value > 0 and isfinite(value):
+            return 100 * value
 
 
 def _display(v):
@@ -94,7 +97,7 @@ def _leg_details(pair, chain, strike, metrics, rows, warnings):
     spreads = []
     changes = []
     for leg in pair:
-        oi, base = leg.get("oi"), leg.get("oi_first_seen")
+        oi, base = valid_oi(leg.get("oi")), valid_oi(leg.get("oi_first_seen"))
         change = oi - base if oi is not None and base is not None else None
         if change is not None:
             changes.append(change)
@@ -176,6 +179,13 @@ def report(today, prior, selection, now):
     if pair:
         m["premium"] = sum(leg["ltp"] for leg in pair)
         _leg_details(pair, chain, strike, m, rows, warnings)
+        # Measure only the public nearest-expiry window, never private position pins.
+        usable_iv = sum(_iv(leg) is not None for leg in chain.values())
+        usable_oi = sum(valid_oi(leg.get("oi")) is not None for leg in chain.values())
+        rows.append(dict(
+            label="ATM window · 22 possible legs",
+            value=f"{len(chain)} quoted · {usable_iv} with per-strike IV · {usable_oi} with OI",
+        ))
         rows.append(dict(label="ATM at observation", value=str(last["atm"])))
         prices = []
         identities = [leg["identity"] for leg in pair]

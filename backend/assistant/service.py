@@ -258,6 +258,18 @@ _WITH_NEWS = re.compile(
 )
 
 
+def _news_window(recipe):
+    """The screen and its headlines cover different periods. Say so, and never offer one as the cause of the other."""
+    if recipe["analysis"] == "movement":
+        covers = f"{', '.join(map(str, recipe['windows']))} minutes"
+    else:
+        covers = f"{recipe['lookback']} sessions"
+    return (
+        f"The screen covers {covers} up to its own cutoff. Headlines cover the last 24 hours, "
+        "so they may fall outside that window and don’t show why a stock moved."
+    )
+
+
 async def _screen_news(result, factory, parsed):
     turn = await _screen(result, factory, parsed)
     card = turn.get("card")
@@ -279,6 +291,10 @@ async def _screen_news(result, factory, parsed):
         card["rows"].extend([dict(label="Newsy · last 24 hours", value=summary), *news["rows"]])
         card["warnings"].extend(news["warnings"])
         card["source"] += " · Newsy"
+        if news["rows"]:
+            note = _news_window(parsed)
+            card["warnings"].append(note)
+            summary += " " + note
     turn["answer"] += " " + summary
     # The saved definition describes the screen. News is an extra read for this turn.
     turn["agents"] = ["screener", "news"]
@@ -294,6 +310,9 @@ async def _answer(message, history, deps, factory, owner, started):
             pass
     result = _base(message)
     if not recipe and message.skill is None:
+        previous = history[-1] if history and history[-1].get("scope") == message.scope else {}
+        if alert := local_tools.alert(message.text, previous.get("local_tool")):
+            return dict(result, **alert)
         if destination := _destination(message.text):
             if destination.get("open") in (None, "alerts", "updates") and watches.enabled():
                 destination["local_tool"] = dict(agent="automation", action="list")

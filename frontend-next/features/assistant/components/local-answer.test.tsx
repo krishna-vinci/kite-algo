@@ -214,6 +214,62 @@ describe("automation", () => {
   });
 });
 
+describe("alert", () => {
+  const infy = { instrument: "NSE:INFY", metric: "price", value: 1600 } as const;
+  const target = (name: string) => new URL(screen.getByRole<HTMLAnchorElement>("link", { name }).href);
+  const draft = (name: string) => JSON.parse(target(name).searchParams.get("draft") ?? "null");
+
+  it("offers both directions when none was stated, and saves nothing", async () => {
+    // Alerts are separate from schedules, so they work while those are off.
+    const { calls, ask } = open([{ agent: "alert", action: "draft", alert: infy }], { status: { ...ON, watches: false }, extra: { open: "alerts" } });
+    await ask("alert me when INFY crosses 1600");
+    expect(target("Crosses above 1,600").pathname).toBe("/alerts/new");
+    expect(draft("Crosses above 1,600")).toEqual({ ...infy, op: "crosses_above" });
+    expect(draft("Crosses below 1,600")).toEqual({ ...infy, op: "crosses_below" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("opens a saved turn's RSI draft with its visible defaults", async () => {
+    const alert = { instrument: "NSE:RELIANCE", metric: "rsi", op: "crosses_below", value: 30, period: 14, timeframe: "day" };
+    const turn = { message_id: "m1", thread_id: "t1", text: "tell me", scope: "NIFTY", answer: "See below.", created_at: NOW, skill: "unsupported", open: "alerts", local_tool: { agent: "alert", action: "draft", alert } };
+    const { calls } = open([], { history: [turn] });
+    await screen.findByRole("link", { name: "Review alert" });
+    expect(draft("Review alert")).toEqual(alert);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("keeps both EMA periods and asks for the crossing direction", async () => {
+    const alert = { instrument: "NSE:INFY", metric: "ema", period: 9, than: 18, timeframe: "day" } as const;
+    const { ask, calls } = open([{ agent: "alert", action: "draft", alert }], { extra: { open: "alerts" } });
+    await ask("alert me when INFY EMA 9 crosses EMA 18");
+    expect(draft("Crosses above EMA 18")).toEqual({ ...alert, op: "crosses_above" });
+    expect(draft("Crosses below EMA 18")).toEqual({ ...alert, op: "crosses_below" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("passes a candle percentage to the editor without interpreting it as a price", async () => {
+    const alert = { instrument: "NSE:INFY", metric: "change", value: 2, op: "falls_pct", timeframe: "5minute" } as const;
+    const { ask } = open([{ agent: "alert", action: "draft", alert }], { extra: { open: "alerts" } });
+    await ask("alert me when INFY falls 2% on 5m");
+    expect(draft("Review alert")).toEqual(alert);
+  });
+
+  it("only searches Alerts for one to change", async () => {
+    const { calls, ask } = open([{ agent: "alert", action: "find", query: "M&M" }], { extra: { open: "alerts" } });
+    await ask("pause my alert");
+    const { pathname, searchParams } = target("Find “M&M” in Alerts");
+    expect([pathname, searchParams.get("q"), searchParams.get("filter")]).toEqual(["/alerts", "M&M", "all"]);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("falls back to Alerts when the fields are not understood", async () => {
+    const { ask } = open([{ agent: "alert", action: "draft", alert: { ...infy, value: -1 } }], { extra: { open: "alerts" } });
+    await ask("alert me");
+    expect(screen.queryByRole("link", { name: /Crosses|Review alert/ })).toBeNull();
+    expect(screen.getAllByRole("link").some((link) => /^\/alerts\b(?!.*draft)/.test(link.getAttribute("href") ?? ""))).toBe(true);
+  });
+});
+
 describe("staying private and not repeating", () => {
   it("reads nothing when the question must be refined first", async () => {
     const { calls, ask } = open([{ agent: "journal", mode: "live", clarify: true }]);

@@ -1,3 +1,4 @@
+import type { AlertSeed } from "@/features/alerts/lib/authoring";
 import type { Analysis } from "@/features/assistant/components/analysis-fields";
 
 export type Skill = "breadth" | "events" | "news" | "nifty";
@@ -60,12 +61,16 @@ export type Place = "alerts" | "screeners" | "updates" | "rankings" | "tools" | 
 
 /** A private question the browser answers from existing private endpoints. The result never joins the turn or the general chat. */
 export type LocalTool = {
-  agent: "strategy" | "journal" | "portfolio" | "automation";
+  agent: "strategy" | "journal" | "portfolio" | "automation" | "alert";
   /** Absent when unclear: the user picks. */
   mode?: "paper" | "live" | "dry_run" | null;
   strategy_id?: string | null;
   journal?: { date?: string | null; period?: "day" | "week" | "range" | null; from_date?: string | null; as_of?: string | null } | null;
-  action?: "list" | "draft" | null;
+  action?: "list" | "draft" | "find" | null;
+  /** Fields for the alert editor. Without `op` the user picks the direction. Checked by `parseAlertSeed` before use. */
+  alert?: AlertSeed | null;
+  /** What to search for in Alerts, with action "find". */
+  query?: string | null;
   /** The question asks for something no tool covers, so nothing is read until it is refined. */
   clarify?: boolean | null;
 };
