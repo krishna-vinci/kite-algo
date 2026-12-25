@@ -1,288 +1,105 @@
 # Kite Algo
 
-Kite Algo is a self-hosted algorithmic trading platform for Zerodha/Kite workflows.
+**A self-hosted workspace for watching Indian markets, practising strategies and reviewing every decision, built around Zerodha Kite.**
 
-It gives traders and strategy developers one backend-owned control plane for broker sessions, execution, grouped accounting, runtime state, and reviewable runs — while still letting strategy logic live in the app or in external workers through a typed Python SDK.
+[Get started](documents/getting-started.md) · [User guides](documents/README.md#user-guides) · [Write a strategy](documents/code-strategies.md) · [Python SDK](sdk/python/README.md) · [Contribute](CONTRIBUTING.md)
 
-> Strategy code owns decisions. Kite Algo owns execution, attribution, accounting, protection, and runtime truth.
+Zerodha is a stockbroker in India. Kite is its trading platform. Kite Algo runs on a server you control and connects market data, alerts, scans, Python strategies, simulated trading and a journal.
 
-## Quick links
+You can try the Python workflow on a laptop with no broker account.
 
-- [Quick start](#quick-start)
-- [Create your first Python strategy in Practice](documents/code-strategies.md)
-- [Production auth and admin password hash](#production-auth-and-admin-password-hash)
-- [Why traders use it](#why-traders-use-it)
-- [Trader-facing capabilities](#trader-facing-capabilities)
-- [Algo workers and Python SDK](#algo-workers-and-python-sdk)
-- [Architecture at a glance](#architecture-at-a-glance)
-- [Documentation](#documentation)
-- [Contributing](CONTRIBUTING.md)
+## See how it fits together
 
-## At a glance
+Suppose you want to follow stocks breaking out on strong volume.
 
-| Surface | What you use it for | Best fit for |
-| --- | --- | --- |
-| **Operator frontend** | Run the day-to-day platform: auth, runtime views, journal surfaces, strategy workflows, and platform tools. | Traders and operators who want one control plane. |
-| **Algo workers + Python SDK** | Run local or remote strategy code against worker-safe APIs for lifecycle, market data, execution, grouped funds/P&L, protection, and observability. | Systematic traders and developers who want strategy isolation without losing central execution/accounting. |
-| **Backend API** | Build typed integrations around auth-safe and worker-safe platform flows. | Developers extending the platform or building supporting tooling. |
-| **Go market runtime** | Own websocket subscriptions, reconnects, tick fanout, and the newer instrument/search serving path. | Users who care about a clean market-data ownership boundary. |
+1. **Find them.** Open **Screeners → New scan** and choose *20-day breakout with volume*. **See today's matches** saves and sends nothing.
+2. **Question the idea.** Use **Test on the past**, then read the [limits of that test](documents/guides/screeners.md#test-on-the-past).
+3. **Watch one.** Create an [alert](documents/guides/alerts.md) at a price you care about. Alerts never place orders.
+4. **Practise a rule.** Write a small Python strategy, give it simulated money and approve its requests yourself.
+5. **Review what happened.** Compare the target, request, fills and result after charges in the journal.
 
-## Why traders use it
+Each step works by itself. Many people will only need the first three.
 
-Kite Algo is for traders who want more than a thin broker wrapper. It is especially relevant if you want to:
+## What you can do
 
-- keep live and paper behavior inside one platform model
-- run strategies with explicit grouped attribution instead of loose order tagging
-- centralize broker sessions and execution state
-- review runs after the fact through journal and summary surfaces
-- move strategy logic into separate workers without rebuilding the trading plumbing
-
-## Trader-facing capabilities
-
-| Capability group | What is already in the repo |
+| Goal | Start here |
 | --- | --- |
-| **Execution modes** | Dry-run, paper, and live execution paths with explicit attribution and accounting boundaries. |
-| **Run-level visibility** | Grouped strategy runs with tracked orders, trades, funds usage, P&L, exits, and journaling. |
-| **Market runtime** | Separate Go service for websocket ownership, reconnect handling, tick fanout, and instrument-serving duties. |
-| **Options/runtime flows** | Options sessions, strategy flows, protection helpers, and execution-oriented modules. |
-| **Operator UI** | Next.js frontend for runtime views, journal/review surfaces, and strategy workflows. |
-| **Review and journaling** | Post-run summaries, comparisons, notes, and review-oriented workflows. |
+| Read the market and your portfolio | [Market workspace](documents/guides/market-workspace.md) |
+| Get told when something happens | [Alerts](documents/guides/alerts.md) and [Telegram or ntfy delivery](documents/guides/delivery.md) |
+| Find stocks or option contracts | [Daily, live and options scans](documents/guides/screeners.md) |
+| Ask questions and keep research notes | [Assistant, notes and agents](documents/guides/assistant.md) |
+| Practise a portfolio strategy | [Practice and investing](documents/guides/practice-and-investing.md) |
+| Learn an options payoff | [Options walkthrough](documents/guides/options.md) |
+| Understand exits, limits and stop controls | [Monitoring and limits](documents/guides/monitoring-and-limits.md) |
 
-## Algo workers and Python SDK
-
-This is one of the repo's strongest differentiators.
-
-Instead of forcing every strategy to own broker sessions, market-data transport, order tagging, grouped accounting, and exit orchestration, Kite Algo lets workers stay focused on decisions while the backend keeps critical state centralized.
-
-Worker strategies can:
-
-- run locally or on remote machines
-- use typed lifecycle and market-data calls
-- preview and place intents without owning broker internals
-- read grouped run funds and grouped P&L
-- patch backend protection state
-- inspect worker timelines, safety checks, and run health through newer SDK helpers on the `development` branch
-- stay inside the same accounting and journaling model as platform-native flows
-
-Start here:
-
-- [Algo worker + SDK guide](documents/algo-worker-sdk-guide.md)
-- [Python SDK README](sdk/python/README.md)
-
-Current public package install:
-
-```bash
-python3 -m pip install kite-algo-worker==0.14.0
-```
-
-`kite-algo-worker==0.14.0` is the 0.14.0 release described by this branch; publication from the `kite-algo-worker-v0.14.0` tag requires the release gate.
+Some features need a broker session, a strategy runner or an optional assistant configuration.
 
 ## Quick start
 
-This README shows the simplest production-style startup path.
+### Try a strategy on your laptop
 
-For local development workflow, use [`CONTRIBUTING.md`](CONTRIBUTING.md).
+You need Python 3.9 or newer. On macOS or Linux, start in a fresh directory.
 
-### 1. Prepare environment variables
-
-```bash
-cp .env.example .env
+```sh
+mkdir my-first-strategy
+cd my-first-strategy
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install kite-algo-worker==0.15.1
+kite-algo init etf --skills
+kite-algo validate strategy.py --target hosted
+kite-algo upload strategy.py --schema schema.json --trade
 ```
 
-Fill in at least:
+Look for **Static checks passed** and **Draft written: strategy.kite.json**. The ETF starter needs market data, permission to propose trades and a session clock. The validator explains these requirements. It grants no permissions.
 
-- `APP_JWT_SECRET`
-- `APP_ADMIN_USERNAME`
-- `APP_ADMIN_PASSWORD_HASH_B64` from the next step
-- `KITE_API_KEY`
-- `KITE_API_SECRET`
-- `KITE_USER_ID`
-- `KITE_PASSWORD`
-- `KITE_TOTP_KEY`
+**`upload` writes a local review file.** Open it, inspect the source and permissions, then import it manually through **Strategies → New strategy → Import from your computer**. Importing leaves the Practice version idle. [Choose the correct schedule and inputs](documents/getting-started.md#try-the-etf-starter).
 
-### 2. Generate the admin password hash
+### Run the full app
 
-```bash
-python3 -c 'from app.auth import hash_password; import base64, getpass; pw=getpass.getpass("Admin password: "); print(base64.b64encode(hash_password(pw).encode()).decode())'
-```
+Follow [self-hosting and health checks](documents/getting-started.md#self-host-the-app). You need Docker Compose, access to the server and a Kite Connect application. Use a private host and restrict access before starting.
 
-Paste the output into `.env` like this:
-
-```dotenv
-APP_ADMIN_USERNAME=admin
-APP_ADMIN_PASSWORD_HASH_B64=PASTE_OUTPUT_HERE
-```
-
-### 3. Start the stack
-
-```bash
-docker compose -f compose.yml up --build -d
-```
-
-### 4. Open the main surfaces
-
-| Surface | URL |
-| --- | --- |
-| Frontend | `http://localhost:13000` |
-| Backend API | `http://localhost:18777` |
-| Market runtime | `http://localhost:18780/healthz` |
-
-For development setup, tests, and local iteration, see [`CONTRIBUTING.md`](CONTRIBUTING.md).
-
-## Production auth and admin password hash
-
-For production, prefer a hashed admin password over plain `APP_ADMIN_PASSWORD`.
-
-This repo supports all of the following:
-
-- `APP_ADMIN_PASSWORD_HASH`
-- `APP_ADMIN_PASSWORD_HASH_B64`
-- `APP_ADMIN_PASSWORD_HASH_FILE`
-
-Why `APP_ADMIN_PASSWORD_HASH_B64` matters: the hash format contains `$`, and `.env` values commonly flow into Docker Compose. Base64 avoids accidental interpolation or escaping problems when you use `compose.yml`.
-
-### Generate a production-safe hash from repo root
-
-Run this from the repository root:
-
-```bash
-python -c 'from app.auth import hash_password; import base64, getpass; pw = getpass.getpass("Admin password: "); hashed = hash_password(pw); print("APP_ADMIN_PASSWORD_HASH=" + hashed); print("APP_ADMIN_PASSWORD_HASH_B64=" + base64.b64encode(hashed.encode()).decode())'
-```
-
-That uses the repo's own `app.auth.hash_password()` function and prints both the raw hash and the Compose-safe base64 form.
-
-### Recommended `.env` pattern for production compose
-
-```dotenv
-APP_ADMIN_USERNAME=admin
-APP_ADMIN_PASSWORD_HASH_B64=<paste-generated-base64-value>
-```
-
-Then start the production-style stack:
-
-```bash
-docker compose -f compose.yml up --build -d
-```
-
-### File-based secret option
-
-If you mount secrets as files, put the raw `pbkdf2_sha256$...` value into a file and point `.env` at it:
-
-```dotenv
-APP_ADMIN_PASSWORD_HASH_FILE=/run/secrets/app_admin_password_hash
-```
-
-At startup, the app accepts `APP_ADMIN_PASSWORD`, `APP_ADMIN_PASSWORD_HASH`, `APP_ADMIN_PASSWORD_HASH_B64`, or `APP_ADMIN_PASSWORD_HASH_FILE`, and will fail fast outside insecure dev mode if none are configured.
+Already have the app? [Run a read-only price check in Practice](documents/code-strategies.md#get-your-first-result).
 
 ## Architecture at a glance
 
-| Layer | Responsibility | Main code |
+```mermaid
+flowchart LR
+    K[Zerodha Kite] -->|Prices| M[Go market runtime]
+    M -->|Live prices| UI[Next.js app]
+    M -->|Ticks via Redis| API[FastAPI]
+    UI <--> API
+    API --> W[Alerts and scans]
+    W -->|Messages| N[App, Telegram, ntfy]
+    S[Python strategy] -->|Proposes a target| API
+    API -->|Checks and authorization| P{Execution mode}
+    P -->|Practice| SIM[Simulator]
+    P -->|Live| K
+    SIM -->|Fills| J[Positions and journal]
+    K -->|Order updates| J
+    J --> DB[(PostgreSQL)]
+```
+
+| Part | Job | Code |
 | --- | --- | --- |
-| App bootstrap and auth | Startup, middleware, auth config validation, request protection | `main.py`, `app/`, `api/routers/auth.py` |
-| Broker session layer | Own Kite login/session lifecycle and broker-facing services | `broker_api/` |
-| Typed API layer | Stable contracts for frontend and workers | `api/routers/`, `api/services/`, `api/repositories/` |
-| Runtime helpers | Shared account scope, order intent, attribution, and candle reads | `algo_runtime/` |
-| Options core | Options sessions, strategy flows, protection, and execution helpers | `options/` |
-| Paper runtime | Durable simulated execution state | `paper_runtime/` |
-| Execution accounting | Shared attribution and cost contracts | `execution_accounting/` |
-| Journaling | Run history, review, summaries, analytics | `journaling/` |
-| Market runtime | Websocket ownership, instrument serving, and tick fanout | `market-runtime/` |
-| Worker SDK | Typed remote strategy interface | `sdk/python/` |
-| Frontend | Operator-facing product surface | `frontend-next/` |
+| Web app | Shows state and collects explicit actions | [`frontend-next/`](frontend-next/) |
+| API | Owns identity, permissions, checks and order state | [`backend/`](backend/) |
+| Market runtime | Maintains live price subscriptions | [`market-runtime/`](market-runtime/) |
+| Python SDK | Helps you write, validate and test strategies | [`sdk/python/`](sdk/python/) |
 
-## System architecture flow
+A **target** describes what a strategy wants to hold. If it owns three shares and asks for a total of five, the difference is two shares. The backend checks ownership, risk and authorization before sending anything. A **fill** records the quantity that actually traded. [Follow a complete example](documents/platform-overview.md#follow-one-decision).
 
-```text
-Trader / Developer
-        |
-        v
-  Next.js frontend  <---------------------------+
-        |                                        |
-        v                                        |
-  FastAPI control plane                         |
-        |                                        |
-        +--> app bootstrap + middleware          |
-        +--> broker session ownership            |
-        +--> typed route handlers                |
-        +--> algo runtime / paper runtime        |
-        +--> options flows + protection          |
-        +--> journaling / grouped reporting      |
-        |                                        |
-        v                                        |
-  Redis-backed status/tick consumers             |
-        ^                                        |
-        |                                        |
-  Redis tick/status bus                          |
-        ^                                        |
-        |                                        |
-  market-runtime (Go) ---------------------------+
-```
+## Practice and live
 
-The frontend and external workers both enter through the same FastAPI control plane. The Go market runtime owns broker websocket connectivity and related market-data serving responsibilities so backend consumers do not each open their own broker websocket connections.
+Practice uses simulated orders. It can still depend on current market data and a valid broker session. Live execution can move real money. A working server, a passing test or a profitable simulation does not establish live readiness. Review the [qualification criteria](documents/operations/autonomy-qualification.md) before enabling any live workflow.
 
-## Strategy and algo-worker flow
-
-```text
-Worker strategy code
-        |
-        v
-Kite Algo Worker Python SDK
-        |
-        v
-/api/algo-workers/worker/*
-        |
-        +--> create/recover run
-        +--> claim session when needed
-        +--> safety check + market data
-        +--> preview/place intents
-        +--> grouped funds + grouped P&L
-        +--> timeline / decision observability
-        +--> backend protection / GTT helpers
-        +--> exit grouped run
-        |
-        v
-Backend execution + attribution + accounting
-        |
-        +--> paper runtime   (paper)
-        +--> broker session  (live)
-        |
-        v
-Journal / review / control-plane visibility
-```
-
-## Repository layout
-
-| Area | Purpose |
-| --- | --- |
-| `main.py`, `app/`, `api/` | App wiring, middleware, auth, typed API surfaces, support services/repositories |
-| `broker_api/` | Broker sessions, orders, instruments, timeline, and market-facing helpers |
-| `algo_runtime/`, `options/`, `paper_runtime/`, `execution_accounting/` | Strategy lifecycle, execution modes, protection, attribution, and accounting |
-| `journaling/` | Review, summaries, notes, and run history |
-| `market-runtime/` | Go websocket runtime and related market-data serving concerns |
-| `sdk/python/` | External algo-worker SDK |
-| `frontend-next/` | Operator-facing Next.js app |
-| `documents/` | Public docs and onboarding |
-| `tests/` | Verification suites |
-
-For the detailed folder map, use [documents/codebase-map.md](documents/codebase-map.md).
+This project provides software and documentation. It does not provide investment advice.
 
 ## Documentation
 
-Start with:
+- **Use the app:** [User guides](documents/README.md#user-guides)
+- **Build:** [Code strategies](documents/code-strategies.md) · [SDK on PyPI](https://pypi.org/project/kite-algo-worker/) · [Hosted and external workers](documents/algo-worker-sdk-guide.md)
+- **Operate:** [Getting started](documents/getting-started.md) · [Runbooks](documents/runbooks/README.md)
+- **Understand:** [Platform overview](documents/platform-overview.md) · [All documentation](documents/README.md)
 
-- [Public docs index](documents/README.md)
-- [Platform overview](documents/platform-overview.md)
-- [Codebase map](documents/codebase-map.md)
-- [Algo worker + SDK guide](documents/algo-worker-sdk-guide.md)
-
-Deeper references:
-
-- [Kite websocket and market-runtime notes](documents/kite-websocket.md)
-- [Live/paper accounting and worker live execution notes](documents/live-paper-accounting-and-worker-live-execution.md)
-- [Backend progress tracker](documents/kite-backend-progress.md)
-
-## Contributing, security, and license
-
-- [Contributing guide](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [Apache-2.0 license](LICENSE)
+Licensed under [Apache 2.0](LICENSE).

@@ -1,8 +1,16 @@
 # Kite Algo Worker Python SDK
 
-Kite Algo is a self-hosted algorithmic trading platform for Zerodha/Kite workflows. The Python SDK is the official client for external strategy workers — it calls only public worker API endpoints under `/api/algo-workers/worker/*` and never touches broker internals, paper-runtime internals, market-runtime internals, or the database directly.
+Build a Python strategy on your computer, check its decisions and export it for review in a self-hosted Kite Algo app. The app connects to Zerodha Kite. You can complete the first example with Python alone.
 
-**The contract:** strategy code owns decisions. Kite Algo owns execution, attribution, grouped accounting, protection state, and journal-visible truth.
+| I want to… | Start here |
+| --- | --- |
+| Try a first strategy without a server | [Create a local project](#write-a-strategy-on-your-pc) · [Try a decision](#try-a-decision) |
+| Run Python inside the app | [Hosted strategies](#hosted-strategies) · [Triggers](#four-hosted-triggers) · [Durable decisions](#durable-session-decisions) |
+| Compare ideas on my own computer | [Daily research](#optional-daily-research-on-a-separate-machine) · [Compare versions](#compare-two-versions-offline) |
+| Connect a process I operate | [External workers](#external-workers) · [Authentication](#connection-and-authentication) · [Run lifecycle](#run-lifecycle) |
+| Look up a method | [Quick reference](#quick-reference) · [Market data](#market-data) · [Options](#options-workflows) · [Recovery](#exits-and-recovery) |
+
+Your strategy decides what to hold. Kite Algo checks requests, manages execution and records which strategy owns each fill. Start in **Practice**, the simulated environment. A successful local check says nothing about live permissions.
 
 ## Write a strategy on your PC
 
@@ -23,6 +31,33 @@ kite-algo upload strategy.py --schema schema.json --trade
 - **Operate separately.** Copy the intended parameter values into the app. The ETF and portfolio use an NSE market session. Run the spread once on a fresh Practice setup. An external worker needs its own available machine. A hosted file needs only the dependencies already on the runner.
 - **Use a coding assistant if useful.** `--skills` copies four guides to this project's `.agents/skills`. No agent software or credentials are installed. Existing files are preserved. For new projects omit the flag when no copy is needed. The CLI also exposes Python functions in `kite_algo_worker.cli`.
 
+### Try a decision
+
+After creating the ETF project, run this in Python from that directory. Import only the starter you just created or code you trust. Importing Python executes its top-level code.
+
+```python
+from strategy import targets
+
+data = {"params": {"budget_inr": 10000}, "cash": 10000,
+        "holdings": {}, "closes": {"NSE:NIFTYBEES": [100] * 49 + [101]}}
+inputs = {"snapshot": {"input": data}}
+print(targets(inputs))                 # {'NSE:NIFTYBEES': 94}
+data["holdings"]["NSE:NIFTYBEES"] = 94
+print(targets(inputs))                 # None
+```
+
+The last price is above the average. The example allocates 95% of ₹10,000, enough for 94 whole units at ₹101. On the second call the ETF is already held, so the starter leaves it alone. A target of zero would request an exit. Neither call contacts a broker.
+
+### Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Command missing | Activate the environment where you installed the package. Check `python -m pip show kite-algo-worker`. |
+| No setup appeared after export | Open the local `strategy.kite.json` in the app's import panel. Save after review. |
+| The app cannot import a helper | Compare the package installed on the runner with your local version. Local extras do not travel with a strategy file. |
+| The example holds or waits | Check the run mode, next due session, available history and owned holdings. Inspect pending work before retrying. |
+| Uncertain execution response | Read the original request and current fills. Do not start a replacement run to find out what happened. |
+
 ### Optional daily research on a separate machine
 
 ```sh
@@ -39,7 +74,7 @@ Use `research.data.load_data` with a path or reader, `point_in_time` with dated 
 
 ## Hosted strategies
 
-[Create a strategy in the app](../../documents/code-strategies.md) to check a price, save your Python file and try it in Practice. No local SDK installation is needed for that walkthrough.
+[Create a strategy in the app](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/documents/code-strategies.md) to check a price, save your Python file and try it in Practice. No local SDK installation is needed for that walkthrough.
 
 A hosted strategy is one Python file with `def main(ctx)`. It reads market
 data and proposes targets. The platform checks the proposal, governs execution
@@ -60,8 +95,8 @@ python -c 'from kite_algo_worker.hosted import ChildContext; from kite_algo_work
 | Check execution | `ctx.wait_for_execution(request_id)` polls the request with a timeout. `ctx.owned_work()` reads the verified strategy book. |
 | Explain | `ctx.log_decision(decision_type="note", action="observe", summary="...")`, `ctx.progress("...")` |
 
-- **One paper options spread.** Use [`h1_paper_spread.py`](../../examples/hosted_platform/autonomy/h1_paper_spread.py) and its [parameter schema](../../examples/hosted_platform/autonomy/h1_paper_spread.schema.json) in a fresh paper setup. Use **Run now** with a finite job during the verified session and before its time exit. Set `enter_above` to your NIFTY entry level and optionally set `lots` (default 1) and `expiry` (default `next_week`). The version needs an options risk policy with `allowed_structure_families: ["vertical_spread"]`, `expiry_policy: ["exit_before_cutoff"]` and `naked_permitted: false`. The ready-made preview selects and prices a bull call spread. The server keeps its exits, including the example's 20% premium stop and time exit, after the worker finishes.
-- **One monthly paper ETF purchase.** Use [`monthly_etf.py`](../../examples/hosted_platform/autonomy/monthly_etf.py) and its [parameter schema](../../examples/hosted_platform/autonomy/monthly_etf.schema.json) in a paper NSE market-session schedule with **finite** jobs starting at the open. Set `units_per_month` to the number of NIFTYBEES units to add. It uses the first verified NSE session on or after the first of each month. The decision is due five minutes after the open with a 15-minute catch-up window. It requires a fresh quote and a known strategy book without pending work. The callback proposes the current owned CNC units plus the new units as an absolute target. A skipped purchase is logged. The example does not try again later in the month.
+- **One paper options spread.** Use [`h1_paper_spread.py`](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/examples/hosted_platform/autonomy/h1_paper_spread.py) and its [parameter schema](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/examples/hosted_platform/autonomy/h1_paper_spread.schema.json) in a fresh paper setup. Use **Run now** with a finite job during the verified session and before its time exit. Set `enter_above` to your NIFTY entry level and optionally set `lots` (default 1) and `expiry` (default `next_week`). The version needs an options risk policy with `allowed_structure_families: ["vertical_spread"]`, `expiry_policy: ["exit_before_cutoff"]` and `naked_permitted: false`. The ready-made preview selects and prices a bull call spread. The server keeps its exits, including the example's 20% premium stop and time exit, after the worker finishes.
+- **One monthly paper ETF purchase.** Use [`monthly_etf.py`](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/examples/hosted_platform/autonomy/monthly_etf.py) and its [parameter schema](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/examples/hosted_platform/autonomy/monthly_etf.schema.json) in a paper NSE market-session schedule with **finite** jobs starting at the open. Set `units_per_month` to the number of NIFTYBEES units to add. It uses the first verified NSE session on or after the first of each month. The decision is due five minutes after the open with a 15-minute catch-up window. It requires a fresh quote and a known strategy book without pending work. The callback proposes the current owned CNC units plus the new units as an absolute target. A skipped purchase is logged. The example does not try again later in the month.
 
 Paper requests require owner approval by default. Set the spread's job duration
 to at least two minutes. Approve only while the child is waiting and before
@@ -101,13 +136,13 @@ prices, costs and fills do not establish broker execution quality.
 ### Rotate a small paper portfolio monthly
 
 1. Under the same owner, resolve a fixed NSE equity universe named `rotation-pool`.
-   Save [the scan](../../examples/hosted_platform/autonomy/monthly_rotation.scan.json)
+   Save [the scan](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/examples/hosted_platform/autonomy/monthly_rotation.scan.json)
    as `quality-momentum`. Note its **workflow revision ID**.
 2. Create a screener universe named `rotation-ranked` with
    `{"workflow":"quality-momentum"}` and no top-N cap. Enable the daily close
    scan. Wait for a complete run and its resolved dependent universe.
-3. Use [the strategy](../../examples/hosted_platform/autonomy/monthly_rotation.py)
-   and [its parameter schema](../../examples/hosted_platform/autonomy/monthly_rotation.schema.json)
+3. Use [the strategy](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/examples/hosted_platform/autonomy/monthly_rotation.py)
+   and [its parameter schema](https://github.com/krishna-vinci/kite-algo/blob/5a235e8dc14408aceda47e51cf9ff9c1a0944dcb/examples/hosted_platform/autonomy/monthly_rotation.schema.json)
    in a paper NSE market session with data and trading enabled and an existing
    CNC allocation. Supply `workflow_revision_id`. Start at the open.
 

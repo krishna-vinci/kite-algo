@@ -1,156 +1,46 @@
 # Contributing to Kite Algo
 
-Thanks for contributing.
+[Documentation](documents/README.md) · [Development setup](documents/development.md) · [Codebase map](documents/codebase-map.md) · [Security](SECURITY.md)
 
-Kite Algo is a full-stack trading platform with real execution, paper execution, grouped accounting, a separate Go market runtime, and an external worker model. Good contributions respect those boundaries instead of cutting around them.
+You can make a useful contribution without a broker account. Pick one user-visible behaviour, follow the request from the screen to the code that owns it, and write down what success looks like.
 
-## Before you start
+## Your first change
 
-Read these first:
+1. Start from the repository's `development` branch. Use a separate topic branch for your change.
+2. Pick a small task below. Read the relevant test before changing the implementation.
+3. Follow the [development setup](documents/development.md) for just that part of the system.
+4. Reproduce the problem on synthetic data. Add a focused regression test where behaviour changes.
+5. Run the affected checks, inspect your diff and update the user guide when the workflow changes.
 
-- [README.md](README.md)
-- [documents/README.md](documents/README.md)
-- [documents/platform-overview.md](documents/platform-overview.md)
-- [documents/codebase-map.md](documents/codebase-map.md)
-- [documents/algo-worker-sdk-guide.md](documents/algo-worker-sdk-guide.md)
-
-## Prerequisites
-
-- Python 3.11+ recommended for local work
-- Docker + Docker Compose
-- Node.js for `frontend-next/`
-- Go for `market-runtime/`
-- Git
-- `pre-commit` if you want local hook parity with the repo defaults
-
-## Local development setup
-
-This file covers the contributor workflow. Unlike the root `README.md`, it assumes the local development stack.
-
-### 1. Prepare environment variables
-
-```bash
-cp .env.example .env
-```
-
-Set real values for app auth and broker credentials before using live broker-backed flows.
-
-For auth setup details, including production-safe admin hash generation and when to use `APP_ADMIN_PASSWORD_HASH_B64`, see [README.md](README.md#production-auth-and-admin-password-hash).
-
-### 2. Start the local stack
-
-```bash
-docker compose -f compose.dev.yml up --build
-```
-
-Use `compose.dev.yml` for contributor workflows. The production-oriented stack is `compose.yml`.
-
-### 3. Local URLs
-
-| Surface | URL |
-| --- | --- |
-| Frontend | `http://localhost:13000` |
-| Backend API | `http://localhost:18777` |
-| Market runtime | `http://localhost:18780/healthz` |
-
-## Repository map
-
-| Path | Responsibility |
-| --- | --- |
-| `main.py`, `app/` | App bootstrap, middleware, startup validation, monitoring |
-| `api/` | Public backend routes plus grouped support modules under `config/`, `repositories/`, `schemas/`, and `services/` |
-| `broker_api/` | Broker-facing services organized by subpackages such as `core/`, `orders/`, `instruments/`, `market/`, `session/`, and `timeline/` |
-| `algo_runtime/` | Shared account scope, order intent, attribution, and candle reads |
-| `options/` | Options sessions, strategy flows, protection, worker-safe options APIs |
-| `paper_runtime/` | Durable paper execution state |
-| `execution_accounting/` | Shared attribution, cost, and grouped-accounting contracts |
-| `journaling/` | Run history, journal views, summaries, analytics, review flows |
-| `market-runtime/` | Go websocket runtime and instrument-serving internals |
-| `sdk/python/` | Python SDK for external algo workers |
-| `frontend-next/` | Next.js frontend |
-| `strategies/` | Strategy implementations and strategy-oriented modules |
-| `documents/` | Public docs and onboarding |
-| `tests/` | Verification suites |
-
-## Contribution lanes
-
-Prefer the newer grouped structure when adding code. Worker routes are split across `api/routers/worker_*.py`, backend support code lives under `api/services/` and `api/repositories/`, and broker behavior is organized under `broker_api/` subpackages.
-
-| Area | Good contribution examples | Start here |
+| First task | Implementation | Closest check |
 | --- | --- | --- |
-| Backend/API | Typed route cleanup, validation, contract improvements, auth-safe flows | `api/`, `broker_api/`, `main.py` |
-| Hosted and worker execution | Run lifecycle, attribution, intent handling | `strategies/`, `api/routers/worker_*.py`, `algo_runtime/` |
-| Options | Options sessions, strategy flows, protection, and execution helpers | `options/`, worker options endpoints, frontend options pages |
-| Paper execution | Simulation accuracy, funds/P&L correctness, isolation fixes | `paper_runtime/`, `execution_accounting/` |
-| Journaling | Run summaries, review flows, metrics, note handling | `journaling/` |
-| Market runtime | Subscription ownership, runtime status, tick fanout, instrument serving | `market-runtime/` |
-| Worker SDK | Typed models, helper ergonomics, examples, worker-safe flows | `sdk/python/` |
-| Frontend | Operator UX, typed pages, tests, data presentation | `frontend-next/` |
-| Docs | Architecture, codebase guides, onboarding improvements | `README.md`, `documents/`, `CONTRIBUTING.md`, `agent-context/` |
+| Improve an SDK validation message | [CLI](sdk/python/kite_algo_worker/cli.py) | [CLI tests](tests/sdk/test_cli.py) |
+| Clarify a Practice import | [Import panel](frontend-next/features/strategies/components/sdk-import-panel.tsx) | [Import tests](frontend-next/features/strategies/components/sdk-import.test.tsx) |
+| Explain a portfolio hold | [Portfolio example](examples/hosted_platform/nifty500_dual_engine.py) | [Allocation tests](tests/strategies/test_nifty500_dual_engine.py) |
+| Handle a special market session | [Daily candles](backend/broker_api/market/daily_candle_finalization.py) | [Calendar cases](tests/broker_api/test_daily_candle_finalization.py) |
+| Improve subscription allocation | [Go service](market-runtime/internal/service/) | [Allocator tests](market-runtime/internal/service/allocator_test.go) |
 
-## Workflow expectations
+## Boundaries that matter
 
-- prefer small, reviewable diffs
-- keep ownership boundaries intact
-- do not bypass backend-owned execution or accounting rules
-- do not commit secrets or real credentials
-- add or update tests when behavior changes
-- update docs when public behavior, repo structure, or developer workflows change
-
-## High-risk areas
-
-Take extra care in these parts of the codebase:
-
-- `app/auth.py`, auth/session routes, and startup auth validation
-- live execution paths
-- grouped funds and grouped P&L logic
-- execution attribution and reconciliation
-- `market-runtime/` ownership and tick distribution
-- worker-token authorization and worker-safe route boundaries
+- A hosted strategy proposes a target. The backend validates, authorizes, executes and attributes it. Preserve approval checks and worker permissions.
+- Practice and live books have different effects. Scope reads and actions to the same setup, account and execution mode. Use synthetic data in tests.
+- Keep order identity and recovery evidence intact. A timeout can leave an unknown outcome. A retry needs proof that it cannot duplicate an order.
+- Keep reductions, protective exits and reconciliation available when new entries are blocked.
+- Keep the Go market runtime responsible for broker tick connections. Reuse its feeds.
+- Preserve existing evidence and migrations. Discuss changes to execution, accounting, credentials or data ownership before a large implementation.
 
 ## Running checks
 
-### Pre-commit hooks
+Run only the relevant test files. Use the [commands by subsystem](documents/development.md#run-focused-checks). A change to live execution, funds, attribution, authorization or worker credentials needs coverage across the affected area. PostgreSQL tests use a dedicated disposable server on `127.0.0.1:15433`. Never point tests at your app database.
 
-```bash
-pre-commit install
-pre-commit run --all-files
-```
+## What reviewers need
 
-### Backend
+Include the user-visible problem, the previous and expected behaviour, affected modes, commands and results. Mention skipped checks, migration requirements, rollback steps and unresolved risks. For UI changes, show a narrow and a wide layout using synthetic data. For SDK changes, check the [published package guide](sdk/python/README.md) and the [release workflow](.github/workflows/publish-kite-algo-worker.yml).
 
-```bash
-pytest tests -q
-```
+Keep fixes separate from unrelated formatting. Never include credentials, account identifiers, raw broker payloads or session cookies in examples, screenshots or issue reports. Report vulnerabilities privately under the [security policy](SECURITY.md).
 
-### Frontend
+## Keep the guides current
 
-```bash
-cd frontend-next
-npm run lint
-npm run test
-npm run typecheck
-```
+Update the guide a reader would use for the changed behavior in the same pull request. Show one safe example, its expected result and any limitations. For example, when a scan gains a new candle interval, update the [screener guide](documents/guides/screeners.md), its supported intervals and any limits on historical results.
 
-### Market runtime
-
-```bash
-cd market-runtime
-go test ./...
-```
-
-## Good first contributions
-
-- improve docs or code comments around system boundaries
-- tighten validation on typed endpoints
-- add or improve focused tests
-- improve SDK ergonomics and examples
-- improve frontend clarity without changing platform boundaries
-
-## Before opening a large PR
-
-For larger architecture or workflow changes, open an issue or start a discussion in the PR first so the expected boundary changes are clear.
-
-## Security
-
-If you find a vulnerability, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+Follow the [documentation skill](.agents/skills/kite-algo-docs/SKILL.md). Stage new pages before running `python3 scripts/check_public_docs.py` so the check can catch links to files missing from Git. Pull requests and pushes to `development` and `main` run the same check. It checks local files and Markdown headings in the public guides and suggests areas for review. Verify screen names, rendered links and behavior by hand.

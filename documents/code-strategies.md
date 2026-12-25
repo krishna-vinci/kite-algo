@@ -92,7 +92,7 @@ A schedule starts the worker. A trigger decides when a running session evaluates
 
 For a signal, print the inputs and decision first. Check for missing prices, stale data and incomplete lookbacks before acting. Keep **Place trades** off until your Practice logs show the intended decisions.
 
-For a trading strategy, stop the evaluation if `ctx.ready_book()` returns `None`. Ownership is uncertain or a request is pending. Use the [hosted SDK examples](../sdk/python/README.md#hosted-strategies-start-here) to propose a target through the platform. A request or approval alone cannot confirm a fill. Check the strategy book and execution record before acting again.
+For a trading strategy, stop the evaluation if `ctx.ready_book()` returns `None`. Ownership is uncertain or a request is pending. Use the [hosted SDK examples](../sdk/python/README.md#hosted-strategies) to propose a target through the platform. A request or approval alone cannot confirm a fill. Check the strategy book and execution record before acting again.
 
 **NIFTY 500 Momentum & Mean Reversion** is an example of one setup coordinating two signals. Its [Python source](../examples/hosted_platform/nifty500_dual_engine.py) combines monthly momentum and daily pullbacks into one delivery portfolio. The 10% sizing cap applies to the active momentum allocation. Its [schema](../examples/hosted_platform/nifty500_dual_engine.schema.json) requires `budget_inr` matching the setup allocation and `universe` naming the owner's NIFTY 500 universe. If you already have this strategy, open it in Strategies to inspect the version. Avoid creating a second copy for the same portfolio.
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kite Algo documentation"
+  short_description: "Keep public guides in step with code changes"
+  default_prompt: "Use $kite-algo-docs to update and verify the public guides for the current change."
