@@ -6,8 +6,9 @@ const { completeSimple, classifier } = vi.hoisted(() => ({ completeSimple: vi.fn
 vi.mock("@earendil-works/pi-ai/models", () => ({
   createModels: () => ({
     setProvider: () => {},
-    getModel: () => ({ id: "chat" }),
-    getModelOfType: () => ({ id: "classifier" }),
+    getModels: () => ["deepseek-v4.1-flash", "second-chat", "jev-1.14"].map(id => ({ id })),
+    getModel: (_provider: string, id: string) => ["deepseek-v4.1-flash", "second-chat"].includes(id) ? { id } : undefined,
+    getModelOfType: (_type: string, _provider: string, id: string) => id === "jev-1.14" ? { id } : undefined,
     completeSimple,
     classify: classifier,
   }),
@@ -228,7 +229,7 @@ it("survives ten days without quota, permits one recovery request and never repl
     completeSimple.mockResolvedValue({ stopReason: "error", errorMessage: "quota exhausted" });
     for (let day = 0; day < 10; day++) {
       await expect(ask()).rejects.toThrow("Provider unavailable");
-      expect(capabilities()).toEqual({ chat: false, jev: true });
+      expect(capabilities()).toMatchObject({ chat: false, jev: true });
       await expect(planned()).rejects.toThrow("temporarily unavailable");
       await expect(suggestNotebook("breadth", signal())).rejects.toThrow("temporarily unavailable");
       expect(completeSimple).toHaveBeenCalledTimes(day + 1);
@@ -247,6 +248,60 @@ it("survives ten days without quota, permits one recovery request and never repl
   }
 });
 
+it("lists chat models only, and none without a key", async () => {
+  const { capabilities } = await import("./pi");
+  expect(capabilities()).toEqual({
+    chat: true, jev: true, models: ["deepseek-v4.1-flash", "second-chat"], default_model: "deepseek-v4.1-flash",
+  });
+  vi.stubEnv("KITE_OPENCODE_GO_KEY", "");
+  expect(capabilities()).toEqual({ chat: false, jev: false, models: [], default_model: null });
+});
+
+it("sends every chat operation to the chosen model and defaults without one", async () => {
+  const used = () => completeSimple.mock.lastCall![0].id;
+  says(intent);
+  await interpret(input, signal(), "session");
+  expect(used()).toBe("deepseek-v4.1-flash");
+  const facts = ["breadth", "gains", "losses"].map((type, i) => ({ id: `f${i + 1}`, type, text: "Sample" }));
+  const calls: [unknown, () => Promise<unknown>][] = [
+    [intent, () => interpret(input, signal(), "session", "second-chat")],
+    [{ focus: "overview", lead: "f1", support: [] }, () => explain("Explain", facts, signal(), "second-chat")],
+    [{ intents: ["rules"], explanation: "" }, () => planStrategy(question, signal(), "second-chat")],
+    [{ tools: ["breadth"] }, () => planResearch(["breadth"], signal(), "second-chat")],
+    [{ lines: [GOOD] }, () => synthesise(research, signal(), "second-chat")],
+    [format, () => suggestNotebook("leaders", signal(), "second-chat")],
+  ];
+  for (const [reply, call] of calls) {
+    completeSimple.mockClear();
+    says(reply);
+    await call();
+    expect(completeSimple).toHaveBeenCalledTimes(1);
+    expect(used()).toBe("second-chat");
+  }
+});
+
+it("cools down only the failing model and never falls back to another", async () => {
+  const { capabilities } = await import("./pi");
+  vi.useFakeTimers();
+  try {
+    const ask = (model?: string) => interpret(input, signal(), "session", model);
+    completeSimple.mockResolvedValue({ stopReason: "error" });
+    await expect(ask("second-chat")).rejects.toThrow("Provider unavailable");
+    await expect(ask("second-chat")).rejects.toThrow("temporarily unavailable");
+    expect(completeSimple).toHaveBeenCalledTimes(1);
+    expect(capabilities()).toMatchObject({ chat: true, models: ["deepseek-v4.1-flash", "second-chat"], unavailable_models: ["second-chat"] });
+    says(intent);
+    expect(await ask()).toEqual(intent);
+    vi.advanceTimersByTime(30_000);
+    expect(await ask("second-chat")).toEqual(intent);
+    expect(capabilities().unavailable_models).toBeUndefined();
+    for (const unknown of ["jev-1.14", "missing"]) await expect(ask(unknown)).rejects.toThrow("Chat model unavailable");
+    expect(completeSimple).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("backs off Jev separately and recovers without delaying DeepSeek", async () => {
   const { capabilities } = await import("./pi");
   vi.useFakeTimers();
@@ -254,7 +309,7 @@ it("backs off Jev separately and recovers without delaying DeepSeek", async () =
     classifier.mockRejectedValue(new Error("out of quota"));
     const label = () => classify(["Public headline"], signal());
     await expect(label()).rejects.toThrow();
-    expect(capabilities()).toEqual({ chat: true, jev: false });
+    expect(capabilities()).toMatchObject({ chat: true, jev: false });
     says(intent);
     expect(await interpret(input, signal(), "session")).toEqual(intent);
     vi.advanceTimersByTime(30_000);

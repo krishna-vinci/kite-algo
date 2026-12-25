@@ -72,6 +72,7 @@ async def supplement(factory, data, symbols, windows, last, max_lag):
             if end > 2 * w:
                 extra.add(end - 2 * w)
     used = False
+    gaps_seen = set()
 
     def missing():
         nonlocal used
@@ -104,8 +105,10 @@ async def supplement(factory, data, symbols, windows, last, max_lag):
             try:
                 reader = await asyncio.to_thread(_reader, factory)
             except Exception:
+                gaps_seen.add("Kite history could not initialise. Check the connection and retry.")
                 return
             if reader is None:
+                gaps_seen.add("No Kite session was available. Restore the session before retrying.")
                 return
 
             async def worker():
@@ -118,10 +121,18 @@ async def supplement(factory, data, symbols, windows, last, max_lag):
                             token, "minute", opens + (min(gaps) - 1) * MINUTE,
                             opens + max(gaps) * MINUTE - timedelta(seconds=1),
                         )
+                    except TimeoutError:
+                        gaps_seen.add("Kite history timed out. Retry with fewer stocks or a shorter window.")
+                        return
                     except Exception:
+                        gaps_seen.add("The Kite history request failed. Retry when the source recovers.")
                         # The historical client already retried throttled calls.
                         return
                     bars = _closes(records, opens, gaps)
+                    if not records:
+                        gaps_seen.add("Kite returned no bars for part of the window. Check session and listing dates.")
+                    elif not bars:
+                        gaps_seen.add("Kite returned no verifiable closes for part of the window. Check candle coverage.")
                     if bars:
                         used = True
                         data["prices"][symbol].update(bars)
@@ -135,5 +146,6 @@ async def supplement(factory, data, symbols, windows, last, max_lag):
         async with asyncio.timeout(25):
             await fetch()
     except TimeoutError:
+        gaps_seen.add("Kite history timed out. Retry with fewer stocks or a shorter window.")
         missing()  # Pick up completed cache entries even if the wait timed out.
-    return used
+    return used, sorted(gaps_seen)

@@ -392,8 +392,20 @@ async def interactive(factory, recipe, now):
             return _prepare(db, recipe, now)
 
     data, sectors, windows, last = await asyncio.to_thread(prepare)
-    used = await supplement(factory, data, [INDEX, *sectors], windows, last, MAX_LAG)
-    return _report(recipe, now, data, sectors, windows, last, used)
+    used, reasons = await supplement(factory, data, [INDEX, *sectors], windows, last, MAX_LAG)
+    try:
+        result = _report(recipe, now, data, sectors, windows, last, used)
+    except ValueError as exc:
+        if reasons:
+            context = ""
+            if now >= data["closes"]:
+                context = f"The market is closed. Last session checked: {_day(data['opens'])} IST. "
+            raise ValueError(context + " ".join([str(exc), *reasons])) from exc
+        raise
+    result["card"]["warnings"].extend(reasons)
+    if reasons:
+        result["summary"] += " " + " ".join(reasons)
+    return result
 
 
 def _report(recipe, now, data, sectors, windows, last, used_history=False):

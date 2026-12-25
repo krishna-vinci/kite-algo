@@ -1,27 +1,31 @@
 """Build answers from verified public figures and label optional model interpretations."""
 
 from datetime import datetime
+from functools import partial
 import re
 import asyncio
 import time
 
-from sqlalchemy import text
-
 from backend.assistant import (
+    agents,
     analysis,
     analysis_parser,
     evidence,
     explanation,
     investigation,
+    local_tools,
     market_context,
     newsy,
+    orchestrator,
     pi,
     preferences,
+    price_history,
     recipes,
     session_questions,
     store,
     watches,
 )
+from backend.assistant.orchestrator import private_question  # noqa: F401  (kept for existing callers)
 from backend.market import calendar, movers
 from backend.market.market_hours import IST
 
@@ -102,20 +106,6 @@ def compare(card, prior):
     )
 
 
-def _strategy_link(factory,owner,name):
-    # Resolve only an exact, unambiguous name. Context and account checks run again on open.
-    from backend.assistant.strategy_context import setup
-
-    with factory() as db:
-        ids = db.scalars(text("""
-            SELECT id FROM strategies WHERE owner_id=:owner AND lower(name)=lower(:name) LIMIT 2
-        """),dict(owner=owner,name=name)).all()
-        if len(ids)!=1:
-            return dict(answer="I need an exact, unique setup name. You can also open the setup in Strategies.")
-        strategy = setup(db,owner,ids[0])
-        return dict(strategy_id=strategy.id,answer=f"Open {strategy.name} to choose a run and review its decisions locally.")
-
-
 FRESH_NOTE = " This is a fresh screen, so your earlier follow-up filters were not applied."
 
 
@@ -163,14 +153,64 @@ async def _explain(message, kind, prior, started):
 
 
 async def answer(message, history, deps, factory, owner):
+    with pi.using(message.model):
+        turn = await _turn(message, history, deps, factory, owner)
+    # Name a model only where one took part.
+    if message.model and turn.get("explained_by") not in (None, "local"):
+        turn.setdefault("model", message.model)
+    return turn
+
+
+def _base(message):
+    return {
+        **message.model_dump(mode="json", exclude={"model"}),
+        "created_at": store.now().isoformat(),
+        "skill": "unsupported",
+    }
+
+
+async def _delegate(message, reply, dialogue, deps, factory, owner, started, setup):
+    """A model may name a private specialist. Its panel and scope come from the question alone."""
+    turn = await orchestrator.delegate(message, reply, dialogue, deps, factory, owner, started)
+    handed = [slug for slug in reply.agents if slug in agents.HANDOFF]
+    if not handed:
+        return turn
+    local = local_tools.reply(message.text, store.now(), agent=handed[0], setup=setup)
+    if tool := local.get("local_tool"):
+        turn["local_tool"] = tool
+        if tool.get("clarify"):
+            turn["answer"] += "\n\n" + local["answer"]
+    if len(handed) > 1:
+        turn["answer"] += f"\n\nAsk {' and '.join(agents.NAMES[slug] for slug in handed[1:])} in a separate message."
+    return turn
+
+
+async def _turn(message, history, deps, factory, owner):
     started = time.monotonic()
+    # Before any model or market card: “and yesterday?” after a private panel is private too.
+    panel = local_tools.last(history) if not message.skill and history and history[-1].get("scope") == message.scope else None
+    if panel and local_tools.follows(message.text, panel):
+        setup = await asyncio.to_thread(local_tools.find_setup, factory, owner, message.text)
+        result = local_tools.follow_up(message.text, store.now(), panel, setup)
+        tool = result.get("local_tool")
+        if tool and not setup and not tool.get("clarify") and tool["agent"] == panel["agent"]:
+            # The browser may have selected a mode or setup. Only the reference is public.
+            result["local_origin"] = history[-1].get("local_origin") or history[-1].get("message_id")
+        return dict(_base(message), **result)
     # An explanation adds no new evidence. Keep edits tied to the source card.
     history = [turn for turn in history if not turn.get("explains")]
-    if not message.skill and (kind := explanation.wanted(message.text)):
+    # “Why?” after a conversational reply is about that reply, not about a market card.
+    chatting = bool(history) and history[-1].get("skill") == "conversation"
+    if not message.skill and not chatting and (kind := explanation.wanted(message.text)):
         return await _explain(message, kind, history[-1] if history else {}, started)
     result = await _answer(message, history, deps, factory, owner, started)
-    if result.get("explains"):
+    if (result.get("explains") or result.get("local_tool") or result["skill"] == "conversation"
+            or result.get("agents") == ["screener", "news"]):
         return result
+    if result.get("agents"):
+        dialogue = orchestrator.dialogue(history, message.scope)
+        if spoken := await orchestrator.speak(message, result, dialogue, started):
+            return dict(result, **spoken)
     return await explanation.enrich(message, result, started)
 
 
@@ -184,10 +224,18 @@ def _destination(question):
         r"pause|resume|enable|disable|stop|archive|delete|remove|edit|change|update|turn off|turn on)\b", text
     ):
         return None
+    # “What is a screener?” or “show me how alerts work” is a question, not a request for the saved list.
+    if re.search(r"\bhow (?!many\b)|\b(?:mean|work|works)\b", text) or (
+        re.match(r"(?:what|which|how many)\b", text)
+        and not re.search(
+            r"\b(?:my|mine|do i|i have|have i|i['’]ve|saved|active|paused|running|enabled|disabled|archived)\b", text
+        )
+    ):
+        return None
     for pattern, destination, label in (
         (r"rankings?", "rankings", "Rankings"),
         (r"screeners?|saved scans?", "screeners", "Screeners"),
-        (r"scheduled reports?|workflows?|follows?|delivery settings|notifications?", "updates", "Reports and rules"),
+        (r"scheduled reports?|schedules?|automations?|workflows?|follows?|delivery settings|notifications?", "updates", "Reports and rules"),
         (r"alerts?", "alerts", "Alerts"),
     ):
         if re.search(rf"\b(?:{pattern})\b", text):
@@ -195,34 +243,87 @@ def _destination(question):
     return None
 
 
+async def _historical(result, message, deps, factory, owner):
+    ask = agents.Ask(message.text, message.scope, deps, factory, owner)
+    check = await agents.run("market_candles", ask, 22)
+    if isinstance(check, agents.Missing):
+        return dict(result, answer=check.reason)
+    return dict(result, skill="conversation", answer=check.summary, card=check.card, agents=["research"])
+
+
+# Keep the exact validated screen (including user windows) for the dependent news lookup.
+_WITH_NEWS = re.compile(
+    r"\s+(?:and|with|plus|also)\s+(?:(?:what|any|their|show|check|related|relevant|recent|the|latest)\s+)*"
+    r"(?:news|headlines)(?: came out| for (?:them|those stocks)| in the last 24 hours)?[ ?.\!]*$", re.I,
+)
+
+
+async def _screen_news(result, factory, parsed):
+    turn = await _screen(result, factory, parsed)
+    card = turn.get("card")
+    if not card:
+        turn["answer"] += " I need the screen results before I can match headlines."
+        return turn
+    # The rows have already been filtered. Never broaden a zero-match screen to the index.
+    symbols = [r[0] for r in card.get("table", {}).get("rows", []) if r and r[0]]
+    if not symbols:
+        turn["answer"] += " No stocks were available to check for news."
+        return turn
+    try:
+        async with asyncio.timeout(10):
+            news, summary = await agents.screen_news(symbols)
+    except Exception:
+        summary = "News could not be checked. Retry when Newsy is available."
+        card["warnings"].append(summary)
+    else:
+        card["rows"].extend([dict(label="Newsy · last 24 hours", value=summary), *news["rows"]])
+        card["warnings"].extend(news["warnings"])
+        card["source"] += " · Newsy"
+    turn["answer"] += " " + summary
+    # The saved definition describes the screen. News is an extra read for this turn.
+    turn["agents"] = ["screener", "news"]
+    return turn
+
+
 async def _answer(message, history, deps, factory, owner, started):
-    recipe = None
+    earlier, recipe = history, None
     if message.skill is None:
         try:
             recipe = recipes.parse(message.text)
         except ValueError:
             pass
-    result = {
-        **message.model_dump(mode="json"),
-        "created_at": store.now().isoformat(),
-        "skill": "unsupported",
-    }
+    result = _base(message)
     if not recipe and message.skill is None:
         if destination := _destination(message.text):
+            if destination.get("open") in (None, "alerts", "updates") and watches.enabled():
+                destination["local_tool"] = dict(agent="automation", action="list")
+                if destination.get("open"):
+                    destination["answer"] = "Your saved checks are listed here. Nothing changed."
             return dict(result, **destination)
         if re.fullmatch(r"what changed[?.! ]*", message.text, re.I):
-            return dict(result, answer="Which period should I compare? Try the last hour, or ask about the previous close.")
-    if not recipe and re.search(r"\bstrateg(?:y|ies)\b",message.text,re.I):
-        named = re.fullmatch(r"(?:ask about|explain|open|review) (?:my )?strategy[ :]+(.{1,180}?)\??",message.text,re.I)
-        if named:
-            return dict(result,**await asyncio.to_thread(_strategy_link,factory,owner,named[1]))
-        return dict(result,answer="Type “Explain strategy” followed by the exact setup name, or open the strategy and choose Ask about this strategy.")
+            # Part of the conversation, so “the last hour” can answer it.
+            return dict(
+                result,
+                skill="conversation",
+                answer="Which period should I compare? Try the last hour, or ask about the previous close.",
+            )
+    setup = None
+    if not recipe and re.search(r"\bstrateg(?:y|ies)\b", message.text, re.I):
+        setup = await asyncio.to_thread(local_tools.find_setup, factory, owner, message.text)
+        named = re.match(r"(?:ask about|explain|open|review) (?:my )?strategy[ :]+", message.text, re.I)
+        if setup or named or not orchestrator.general_strategy(message.text):
+            panel = local_tools.reply(message.text, store.now(), agent="strategy", setup=setup)
+            if setup and setup.id and panel.get("local_tool"):
+                panel["strategy_id"] = setup.id
+            return dict(result, **panel)
     # Private reviews are explicit local tools and never provider-selected.
-    if not recipe and private_question(message.text):
-        return dict(
-            result,
-            answer="Open local Ask Journal or Portfolio events in AI to review private records.",
-        )
+    if not recipe and re.search(r"\bmy (?:next |current |saved )?sips?\b", message.text, re.I):
+        return dict(result, open="strategies", answer="Check the SIP schedule in Strategies. Assistant schedules only cover research and alerts.")
+    if not recipe and orchestrator.private(message.text):
+        # “Setup” can name one without the word strategy.
+        setup = await asyncio.to_thread(local_tools.find_setup, factory, owner, message.text)
+        agent = "strategy" if setup and setup.distinctive else None
+        return dict(result, **local_tools.reply(message.text, store.now(), agent=agent, setup=setup))
     # Public notices are matched and filtered here. The question never leaves the app.
     if not recipe and message.skill is None:
         if wanted := market_context.notice_request(message.text):
@@ -233,6 +334,30 @@ async def _answer(message, history, deps, factory, owner, started):
             return dict(result, skill="notices", answer=card.pop("summary"), card=card)
         if day := session_questions.wanted(message.text):
             return dict(result, skill="sessions", **await session_questions.lookup(day, store.now()))
+        if not orchestrator.conceptual(message.text):
+            if problem := agents.scope_gap(message.text):
+                return dict(result, answer=problem)
+            if re.search(price_history.DATE, message.text):
+                if orchestrator.sensitive(message.text):
+                    return dict(result, answer=orchestrator.SENSITIVE)
+                if re.search(r"\b(?:breadth|advanced?|gainers?|decliners?|constituents?|stocks|members|contribut\w*)\b", message.text, re.I):
+                    return dict(result, answer="Dated breadth and contributions require the historical constituents and session closes. I can check individual NSE prices for those dates.")
+                if re.search(r"\b(?:news|headlines?|events?|straddles?|options?|earnings|results|filings?)\b", message.text, re.I):
+                    return dict(result, answer="I need a dated snapshot for that request. The price history tool only covers NSE candles. For an archived pair use NIFTY straddle YYYY-MM-DD STRIKE.")
+                if not re.search(r"\b(?:open(?:ing)?|close|closed|closing|price[s]?|candles?|returns?|ohlc|ema|rsi|low|high|compare)\b", message.text, re.I):
+                    return dict(result, answer="For a specific past date I can check NSE price bars. Name the ticker and the price or indicator you want.")
+                return await _historical(result, message, deps, factory, owner)
+            if price_history.requested(message.text, message.scope):
+                if orchestrator.sensitive(message.text):
+                    return dict(result, answer=orchestrator.SENSITIVE)
+                return await _historical(result, message, deps, factory, owner)
+            if (suffix := _WITH_NEWS.search(message.text)) and (message.scope == "NIFTY" or re.search(r"\bnifty\b", message.text, re.I)):
+                try:
+                    screen = analysis_parser.parse_question(message.text[:suffix.start()].rstrip(", ?"))
+                except ValueError as exc:
+                    return dict(result, answer=str(exc))
+                if screen:
+                    return await _screen_news(result, factory, screen)
         if found := await investigation.answer(message, deps, factory, started):
             return dict(result, **found)
     # A user can change the symbol in the composer without starting a new
@@ -242,8 +367,10 @@ async def _answer(message, history, deps, factory, owner, started):
     prior = history[-1] if history else {}
     # For local follow-ups only. The model still gets the previous turn.
     last = _last_analysis(history, message.scope)
-    if not recipe and message.skill is None:
-        refined = analysis.refine(message.text, last)
+    gap = None
+    if not recipe and message.skill is None and not orchestrator.conceptual(message.text):
+        # After a conversational reply, “those” means what was just discussed.
+        refined = None if prior.get("skill") == "conversation" else analysis.refine(message.text, last)
         if refined:
             # Keep the scope that was asked, so a refusal elsewhere never looks like a NIFTY turn.
             return dict(result, skill="analysis", **refined)
@@ -253,7 +380,9 @@ async def _answer(message, history, deps, factory, owner, started):
                 message.text, last.get("reference") or last.get("recipe")
             )
         except ValueError as exc:
-            return dict(result, answer=str(exc), analysis_gap=True)
+            gap, parsed = str(exc), None
+            if gap != analysis_parser.UNVERIFIED:
+                return dict(result, answer=gap, analysis_gap=True)
         if parsed:
             # Right after a narrowed answer, a new period still means the whole screen.
             edits = last is prior and analysis.changes_period(message.text)
@@ -289,10 +418,8 @@ async def _answer(message, history, deps, factory, owner, started):
                 answer=f"{recipe['title']}. Review the workflow before saving. Nothing is active yet.",
             )
         if recipe["kind"] in ("exposure", "journal"):
-            return dict(
-                result,
-                answer="Open local Ask Journal or Portfolio events in AI to review private records.",
-            )
+            agent = "portfolio" if recipe["kind"] == "exposure" else "journal"
+            return dict(result, **local_tools.reply(message.text, store.now(), agent=agent))
         sample = await recipes.evaluate(factory, owner, recipe, store.now())
         return dict(
             result,
@@ -300,16 +427,49 @@ async def _answer(message, history, deps, factory, owner, started):
             answer=sample["summary"],
             card=sample["card"],
         )
-    intent = (
-        pi.Intent(skill="workflow", scope="NIFTY", workflow=message.text)
-        if recipe and len(message.text) <= 300
-        else await pi.parse(message, prior or None)
-    )
-    if not intent:
-        return dict(
-            result,
-            answer="Couldn’t interpret that question. Select NIFTY brief, Breadth, News or Events for a direct check.",
-        )
+    routed = None
+    # Conversation comes first. Exact checks and chosen tools do not need it.
+    if not recipe and message.skill is None and not pi._direct_check(message):
+        if orchestrator.sensitive(message.text):
+            return dict(result, answer=orchestrator.SENSITIVE)
+        # A setup's own name is private, even without the word strategy.
+        setup = setup or await asyncio.to_thread(local_tools.find_setup, factory, owner, message.text)
+        if setup and setup.distinctive:
+            return dict(result, **local_tools.reply(message.text, store.now(), agent="strategy", setup=setup))
+        dialogue = orchestrator.dialogue(earlier, message.scope)
+        reply = await orchestrator.lead(message, dialogue, started)
+        if reply and not reply.agents:
+            return dict(result, skill="conversation", answer=reply.answer, model=reply.model)
+        if gap:
+            # A screen with a condition nobody verified. Ask again rather than drop the condition.
+            return dict(result, answer=gap, analysis_gap=True)
+        if not reply and (missing := await orchestrator.unavailable(message.model)):
+            return dict(result, answer=missing)
+        if reply:
+            routed = partial(_delegate, message, reply, dialogue, deps, factory, owner, started, setup)
+            if reply.reads or len(reply.agents) > 1 or reply.agents[0] not in orchestrator.CLASSIFIED:
+                return dict(result, **await routed())
+            result.update(agents=list(reply.agents), model=reply.model)
+    if recipe and len(message.text) <= 300:
+        intent = pi.Intent(skill="workflow", scope="NIFTY", workflow=message.text)
+    elif routed:
+        # A single specialist may hold a typed request, such as a sector screen or a follow rule.
+        try:
+            intent = await asyncio.wait_for(pi.parse(message, prior or None), 9)
+        except TimeoutError:
+            intent = None
+    else:
+        intent = await pi.parse(message, prior or None)
+    if routed and (
+        not intent
+        or intent.skill not in orchestrator.CLASSIFIED[reply.agents[0]]
+        or intent.skill == "news" and intent.scope in watches.INDICES
+        or intent.skill == "explain" and prior.get("skill") != "investigation" and not explanation.facts(prior)
+        or not intent.follow and orchestrator.other_period(intent.skill, message.text)
+    ):
+        return dict(result, **await routed())
+    if not intent or intent.skill == "unsupported":
+        return dict(result, answer=orchestrator.failed(message.model))
     if intent.skill == "explain":
         return await _explain(message, intent.angle, prior, started)
     if intent.skill == "analysis":
@@ -328,6 +488,8 @@ async def _answer(message, history, deps, factory, owner, started):
         )
         and not recipe
     ):
+        if routed:
+            return dict(result, **await routed())
         return dict(
             result,
             answer="I couldn't verify that interval or indicator. Try NIFTY 50 gainers over the last 60 minutes.",
@@ -338,6 +500,8 @@ async def _answer(message, history, deps, factory, owner, started):
         try:
             recipe = recipes.parse(request)
         except ValueError:
+            if routed:
+                return dict(result, **await routed())
             return dict(result, answer=recipes.HELP)
         if recipe["kind"] in recipes.SPECIALISTS:
             return dict(
@@ -367,11 +531,6 @@ async def _answer(message, history, deps, factory, owner, started):
             answer=sample["summary"],
             card=sample.get("card"),
             report=sample.get("report"),
-        )
-    if intent.skill == "unsupported":
-        return dict(
-            result,
-            answer="I can check the NIFTY 50 brief, index breadth, stock news and India’s economic calendar. I can’t trade or recommend orders.",
         )
     if intent.skill == "news" and scope in watches.INDICES:
         return dict(
@@ -437,13 +596,3 @@ async def _answer(message, history, deps, factory, owner, started):
 
 def data_stale(card):
     return any("stale" in warning.lower() for warning in card["warnings"])
-
-
-def private_question(value: str) -> bool:
-    return bool(re.search(
-        r"\b(journal|holdings|my holding|what did i know|what was known|i (?:bought|sold|lost|earned|made)|"
-        r"did i (?:make|earn|lose|spend)|positions?|portfolio|trades?|orders?|setups?|account|my strategy|"
-        r"p\s*&?\s*l|pnl|losses|my notes|my lessons?)\b",
-        value,
-        re.I,
-    ))

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import { getInitialMode } from "@/components/workspace/workspace-provider";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
@@ -17,6 +17,8 @@ import type { JournalAsk } from "@/features/assistant/lib/api";
 import { cn } from "@/lib/utils";
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+/** Always in view. The other sections sit behind More until one is open. */
+const MAIN_TABS = ["chat", "today"];
 const away = "inline-flex min-h-11 items-center underline underline-offset-2 lg:min-h-7";
 
 /** Reads an Ask Journal prefill from the link a journal day or trade sends. Anything malformed is ignored. */
@@ -44,10 +46,11 @@ function Notice({ children, action }: Readonly<{ children: string; action?: Reac
   );
 }
 
-/** The Assistant page: today's finding and question box first. Conversations, tools and memory sit behind tabs. */
+/** The Assistant page: the conversation first. Today is one tap away; research, tools and memory sit behind More. */
 export function AssistantHome() {
   const a = useAssistant();
   const params = useSearchParams();
+  const [more, setMore] = useState(false);
 
   if (!a || a.phase === "loading") return <p role="status" aria-busy="true" className="text-[13px] text-muted-foreground">Loading the assistant…</p>;
   if (a.phase === "disabled") return <Notice>The assistant is not enabled for this account.</Notice>;
@@ -62,8 +65,8 @@ export function AssistantHome() {
   const { status } = a;
   // `href` leaves the page. The old ?tab=workflows address still resolves, to links only.
   const tabs: { id: string; label: string; href?: string }[] = [
-    { id: "today", label: "Today" },
     { id: "chat", label: "Chat" },
+    { id: "today", label: "Today" },
     { id: "research", label: "Research" },
     ...(status.watches ? [{ id: "screeners", label: "Screeners", href: PLACES.screeners.href }] : []),
     ...(status.watches || status.delivery ? [{ id: "workflows", label: status.watches ? "Reports & rules" : "Updates", href: PLACES.updates.href }] : []),
@@ -71,7 +74,7 @@ export function AssistantHome() {
     ...(status.memory ? [{ id: "memory", label: "Memory" }] : []),
   ];
   const wanted = params?.get("tab");
-  const tab = tabs.find((t) => t.id === wanted && t.id !== "screeners")?.id ?? "today";
+  const tab = tabs.find((t) => t.id === wanted && t.id !== "screeners")?.id ?? "chat";
   const prefill = params ? journalPrefill(params) : {};
   const note = params?.get("note") ?? "";
 
@@ -79,15 +82,16 @@ export function AssistantHome() {
     <div className="flex flex-col gap-4 pb-8">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Assistant</h1>
-        <p className="mt-1 text-muted-foreground">See what changed and ask about it. Nothing here places orders.</p>
+        {tab === "chat" ? null : <p className="mt-1 text-muted-foreground">See what changed and ask about it. Nothing here places orders.</p>}
       </div>
       <nav aria-label="Assistant sections" className="flex gap-1 overflow-x-auto border-b">
-        {tabs.map((t) => (
+        {tabs.filter((t) => more || t.id === tab || MAIN_TABS.includes(t.id)).map((t) => (
           <Link
             key={t.id}
             href={t.href ?? `/assistant?tab=${t.id}`}
             replace={!t.href}
             scroll={Boolean(t.href)}
+            onClick={() => setMore(false)}
             aria-current={t.id === tab ? "page" : undefined}
             className={cn(
               "-mb-px min-h-11 shrink-0 border-b-2 px-3 py-2.5 text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring lg:min-h-9 lg:py-2",
@@ -97,6 +101,14 @@ export function AssistantHome() {
             {t.label}
           </Link>
         ))}
+        <button
+          type="button"
+          aria-expanded={more}
+          onClick={() => setMore(!more)}
+          className="min-h-11 shrink-0 px-3 text-[13px] text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring lg:min-h-9"
+        >
+          {more ? "Less" : "More"}
+        </button>
       </nav>
 
       {tab === "today" ? <TodayView /> : null}

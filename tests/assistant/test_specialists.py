@@ -10,7 +10,8 @@ NOW = datetime(2026, 1, 6, 12, tzinfo=timezone.utc)
 def test_local_matches_deduplicate_links_and_preserve_uncertainty(monkeypatch):
     requests = []
 
-    async def feed(origin, token, now, query):
+    async def feed(origin, token, now, query, *, category=None):
+        assert category == "Markets & Economy"
         requests.append(query)
         return [
             dict(

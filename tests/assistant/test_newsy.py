@@ -209,3 +209,12 @@ def test_report_uses_one_sample_for_all_symbols(monkeypatch, tmp_path):
     got = asyncio.run(newsy.member_headlines(["INFY", "TCS"], now))
     assert [r["title"] for r in got] == ["Infosys update", "TCS update"]
     assert len(calls) == 1 and "q" not in calls[0][1]["params"]
+    assert calls[0][1]["params"]["category"] == "Markets & Economy"
+
+
+def test_empty_market_category_falls_back_without_disclosing_holdings(monkeypatch, tmp_path):
+    now = datetime.now(timezone.utc)
+    calls = configure(monkeypatch, tmp_path, FakeResponse({"items": []}))
+    assert asyncio.run(newsy.member_headlines(["INFY", "TCS"], now)) == []
+    assert [args["params"].get("category") for _, args in calls] == ["Markets & Economy", None]
+    assert all("q" not in args["params"] for _, args in calls)

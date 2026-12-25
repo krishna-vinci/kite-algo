@@ -250,7 +250,7 @@ function weekdayNote(q: JournalAsk): string | null {
 }
 
 /** The dates an answer covers, as the server states them. Without that, the dates asked for, and labelled so. */
-function CoveredPeriod({ asked, data }: Readonly<{ asked: JournalAsk; data: JournalAnswer }>) {
+export function CoveredPeriod({ asked, data }: Readonly<{ asked: JournalAsk; data: JournalAnswer }>) {
   const s = data.period_scope;
   if (s && !(isDay(s.from_date) && isDay(s.to_date) && !Number.isNaN(Date.parse(s.through)))) {
     return <p className="text-[13px] text-warn">The period of this answer could not be read.</p>;
@@ -293,7 +293,7 @@ function PeriodHeading({ title, asked, data }: Readonly<{ title: string; asked: 
 }
 
 /** One answer as the journal gave it. Under a period heading, a period with nothing settled does not repeat what the heading says. */
-function AnswerBody({ data, previousTitle = "Previous period", headed = false }: Readonly<{ data: JournalAnswer; previousTitle?: string; headed?: boolean }>) {
+export function AnswerBody({ data, previousTitle = "Previous period", headed = false }: Readonly<{ data: JournalAnswer; previousTitle?: string; headed?: boolean }>) {
   const empty = headed && data.evidence?.settled === 0;
   const repeats = empty && /^No settled trades · \d+ excluded$/.test(data.summary);
   const support = data.evidence && !(empty && !data.evidence.comparison && !data.evidence.counterexamples?.length) ? data.evidence : null;

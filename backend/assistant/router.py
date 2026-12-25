@@ -72,6 +72,7 @@ class Message(BaseModel):
     scope: str = Field(pattern=watches.SYMBOL)
     text: str = Field(min_length=1, max_length=800)
     skill: Literal["news", "events", "breadth", "nifty"] | None = None
+    model: str | None = Field(None, pattern=pi.MODEL_ID)
 
 
 class Preference(BaseModel):
@@ -88,6 +89,9 @@ class Pause(BaseModel):
 async def status(user=Depends(owner)):
     enabled = os.getenv("KITE_ASSISTANT_ENABLED") == "1"
     caps = await pi.request("status") if enabled else {}
+    models = pi.models(caps)
+    default = caps.get("default_model")
+    unavailable = [model for model in pi.models({"models": caps.get("unavailable_models")}) if model in models]
     return dict(
         enabled=enabled,
         delivery=delivery.enabled(),
@@ -95,12 +99,39 @@ async def status(user=Depends(owner)):
         jev=caps.get("jev") is True,
         watches=watches.enabled(),
         memory=enabled and preferences.enabled(),
+        models=models,
+        **({"unavailable_models": unavailable} if unavailable else {}),
+        default_model=default if default in models else None,
     )
 
 
 @router.get("/history")
 def history(user=Depends(active), db=Depends(factory)):
     return {"turns": store.history(db, user)}
+
+
+@router.get("/strategy-choices")
+def strategy_choices(user=Depends(active), db=Depends(factory)):
+    """Only list setups that this user can open in the private strategy dialog."""
+    from sqlalchemy import text
+
+    from backend.api.services.hosted_strategy_authz import authorized_account_scopes
+
+    scopes = authorized_account_scopes()
+    if not scopes:
+        return {"strategies": []}
+    with db() as session:
+        rows = session.execute(
+            text("""
+                SELECT s.id, s.name
+                FROM hosted_strategies h JOIN strategies s ON s.id=h.id
+                  AND s.owner_id=h.owner_id AND s.account_scope=h.default_account_scope
+                WHERE h.owner_id=:owner AND h.default_account_scope=ANY(:scopes)
+                ORDER BY lower(s.name), s.id
+            """),
+            {"owner": user, "scopes": scopes},
+        )
+        return {"strategies": [dict(id=row.id, name=row.name) for row in rows]}
 
 
 @router.delete("/history")

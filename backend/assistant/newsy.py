@@ -10,6 +10,7 @@ import httpx
 
 MAX_FILE = 16384
 MAX_BYTES = 2 * 1024 * 1024
+MARKET_CATEGORY = "Markets & Economy"
 TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PRIVATE = re.compile(
@@ -83,7 +84,7 @@ def _config():
     return origin, auth[7:]
 
 
-async def _get(origin, token, now, query):
+async def _get(origin, token, now, query, *, category=None):
     params = {
         "include_content": "false",
         "limit": "30",
@@ -91,6 +92,8 @@ async def _get(origin, token, now, query):
     }
     if query:
         params["q"] = query
+    if category:
+        params["category"] = category
     async with httpx.AsyncClient(
         timeout=8.0, follow_redirects=False, trust_env=False
     ) as client:
@@ -217,9 +220,11 @@ async def fetch_news(symbol: str) -> list[dict]:
 
 
 async def member_headlines(symbols, now, *, with_symbols=False):
-    """One bounded feed sample per report, never a request per constituent."""
+    """Match locally. Never send the requested holdings or constituents to Newsy."""
     origin, token = await asyncio.to_thread(_config)
-    raw = await _get(origin, token, now, "")
+    raw = await _get(origin, token, now, "", category=MARKET_CATEGORY)
+    if not raw:  # Self-hosters without the category still get their normal sample.
+        raw = await _get(origin, token, now, "")
     patterns = {symbol: _matcher(symbol) for symbol in symbols}
     rows = [row for item in raw[:30] if (row := _clean(item, now))]
     matches, seen = [], set()

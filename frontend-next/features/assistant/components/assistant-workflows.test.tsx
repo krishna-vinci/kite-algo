@@ -64,7 +64,7 @@ async function ask(text: string) {
   const user = userEvent.setup();
   render(app());
   await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
-  await user.type(screen.getByRole("textbox", { name: "Ask about INFY" }), text);
+  await user.type(screen.getByRole("textbox", { name: "Message" }), text);
   await user.click(screen.getByRole("button", { name: "Send" }));
   return user;
 }
@@ -156,7 +156,7 @@ describe("workflows", () => {
     const user = userEvent.setup();
     render(app());
     await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
-    await user.click(screen.getByText("Quick checks"));
+    await user.click(screen.getByRole("button", { name: "More options" }));
     await user.click(screen.getByRole("button", { name: "New schedule" }));
     await user.type(screen.getByRole("textbox", { name: "Describe a report or rule" }), "sometimes");
     await user.click(screen.getByRole("button", { name: "Preview" }));
@@ -265,7 +265,7 @@ describe("answer extras", () => {
     const f = mockApi(ON, (url, init) => (url.endsWith("/turn") ? turn(init, { skill: "breadth", scope: "INFY", card }) : undefined));
     const user = await ask("breadth");
     await user.click(await screen.findByRole("button", { name: "Summarise this" }));
-    expect((screen.getByRole("textbox", { name: "Ask about INFY" }) as HTMLTextAreaElement).value).toBe("Summarise this");
+    expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("Summarise this");
     expect(calls(f, "/turn", "POST")).toHaveLength(1);
   });
 });

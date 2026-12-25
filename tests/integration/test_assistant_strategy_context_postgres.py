@@ -63,6 +63,23 @@ def client(worker, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.asyncio
+async def test_strategy_choices_are_owner_and_account_scoped(client, monkeypatch):
+    from backend.assistant import router
+
+    app, _, http = client
+    url = "/api/assistant/strategy-choices"
+    async with http:
+        assert (await http.get(url)).json() == {
+            "strategies": [{"id": "setup", "name": "example"}]
+        }
+        monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:other")
+        assert (await http.get(url)).json() == {"strategies": []}
+        monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:paper")
+        app.dependency_overrides[router.active] = lambda: "different-owner"
+        assert (await http.get(url)).json() == {"strategies": []}
+
+
+@pytest.mark.asyncio
 async def test_exact_run_never_inherits_or_guesses(client, monkeypatch):
     import backend.assistant
     from backend.assistant import router, strategy_context
@@ -307,17 +324,18 @@ async def test_private_strategy_chat_reload_followup_and_confirm(client, monkeyp
     calls = []
 
     async def model(kind, **payload):
-        calls.append((kind, payload))
+        calls.append((kind, payload, pi.MODEL.get()))
         return {"intents": ["decision"], "explanation": ""}
 
     monkeypatch.setattr(pi, "request", model)
     url = BASE + "/chat"
     scope = dict(mode="paper", version_id="v1", job_id="job")
-    body = dict(scope, message_id=str(uuid4()), question="Why did example skip ABCSECRET123?")
+    body = dict(scope, message_id=str(uuid4()), model="kimi-k3", question="Why did example skip ABCSECRET123?")
     async with http:
         first = await http.post(url, json=body)
         assert first.status_code == 200, first.text
         assert first.json()["engine"] == "ai"
+        assert calls[0][2] == "kimi-k3" and pi.MODEL.get() is None
         assert "ABCSECRET" not in str(calls) and "example" not in str(calls)
         assert (await http.post(url, json=body)).json() == first.json()
         assert len(calls) == 1
@@ -364,3 +382,22 @@ async def test_private_strategy_chat_reload_followup_and_confirm(client, monkeyp
         assert (await http.post(url, json=dict(stop, question="Stop monitoring"))).json()["preview"]["action"] == "stop"
         assert (await http.post(url + "/confirm", json=stop)).json()["monitor"] is None
         assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_saved_setup_name_in_a_general_question_stays_local(client, monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from backend.assistant import pi, router
+
+    _, _, http = client
+    request = AsyncMock(return_value={})
+    monkeypatch.setattr(pi, "request", request)
+    monkeypatch.setattr(router, "get_market_deps", lambda: object())
+    async with http:
+        body = dict(message_id=str(uuid4()), thread_id=str(uuid4()), scope="NIFTY",
+                    text="How does the example strategy work?")
+        reply = await http.post("/api/assistant/turn", json=body)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["open"] == "strategies"
+        request.assert_not_called()

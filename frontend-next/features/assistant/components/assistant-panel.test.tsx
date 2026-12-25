@@ -44,11 +44,17 @@ const app = () => (
   </AssistantProvider>
 );
 
+/** Everything that is not the conversation sits behind one button. */
+async function openOptions(user: ReturnType<typeof userEvent.setup>) {
+  const toggle = screen.getByRole("button", { name: "More options" });
+  if (toggle.getAttribute("aria-expanded") !== "true") await user.click(toggle);
+}
+
 async function ask(text: string) {
   const user = userEvent.setup();
   render(app());
   await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
-  await user.type(screen.getByRole("textbox", { name: "Ask about INFY" }), text);
+  await user.type(screen.getByRole("textbox", { name: "Message" }), text);
   await user.click(screen.getByRole("button", { name: "Send" }));
   return user;
 }
@@ -74,10 +80,18 @@ describe("follow-ups", () => {
     render(<AssistantProvider><AskButton scope="INFY" /><AskButton scope="NIFTY" /><AssistantPanel /></AssistantProvider>);
     const from = async (scope: string) => user.click(await screen.findByRole("button", { name: `Ask about ${scope}` }));
     const send = async (text: string) => {
-      await user.type(screen.getByRole("textbox", { name: /^Ask about/ }), `${text}{Enter}`);
+      await user.type(screen.getByRole("textbox", { name: "Message" }), `${text}{Enter}`);
       await screen.findByText(`Answer to ${text}`);
     };
-    return { user, sent, from, send };
+    const option = async (name: string) => {
+      await openOptions(user);
+      await user.click(screen.getByRole("button", { name }));
+    };
+    const scopeTo = async (scope: string) => {
+      await openOptions(user);
+      await user.selectOptions(screen.getByRole("combobox", { name: "Scope" }), scope);
+    };
+    return { user, sent, from, send, option, scopeTo };
   }
 
   it("shows local checks on quota loss and recovers on the next successful question without a reload", async () => {
@@ -111,25 +125,25 @@ describe("follow-ups", () => {
   });
 
   it("explains that changing scope clears old filters and allows a fresh thread", async () => {
-    const { user, sent, from, send } = await start();
+    const { user, sent, from, send, scopeTo } = await start();
     await from("NIFTY");
     await send("first");
-    expect(screen.queryByText(/Follows your/)).toBeNull();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Scope" }), "BANKNIFTY");
+    expect(screen.queryByRole("button", { name: "Start fresh" })).toBeNull();
+    await scopeTo("BANKNIFTY");
     expect(screen.getByText(/Now asking about BANKNIFTY. Previous NIFTY filters cleared/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Start fresh" }));
-    expect(screen.queryByText(/Follows your/)).toBeNull();
+    expect(screen.queryByText(/Now asking about/)).toBeNull();
     await send("second");
     expect(sent[1].scope).toBe("BANKNIFTY");
     expect(sent[1].thread_id).not.toBe(sent[0].thread_id);
   });
 
   it("shows the actual analysis window, then drops it on a scope change", async () => {
-    const { user, from, send } = await start(() => ({ recipe: { kind: "analysis", analysis: "movement", windows: [15] } }));
+    const { from, send, scopeTo } = await start(() => ({ recipe: { kind: "analysis", analysis: "movement", windows: [15] } }));
     await from("NIFTY");
     await send("last fifteen minutes");
     expect(screen.getByText(/NIFTY · Last 15 min/)).toBeInTheDocument();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Scope" }), "BANKNIFTY");
+    await scopeTo("BANKNIFTY");
     expect(screen.queryByText(/Last 15 min/)).not.toBeInTheDocument();
   });
 
@@ -146,19 +160,19 @@ describe("follow-ups", () => {
   });
 
   it("leaves History when something is asked, so the answer is in view", async () => {
-    const { user, from, send } = await start();
-    const history = () => screen.getByRole("button", { name: "History" });
+    const { from, send, option } = await start();
+    const back = () => screen.queryByRole("button", { name: "Back to chat" });
     await from("NIFTY");
     await send("first");
-    await user.click(history());
-    expect(history().getAttribute("aria-pressed")).toBe("true");
+    await option("History");
+    expect(back()).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Options" })).toBeNull();
     await send("second");
-    expect(history().getAttribute("aria-pressed")).toBe("false");
-    await user.click(history());
-    await user.click(screen.getByText("Quick checks"));
-    await user.click(screen.getByRole("button", { name: "Breadth" }));
+    expect(back()).toBeNull();
+    await option("History");
+    await option("Breadth");
     expect(await screen.findByText("Answer to Breadth")).toBeTruthy();
-    expect(history().getAttribute("aria-pressed")).toBe("false");
+    expect(back()).toBeNull();
   });
 
   it("scrolls to the start of the latest answer", async () => {
@@ -183,67 +197,67 @@ describe("follow-ups", () => {
     const HOUR = "How many NIFTY 50 stocks gained in the last hour?";
     const SESSION = "When is the next NSE session?";
     const examples = () => screen.queryByText("Try a question");
-    const box = () => screen.getByRole("textbox", { name: /^Ask about/ }) as HTMLTextAreaElement;
+    const box = () => screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
 
     it.each([
       ["with the chat model", ON],
       ["without it", { ...ON, chat: false }],
-    ])("fills the box in an empty NIFTY chat and sends only on request, %s", async (_, status) => {
+    ])("fills the box from More options and sends only on request, %s", async (_, status) => {
       const { user, sent, from, send } = await start(undefined, status);
       await from("NIFTY");
+      expect(examples()).toBeNull(); // an empty chat shows no menu
+      // The quick checks are in view only when the model cannot answer.
+      expect(Boolean(screen.queryByRole("button", { name: "NIFTY brief" }))).toBe(!status.chat);
+      await openOptions(user);
+      expect(screen.getAllByRole("button", { name: "NIFTY brief" })).toHaveLength(1);
       const fold = examples()!.closest("details")!;
       expect(fold.open).toBe(false);
-      expect(screen.getByRole("log").contains(fold)).toBe(true); // scrolls with the conversation
-      // The quick checks are folded only when the model can answer.
-      expect(Boolean(screen.getByText("NIFTY brief").closest("details"))).toBe(status.chat);
       expect([...fold.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
         HOUR, "Investigate NIFTY 50 breadth and what drove the last hour", "NIFTY 50 price velocity over 15 minutes, 1 hour, 2 hours, 5 hours", "NIFTY 50 IT stocks EMA 8, 16, 50 and RSI 14", SESSION, "Show Zerodha bulletins",
       ]);
       await user.click(examples()!);
       await user.click(screen.getByRole("button", { name: HOUR }));
-      expect(fold.open).toBe(false);
+      expect(box().value).toBe(HOUR);
+      expect(examples()).toBeNull(); // the options fold away
+      await openOptions(user);
       await user.click(examples()!); // changing the pick is fine
       await user.click(screen.getByRole("button", { name: SESSION }));
-      expect(fold.open).toBe(false);
       expect(box().value).toBe(SESSION);
       expect(document.activeElement).toBe(box());
       expect(sent).toHaveLength(0);
 
       await user.clear(box());
       await user.type(box(), "my own");
+      await openOptions(user);
       expect(examples()).toBeNull();
       expect(box().value).toBe("my own");
       await user.clear(box());
+      expect(examples()).toBeTruthy();
       await send(SESSION);
       expect(sent).toHaveLength(1);
       expect(sent[0]).toMatchObject({ text: SESSION, scope: "NIFTY" });
       expect(examples()).toBeNull();
     });
 
-    it("stays away from other scopes, history, an open workflow and a failed question", async () => {
-      const { user, from } = await start(() => { throw new Error("Down"); });
+    it("offers NIFTY examples only for NIFTY, and folds the options by Escape or on a choice", async () => {
+      const { user, from, option, scopeTo } = await start();
+      const options = () => screen.queryByRole("group", { name: "Options" });
       await from("INFY");
+      await openOptions(user);
       expect(examples()).toBeNull();
-      await from("NIFTY");
+      await scopeTo("NIFTY");
       expect(examples()).toBeTruthy();
-      await user.selectOptions(screen.getByRole("combobox", { name: "Scope" }), "BANKNIFTY");
+      await scopeTo("BANKNIFTY");
       expect(examples()).toBeNull();
-      await user.selectOptions(screen.getByRole("combobox", { name: "Scope" }), "NIFTY");
 
-      await user.click(screen.getByRole("button", { name: "History" }));
-      expect(examples()).toBeNull();
-      await user.click(screen.getByRole("button", { name: "History" }));
-      expect(examples()).toBeTruthy();
+      await user.keyboard("{Escape}");
+      expect(options()).toBeNull();
+      expect(box()).toBeTruthy(); // the panel itself stays
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "More options" }));
 
-      await user.type(box(), "fail{Enter}");
-      expect(await screen.findByRole("button", { name: "Retry" })).toBeTruthy();
-      expect(examples()).toBeNull();
-      await user.click(screen.getByRole("button", { name: "New chat" }));
-      expect(examples()).toBeTruthy();
-
-      await user.click(screen.getByText("Quick checks"));
-      await user.click(screen.getByRole("button", { name: "New schedule" }));
-      expect(examples()).toBeNull();
+      await option("New schedule");
+      expect(options()).toBeNull();
+      expect(screen.getByRole("textbox", { name: "Describe a report or rule" })).toBeTruthy();
     });
   });
 
@@ -255,7 +269,7 @@ describe("follow-ups", () => {
       card: { title: "Movement", as_of, source: "Synthetic", warnings: [], rows: [], table: { columns: COLUMNS, rows } },
     });
     const explore = () => screen.queryByText("Explore this result");
-    const box = () => screen.getByRole("textbox", { name: /^Ask about/ }) as HTMLTextAreaElement;
+    const box = () => screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
     const offered = () => [...explore()!.closest("details")!.querySelectorAll("button")].map((b) => b.textContent);
     const DOWN = "Which of those are still down today?";
     const MOTION = ["Which of those reversed up?", "Which of those are rising faster?"];
@@ -400,18 +414,17 @@ describe("follow-ups", () => {
     });
 
     it("goes away with the scope, the thread, the history view and a later answer", async () => {
-      const { user, from, send } = await start(({ text }) => (text === "which fell" ? movement() : {}));
+      const { user, from, send, option, scopeTo } = await start(({ text }) => (text === "which fell" ? movement() : {}));
       await from("NIFTY");
       await send("which fell");
-      const scope = screen.getByRole("combobox", { name: "Scope" });
-      await user.selectOptions(scope, "BANKNIFTY");
+      await scopeTo("BANKNIFTY");
       expect(explore()).toBeNull();
-      await user.selectOptions(scope, "NIFTY");
+      await scopeTo("NIFTY");
       expect(explore()).toBeTruthy();
 
-      await user.click(screen.getByRole("button", { name: "History" }));
+      await option("History");
       expect(explore()).toBeNull();
-      await user.click(screen.getByRole("button", { name: "History" }));
+      await user.click(screen.getByRole("button", { name: "Back to chat" }));
       expect(explore()).toBeTruthy();
 
       await send("any news");
@@ -440,21 +453,30 @@ describe("follow-ups", () => {
     const { user, sent, from, send } = await start(({ text }) => (text === "and TCS?" ? { scope: "TCS" } : {}));
     await from("INFY");
     await send("and TCS?");
-    await screen.findByRole("textbox", { name: "Ask about TCS" });
+    await screen.findByRole("button", { name: "About TCS, remove" });
     await send("why?");
     expect(sent[1]).toMatchObject({ scope: "TCS", thread_id: sent[0].thread_id });
     await user.click(screen.getByRole("button", { name: "New chat" }));
-    expect(screen.getByRole("textbox", { name: "Ask about INFY" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "About INFY, remove" })).toBeTruthy();
   });
 
   it("clearing history also drops the instrument", async () => {
-    const { user, from, send } = await start();
+    const { user, from, send, option } = await start();
     await from("INFY");
     await send("first");
-    await user.click(screen.getByRole("button", { name: "Clear history" }));
+    await option("Clear history");
     await user.click(screen.getByRole("button", { name: "Confirm: delete all history" }));
-    expect(await screen.findByRole("textbox", { name: "Ask about NIFTY" })).toBeTruthy();
-    expect(screen.queryByText("Answer to first")).toBeNull();
+    await waitFor(() => expect(screen.queryByText("Answer to first")).toBeNull());
+    expect(screen.queryByRole("button", { name: /^About INFY/ })).toBeNull();
+  });
+
+  it("lets the user drop the instrument and just talk", async () => {
+    const { user, sent, from, send } = await start();
+    await from("INFY");
+    await user.click(screen.getByRole("button", { name: "About INFY, remove" }));
+    expect(screen.queryByRole("button", { name: /, remove$/ })).toBeNull();
+    await send("hello");
+    expect(sent[0].scope).toBe("NIFTY");
   });
 });
 
@@ -475,8 +497,10 @@ describe("assistant", () => {
     const user = userEvent.setup();
     render(app());
     await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
-    expect(screen.getByText(/DeepSeek may receive.*public market figures.*public headlines go to Jev/)).toBeTruthy();
-    await user.type(screen.getByRole("textbox", { name: "Ask about INFY" }), "Is it broad?{Enter}");
+    expect(screen.getByText(/AI model may see what you type.*Leave out account details/)).toBeTruthy();
+    await openOptions(user);
+    expect(screen.getByText(/AI model may receive.*public market figures.*public headlines go to Jev/)).toBeTruthy();
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "Is it broad?{Enter}");
 
     expect(await screen.findByText("2 missing")).toBeTruthy();
     const [, init] = find(fetchMock, "/turn", "POST")!;
@@ -504,15 +528,15 @@ describe("assistant", () => {
     const user = userEvent.setup();
     const view = render(app());
     await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
-    await user.type(screen.getByRole("textbox", { name: "Ask about INFY" }), "draft");
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "draft");
     drawer.active = true;
     view.rerender(app());
     expect(screen.queryByRole("complementary", { name: "Assistant" })).toBeNull();
     drawer.active = false;
     view.rerender(app());
-    expect((screen.getByRole("textbox", { name: "Ask about INFY" }) as HTMLTextAreaElement).value).toBe("draft");
+    expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("draft");
     await user.keyboard("{Escape}");
-    expect(screen.queryByRole("textbox", { name: "Ask about INFY" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
     expect(fetchMock.mock.calls.some(([url]) => url.includes("/preferences"))).toBe(false); // memory is off
   });
 
@@ -596,6 +620,7 @@ describe("assistant", () => {
     expect(JSON.parse(init!.body as string)).toEqual({ scope: "INFY" });
     expect((init!.headers as Record<string, string>)["X-Kite-Assistant"]).toBe("1");
 
+    await openOptions(user);
     await user.click(screen.getByRole("button", { name: "History" }));
     const forget = screen.getAllByRole("button", { name: "Forget preference for INFY" });
     expect(forget).toHaveLength(2); // on the answer and in the saved list

@@ -177,3 +177,55 @@ def test_since_visit_uses_receipt_time_and_complete_coverage(
     assert "1 new alert." in changes
     assert "Advancing stocks changed from 24 to 30 of 50." in changes
     assert not any("Qualified" in line for line in changes)
+
+
+def test_conversation_replay_and_context_are_scoped(sessions, monkeypatch):  # noqa: F811
+    """Exercise the signed-in API through to the private Pi HTTP boundary."""
+    from backend.assistant import pi
+
+    # This fixture migrates just the assistant tables. Chat also checks setup names before inference.
+    with sessions.begin() as db:
+        db.execute(text("CREATE TABLE strategies (id text, name text, owner_id text)"))
+
+    app = FastAPI()
+    app.include_router(router.router)
+    app.dependency_overrides[router.factory] = lambda: sessions
+    app.dependency_overrides[require_app_user] = lambda: AppUser("alice")
+    monkeypatch.setenv("KITE_ASSISTANT_ENABLED", "1")
+    monkeypatch.setenv("KITE_ASSISTANT_SECRET", uuid4().hex)
+    monkeypatch.setenv("KITE_ASSISTANT_PI_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(router, "get_market_deps", lambda: object())
+    calls = []
+    model = "kimi-k3"
+    default = "deepseek-v4.1-flash"
+
+    async def post(self, url, *, json, headers):
+        if json["kind"] == "status":
+            return pi.httpx.Response(200, json={"chat": True, "models": [default, model], "default_model": default, "unavailable_models": ["unknown", model]})
+        calls.append(json)
+        assert json["kind"] == "converse"
+        return pi.httpx.Response(200, json={"answer": "Welcome back.", "model": json["model"], "agents": []})
+
+    monkeypatch.setattr(pi.httpx.AsyncClient, "post", post)
+    client = TestClient(app, headers={"X-Kite-Assistant": "1"})
+    thread = str(uuid4())
+
+    assert client.get("/api/assistant/status").json()["unavailable_models"] == [model]
+
+    def send(text, **kwargs):
+        body = dict(message_id=str(uuid4()), thread_id=thread, text=text, scope="NIFTY", model=model)
+        body.update(kwargs)
+        response = client.post("/api/assistant/turn", json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["model"] == body["model"]
+        assert client.post("/api/assistant/turn", json=body).json() == response.json()
+
+    send("Hi")
+    send("What can you do?", model=default)
+    send("Hello again", thread_id=str(uuid4()))
+    app.dependency_overrides[require_app_user] = lambda: AppUser("bob")
+    send("Hi there")
+    assert [call["model"] for call in calls] == [model, default, model, model]
+    assert calls[1]["history"] == [{"user": "Hi", "assistant": "Welcome back."}]
+    assert all(not calls[i]["history"] for i in (0, 2, 3))
+    assert thread not in str(calls)

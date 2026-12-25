@@ -567,7 +567,7 @@ def test_public_context_route_keeps_owner_and_assistant_gates(monkeypatch):
     ("What scheduled reports do I have?", "updates"),
     ("Show my rankings", "rankings"),
     ("Pause it", None),
-    ("How much did I make on that straddle?", None),
+    ("How much did I make on that straddle?", "tools"),
     ("What changed?", None),
 ])
 def test_private_and_management_questions_stay_local(monkeypatch, text, destination):

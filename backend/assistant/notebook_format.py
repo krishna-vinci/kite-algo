@@ -218,7 +218,7 @@ FILLER = set(
     """
     a an the this that these those it its and or but of in on at to for from with within by as is are was be
     i i'd i'm im me my we us our you your want need would like could can please let lets let's
-    show give get send tell make create build add include including includes set setup up put prepare generate
+    show give get send tell make create build add include including includes set setup up put prepare generate summarize summarise
     save saved run runs keep write have has do does did what what's which where how when whats
     notebook notebooks note notes template templates page report reports brief summary summaries overview recap wrap
     snapshot snapshots update updates section sections format review reviews reflect reflection retrospective look

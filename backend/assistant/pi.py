@@ -1,5 +1,7 @@
 """Only the private Pi endpoint sees the question. No browser headers or account data."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
 import secrets
@@ -15,6 +17,38 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+MODEL_ID = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$"
+# The model chosen for this turn. None leaves the choice to Pi's default.
+MODEL: ContextVar[str | None] = ContextVar("assistant_model", default=None)
+
+
+@contextmanager
+def using(model):
+    """Send every chat request in this turn to one model, including its parallel tasks."""
+    token = MODEL.set(model)
+    try:
+        yield
+    finally:
+        MODEL.reset(token)
+
+
+def brand():
+    """Name shown beside model text. The default chat model is DeepSeek."""
+    return "DeepSeek" if "deepseek" in (MODEL.get() or "deepseek").lower() else "AI"
+
+
+def engine():
+    return "deepseek" if brand() == "DeepSeek" else "model"
+
+
+def models(caps):
+    """Chat model IDs that Pi reports as configured."""
+    found = caps.get("models")
+    if not isinstance(found, list):
+        return []
+    return list(dict.fromkeys(m for m in found if isinstance(m, str) and re.fullmatch(MODEL_ID, m)))
+
 
 # Applied only when the question does not state a value.
 ANALYSIS_DEFAULTS = dict(
@@ -219,6 +253,9 @@ async def request(kind, **values):
         )
     ):
         return {}
+    # Headline labels come from Jev, whichever chat model is chosen.
+    if (chosen := MODEL.get()) and kind not in ("status", "classify"):
+        values.setdefault("model", chosen)
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(2 if kind == "status" else 17, connect=1), trust_env=False

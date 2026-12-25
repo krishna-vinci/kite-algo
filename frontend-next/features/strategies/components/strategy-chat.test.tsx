@@ -5,6 +5,9 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { StrategyChat, type ChatScope } from "./strategy-chat";
 
+const selection = vi.hoisted(() => ({ model: "" }));
+vi.mock("@/features/assistant/components/assistant-provider", () => ({ useAssistant: () => selection }));
+
 const NOW = "2026-12-21T04:42:00Z";
 const PAPER: ChatScope = { mode: "paper", version_id: "v-2", job_id: "j-1", date: "2026-12-21" };
 const LIVE: ChatScope = { ...PAPER, mode: "live", job_id: "j-2" };
@@ -37,6 +40,7 @@ function view(scope: ChatScope | null = PAPER) {
 const box = () => screen.getByRole("textbox");
 
 afterEach(() => {
+  selection.model = "";
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -174,4 +178,13 @@ it("starts a memory in the box without sending it", async () => {
   expect(box()).toHaveValue("Remember ");
   expect(box()).toHaveFocus();
   expect(posts).toEqual([]);
+});
+
+
+it("passes the assistant model when interpreting a setup question", async () => {
+  selection.model = "kimi-k3";
+  const posts = mockChat({});
+  const { user } = view();
+  await user.type(box(), "Why did it skip?{Enter}");
+  await waitFor(() => expect(posts[0]?.body.model).toBe("kimi-k3"));
 });

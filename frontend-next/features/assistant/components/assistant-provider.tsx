@@ -5,7 +5,17 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { clearHistory, forgetPreference, getHistory, getPreferences, getStatus, savePreference, sendTurn, type Skill, type Status, type Turn } from "@/features/assistant/lib/api";
 import { randomId } from "@/lib/ids";
 
-export type Outgoing = { message_id: string; text: string; scope: string; skill?: Skill; failure: string | null };
+export type Outgoing = { message_id: string; text: string; scope: string; skill?: Skill; model?: string; failure: string | null };
+
+const MODEL_KEY = "assistant.v1.model";
+/** The model picked on this device. Null when none was, or when storage is blocked. */
+function savedModel(): string | null {
+  try {
+    return window.localStorage.getItem(MODEL_KEY);
+  } catch {
+    return null;
+  }
+}
 
 /** loading until the status answers; disabled when the server says so; offline when it cannot be reached. */
 export type Phase = "loading" | "ready" | "disabled" | "offline";
@@ -27,6 +37,15 @@ type Assistant = {
   send: (text: string, skill?: Skill, as?: string) => void;
   retry: () => void;
   cancel: () => void;
+  /** The model questions go to: the user's choice, else the server default. Null when the server names none. */
+  model: string | null;
+  /** That model is no longer offered. Questions wait for a new choice instead of moving to another model. */
+  modelGone: boolean;
+  setModel: (model: string) => void;
+  refreshStatus: () => Promise<void>;
+  /** The answer that just arrived and may read private data once by itself. Never set for loaded history. */
+  freshLocal: string | null;
+  takeLocal: () => void;
   newChat: () => void;
   /** Continue a saved thread: its scope, its turns, and new messages go to the same thread. */
   resume: (thread: { id: string; scope: string }, turns: Turn[]) => void;
@@ -66,6 +85,16 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
   const touched = useRef(false); // the user already sent or started over: keep their thread
   const chosen = useRef("NIFTY"); // the scope the user picked last; an answer may move `scope`, a new chat returns here
   const live = useRef(true);
+  const [freshLocal, setFreshLocal] = useState<string | null>(null);
+  const [pickedModel, setPickedModel] = useState(savedModel);
+  const models = status?.models;
+  const model = models ? (pickedModel ?? status?.default_model ?? null) : null;
+  const modelGone = Boolean(model && models?.length && !models.includes(model));
+  const chatAvailable = model && status?.unavailable_models
+    ? !status.unavailable_models.includes(model) && !modelGone
+    : status?.chat;
+  // Only a direct source check can be sent while the model is gone, and it goes without one.
+  const sendModel = modelGone ? undefined : (model ?? undefined);
   const [prefs, setPrefs] = useState<string[]>([]);
   const prefSeq = useRef(0); // the newest preference request wins
   const memory = status?.memory === true;
@@ -125,29 +154,31 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
     abort.current = null;
     touched.current = true;
     setOutgoing(null);
+    setFreshLocal(null);
     setThreadId(randomId());
     setScope(chosen.current);
   }, []);
 
   const statusRequest = useRef(0);
+  // Status checks only read local configuration and cooldowns. Never retry a question.
+  const refreshStatus = useCallback(async () => {
+    const seq = ++statusRequest.current;
+    const next = await getStatus().catch(() => null);
+    if (!next?.enabled || !live.current || statusRequest.current !== seq) return;
+    setStatus((prior) => prior && { ...prior, chat: next.chat, jev: next.jev, models: next.models, default_model: next.default_model, unavailable_models: next.unavailable_models });
+  }, []);
   const post = useCallback((message: Outgoing, thread: string) => {
     const controller = new AbortController();
     abort.current = controller;
     setOutgoing({ ...message, failure: null });
-    sendTurn({ message_id: message.message_id, thread_id: thread, text: message.text, scope: message.scope, skill: message.skill }, controller.signal)
+    sendTurn({ message_id: message.message_id, thread_id: thread, text: message.text, scope: message.scope, skill: message.skill, model: message.model }, controller.signal)
       .then((turn) => {
         if (abort.current !== controller) return;
         abort.current = null;
         setTurns((all) => merge(all, [turn]));
-        // Status checks only read local configuration and cooldowns. Never retry a question.
-        const seq = ++statusRequest.current;
-        if (!status?.chat || turn.skill === "unsupported" || turn.explained_by === "local" || turn.skill === "news") {
-          getStatus().then((next) => {
-            if (live.current && statusRequest.current === seq && next.enabled) {
-              setStatus((prior) => prior && { ...prior, chat: next.chat, jev: next.jev });
-            }
-          }).catch(() => undefined);
-        }
+        setFreshLocal(turn.local_tool ? turn.message_id : null);
+        statusRequest.current += 1; // a status read before this answer is out of date
+        if (!chatAvailable || turn.skill === "unsupported" || turn.explained_by === "local" || turn.skill === "news") void refreshStatus();
         setScope((current) => current === message.scope ? turn.scope : current);
         setOutgoing(null);
       })
@@ -155,12 +186,13 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
         if (abort.current !== controller) return;
         abort.current = null;
         setOutgoing({ ...message, failure: controller.signal.aborted ? "Cancelled" : error instanceof Error ? error.message : "Failed" });
+        if (!controller.signal.aborted) void refreshStatus(); // the model may have gone away
       });
-  }, [status?.chat]);
+  }, [chatAvailable, refreshStatus]);
 
   const value = useMemo<Assistant>(
     () => ({
-      status,
+      status: status && chatAvailable !== undefined && status.chat !== chatAvailable ? { ...status, chat: chatAvailable } : status,
       phase,
       open,
       scope,
@@ -186,15 +218,29 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
         setScope(next);
       },
       send: (text, skill, as) => {
-        if (abort.current) return; // one turn at a time, even on a double Enter
+        if (abort.current || (modelGone && !skill)) return; // one turn at a time, even on a double Enter
         touched.current = true;
-        post({ message_id: randomId(), text, scope: as ?? scope, skill, failure: null }, threadId);
+        post({ message_id: randomId(), text, scope: as ?? scope, skill, model: sendModel, failure: null }, threadId);
       },
       // Same message ID: the server returns the recorded result if the first try did land.
+      // The model is the one selected now, so a user can switch after a failure.
       retry: () => {
-        if (outgoing?.failure && !abort.current) post(outgoing, threadId);
+        if (outgoing?.failure && !abort.current && !(modelGone && !outgoing.skill)) post({ ...outgoing, model: sendModel }, threadId);
       },
       cancel: () => abort.current?.abort(),
+      model,
+      modelGone,
+      setModel: (next) => {
+        setPickedModel(next);
+        try {
+          window.localStorage.setItem(MODEL_KEY, next);
+        } catch {
+          // Storage is blocked: the choice lasts until the page closes.
+        }
+      },
+      refreshStatus,
+      freshLocal,
+      takeLocal: () => setFreshLocal(null),
       newChat: drop,
       resume: (thread, loaded) => {
         abort.current?.abort();
@@ -202,6 +248,7 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
         touched.current = true;
         setOutgoing(null);
         epoch.current += 1;
+        setFreshLocal(null);
         setTurns(loaded);
         setThreadId(thread.id);
         setScope(thread.scope);
@@ -228,7 +275,7 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
       forgetPref: (s) => changePref(() => forgetPreference(s)),
       refreshPrefs,
     }),
-    [status, phase, refreshPrefs, open, scope, threadId, turns, outgoing, loadError, post, drop, prefs, changePref],
+    [status, phase, refreshPrefs, open, scope, threadId, turns, outgoing, loadError, post, drop, prefs, changePref, model, modelGone, sendModel, refreshStatus, chatAvailable, freshLocal],
   );
 
   return <Context.Provider value={value}>{children}</Context.Provider>;

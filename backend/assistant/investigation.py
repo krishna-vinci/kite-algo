@@ -43,7 +43,6 @@ FOLLOW = {
     "breadth": ("Participation", "Balance", "60m participation", "Daily EMAs"),
     "contrast": ("Participation", "60m participation", "60m index", "60m vs day"),
 }
-INTERPRETATION = "DeepSeek interpretation"
 # Seconds. The two "by" limits count from the start of the 45-second turn.
 PLAN_SECONDS, SYNTH_SECONDS, TOOLS_BY, DONE_BY = 6, 12, 28, 41
 
@@ -338,16 +337,19 @@ async def answer(message, deps, factory, started):
         return dict(turn, answer=f"No check could be verified. {reasons}")
 
     lines = await _interpret(sent, started)
+    label = f"{pi.brand()} interpretation"
     if not lines:
-        warnings.append(f"No {INTERPRETATION} is available. The figures do not depend on it.")
+        warnings.append(f"No {label} is available. The figures do not depend on it.")
     times = [datetime.fromisoformat(card["as_of"]) for card in cards]
     if len(set(times)) > 1:
         warnings.append("Each check shows its own time. The stock table has its own cutoff." if table
                         else "Each check shows its own time. The card uses the earliest cutoff.")
     summary = _say(rows, LEADS)
     if lines:
+        if pi.MODEL.get():
+            turn["model"] = pi.MODEL.get()
         text, labels = lines[0]
-        summary = f"{INTERPRETATION}\n{text}. Based on {labels}.\n\n{summary}"
+        summary = f"{label}\n{text}. Based on {labels}.\n\n{summary}"
     result_card = dict(
         title="NIFTY 50 investigation",
         source=" · ".join(dict.fromkeys(card["source"] for card in cards)),
@@ -371,7 +373,7 @@ def follow_up(message, kind, prior):
     else:
         text = "This investigation has no figures for that."
     return dict(
-        message.model_dump(mode="json"),
+        message.model_dump(mode="json", exclude={"model"}),
         created_at=store.now().isoformat(),
         skill="investigation",
         answer=text,

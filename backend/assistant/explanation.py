@@ -323,7 +323,7 @@ def _shown(chosen, found):
 async def follow_up(message, kind, prior, started):
     """Explain the last answer from its own card. Reads no data and offers no action."""
     result = {
-        **message.model_dump(mode="json"),
+        **message.model_dump(mode="json", exclude={"model"}),
         "created_at": store.now().isoformat(),
         "skill": "unsupported",
     }
@@ -354,7 +354,7 @@ async def follow_up(message, kind, prior, started):
         result,
         answer=" ".join(parts),
         card=deepcopy(card),
-        explained_by="deepseek" if choice and choice[0] != "unanswerable" else "local",
+        explained_by=pi.engine() if choice and choice[0] != "unanswerable" else "local",
         explains=True,
     )
 
@@ -383,4 +383,4 @@ async def enrich(message, result, started):
     extra = _shown(choice[1], found) if choice else []
     if not extra:
         return result
-    return dict(result, answer=" ".join([result["answer"], *extra]), explained_by="deepseek")
+    return dict(result, answer=" ".join([result["answer"], *extra]), explained_by=pi.engine())

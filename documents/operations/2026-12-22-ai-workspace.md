@@ -8,6 +8,17 @@ Leave Assistant and scheduled checks enabled. The app can still run existing scr
 
 DeepSeek and Jev recover independently. The first failed call can take time. The next eligible request tries again after 30 seconds, doubling the wait after each failure up to five minutes. Only one request per model per web process tests recovery. Idle periods use no model calls. A successful request clears the wait. Previous questions are never replayed. A web restart resets the in-memory cooldown. A missing or invalid key still needs to be configured.
 
+## Compare prices and check news
+
+These examples use the [native tool update](../research/2026-12-25-assistant-native-tools.md). Use uppercase NSE tickers. The historical price check accepts up to three instruments and uses completed dates in India. “November 2 to November 30” uses the current year in India. Specify both years for a range across New Year. If Kite is unavailable, daily checks may use saved bars. Check the dates shown before comparing stocks. Missing intraday bars cannot be replaced by daily closes.
+
+- “Compare INFY and TCS prices from 2026-11-02 to 2026-11-30.” Look at each stock’s first and last available bars. A gap in the record can affect the comparison.
+- “Show HDFCBANK hourly RSI 14 over the past 90 days.” This calculates the latest RSI from returned hourly closes across the preceding 90 completed calendar dates. It does not return a row for every hour.
+- “Compare INFY returns for 1 week and 3 months.” The return comparison can use a live price. Check the source and cutoff in the evidence.
+- “NIFTY 50 gainers over the last 15 minutes and related news.” Only passing stocks are checked. Headlines cover a limited 24-hour sample. A headline is not proof of why the price changed.
+
+If a check needs more data, keep the verified part of the answer and read the missing requirement. A historical price lookup cannot reconstruct dated index weights or an options chain. Chat cannot execute a trade.
+
 ## Start with a question
 
 Open **AI** and ask “In last one hour how much stocks gained in Nifty 50?” Read the time range and coverage first. The assistant uses two completed minute closes in one verified NSE session. If a stock was 105 yesterday, 99 an hour ago and 100 now, it gained over the hour while remaining down on the day. Missing observations are excluded and counted. If too few members share a recent endpoint or the session is too short, the calculation is unavailable.

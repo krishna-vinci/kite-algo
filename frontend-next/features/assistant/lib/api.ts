@@ -56,12 +56,29 @@ export type WorkflowPreview = {
 };
 
 /** A page the server may point an answer to. The page maps each name to its own fixed link. */
-export type Place = "alerts" | "screeners" | "updates" | "rankings";
+export type Place = "alerts" | "screeners" | "updates" | "rankings" | "tools" | "strategies";
+
+/** A private question the browser answers from existing private endpoints. The result never joins the turn or the general chat. */
+export type LocalTool = {
+  agent: "strategy" | "journal" | "portfolio" | "automation";
+  /** Absent when unclear: the user picks. */
+  mode?: "paper" | "live" | "dry_run" | null;
+  strategy_id?: string | null;
+  journal?: { date?: string | null; period?: "day" | "week" | "range" | null; from_date?: string | null; as_of?: string | null } | null;
+  action?: "list" | "draft" | null;
+  /** The question asks for something no tool covers, so nothing is read until it is refined. */
+  clarify?: boolean | null;
+};
 
 export type Turn = {
+  local_tool?: LocalTool | null;
+  local_origin?: string | null;
+  /** The chat model that wrote or routed this answer, and the specialists that helped. */
+  model?: string | null;
+  agents?: string[] | null;
   open?: Place | null;
   /** How the displayed facts were selected. Absent when nothing was summarised. */
-  explained_by?: "deepseek" | "local" | null;
+  explained_by?: "deepseek" | "model" | "local" | null;
   analysis_gap?: boolean;
   recipe?: Analysis;
   strategy_id?: string;
@@ -79,7 +96,11 @@ export type Turn = {
   workflow_request?: string | null;
 };
 
-export type Status = { delivery?: boolean; enabled: boolean; chat: boolean; jev: boolean; watches: boolean; memory?: boolean };
+export type Status = {
+  delivery?: boolean; enabled: boolean; chat: boolean; jev: boolean; watches: boolean; memory?: boolean;
+  /** Chat models the user may choose. Absent on older servers, which take no model. */
+  models?: string[]; default_model?: string | null; unavailable_models?: string[];
+};
 
 const WRITE = { "Content-Type": "application/json", "X-Kite-Assistant": "1" };
 
@@ -98,7 +119,7 @@ export const getHistory = () => call<{ turns: Turn[] }>("history").then((r) => r
 export const clearHistory = () => call<void>("history", { method: "DELETE", headers: WRITE });
 
 export const sendTurn = (
-  body: { message_id: string; thread_id: string; text: string; scope: string; skill?: Skill },
+  body: { message_id: string; thread_id: string; text: string; scope: string; skill?: Skill; model?: string },
   signal?: AbortSignal,
 ) => call<Turn>("turn", { method: "POST", headers: WRITE, body: JSON.stringify(body), signal });
 
@@ -183,6 +204,9 @@ export type JournalAnswer = {
   metrics?: Record<string, unknown> | null; previous?: Record<string, unknown> | null; watch_request?: string | null;
 };
 export const askJournal = (req: JournalAsk, signal?: AbortSignal) => call<JournalAnswer>("journal", { ...post(req), signal });
+
+export type StrategyChoice = { id: string; name: string };
+export const getStrategyChoices = () => call<{ strategies: StrategyChoice[] }>("strategy-choices").then((r) => r?.strategies ?? []);
 
 export type MemoryItem = {
   revoked?: boolean;

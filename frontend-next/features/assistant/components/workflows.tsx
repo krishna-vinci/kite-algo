@@ -21,6 +21,8 @@ const EXAMPLES = [
 const msg = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong.");
 
 export const PLACES: Record<Place, { href: string; label: string }> = {
+  tools: { href: "/assistant?tab=tools", label: "Open private tools" },
+  strategies: { href: "/strategies", label: "Open Strategies" },
   alerts: { href: "/alerts", label: "Open Alerts" },
   screeners: { href: "/alerts/screeners", label: "Open Screeners" },
   updates: { href: "/alerts#updates", label: "Open reports and rules" },

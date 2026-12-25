@@ -119,8 +119,8 @@ function noteOf(turn: Turn): Note | null {
     when: when ? `As of ${when}${report ? " close" : ""}` : "Data time unknown",
     day: when ? istDate(new Date(as_of!)) : "",
     answer: turn.answer?.trim() || "No answer text.",
-    basis: turn.skill === "investigation" && turn.answer.startsWith("DeepSeek interpretation") ? "Check the interpretation against the evidence below."
-      : turn.explained_by === "deepseek" ? "Facts selected by DeepSeek"
+    basis: turn.skill === "investigation" && /^(DeepSeek|AI) interpretation/.test(turn.answer) ? "Check the interpretation against the evidence below."
+      : (turn.explained_by === "deepseek" || turn.explained_by === "model") ? `Facts selected by ${turn.model ?? "DeepSeek"}`
       : turn.explained_by === "local" ? "Local summary" : "",
   };
   if (report) return { ...base, title: "NIFTY 50 brief", source: "NIFTY 50 report in this chat", ...reportParts(report) };

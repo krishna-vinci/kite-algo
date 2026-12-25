@@ -167,3 +167,53 @@ def test_nifty500_prioritizes_missing_sessions_and_never_invents_listing_history
         assert len(calls) == 7
     finally:
         engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.getenv("ASSISTANT_TEST_PG") != "1", reason="disposable PostgreSQL only"
+)
+def test_chat_uses_saved_daily_closes_only_for_daily_requests(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.assistant import price_history, store
+    from backend.market.cache import MarketCache
+    from backend.market.envelope import MarketSourceUnavailable
+
+    engine = create_engine(
+        "postgresql://postgres:testonly@127.0.0.1:15433/postgres", poolclass=StaticPool
+    )
+    factory = sessionmaker(bind=engine)
+    now = datetime(2026, 12, 25, 12, tzinfo=IST)
+    monkeypatch.setattr(store, "now", lambda: now)
+    kite = SimpleNamespace(
+        resolve_token=AsyncMock(return_value=123),
+        history=AsyncMock(side_effect=MarketSourceUnavailable("kite")),
+    )
+    deps = SimpleNamespace(kite=kite, cache=MarketCache())
+    try:
+        with engine.begin() as db:
+            db.execute(text("""CREATE TEMP TABLE historical_candles (
+                instrument_token bigint, interval text, ts timestamptz,
+                open numeric, high numeric, low numeric, close numeric)"""))
+            db.execute(text("""INSERT INTO historical_candles
+                VALUES (:token, 'day', :day, :c, :c, :c, :c)"""), [
+                dict(token=token, day=now.replace(day=d, hour=0), c=c)
+                for token, d, c in [(123, 17, 100), (123, 24, 105), (123, 25, 300), (456, 24, 500)]
+            ])
+        _, prices = asyncio.run(price_history.report(
+            deps, ["INFY"], "INFY price on December 24", now, factory
+        ))
+        assert "saved daily bars" in prices and "close 105" in prices
+        card, answer = asyncio.run(price_history.period_returns(
+            deps, ["INFY"], "INFY one week", ["1W"], factory
+        ))
+        assert card["as_of"] == "2026-12-24" and "+5.00%" in answer
+        with pytest.raises(ValueError, match="1h bars"):
+            asyncio.run(price_history.report(
+                deps, ["INFY"], "INFY hourly RSI over the last 90 days", now, factory
+            ))
+    finally:
+        engine.dispose()

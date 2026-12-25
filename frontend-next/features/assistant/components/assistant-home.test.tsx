@@ -61,17 +61,31 @@ describe("assistant page states", () => {
 
   it("only offers the sections the server enables", async () => {
     mockApi({ ...ON, watches: false, memory: false });
-    renderHome("tab=memory");
-    await screen.findByRole("link", { name: "Today" });
+    const user = renderHome("tab=memory");
+    await user.click(await screen.findByRole("button", { name: "More" }));
+    expect(screen.getByRole("link", { name: "Tools" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Today" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: /^(Reports & rules|Updates)$/ })).toBeNull();
     expect(screen.queryByRole("link", { name: "Memory" })).toBeNull();
-    expect(screen.getByRole("link", { name: "Today" }).getAttribute("aria-current")).toBe("page"); // unknown tab falls back
+    expect(screen.getByRole("link", { name: "Chat" }).getAttribute("aria-current")).toBe("page"); // unknown tab falls back
+  });
+
+  it("lands on the conversation, with the other sections behind More", async () => {
+    mockApi(ON);
+    const user = renderHome("");
+    expect(await screen.findByRole("textbox", { name: "Message" })).toBeTruthy();
+    const nav = within(screen.getByRole("navigation", { name: "Assistant sections" }));
+    expect(nav.getAllByRole("link").map((l) => l.textContent)).toEqual(["Chat", "Today"]);
+    expect(nav.getByRole("link", { name: "Chat" }).getAttribute("aria-current")).toBe("page");
+    await user.click(nav.getByRole("button", { name: "More" }));
+    expect(nav.getAllByRole("link").map((l) => l.textContent)).toEqual(["Chat", "Today", "Research", "Screeners", "Reports & rules", "Tools", "Memory"]);
   });
 
   it("links to the one management place and keeps the old address as links only", async () => {
     const f = mockApi({ ...ON, delivery: true });
-    renderHome("tab=workflows");
+    const user = renderHome("tab=workflows");
     expect((await screen.findByRole("link", { name: "Reports & rules" })).getAttribute("href")).toBe("/alerts#updates");
+    await user.click(screen.getByRole("button", { name: "More" }));
     expect(screen.getByRole("link", { name: "Reports, rules and follows" }).getAttribute("href")).toBe("/alerts#updates");
     expect(screen.getByRole("link", { name: "Rankings" }).getAttribute("href")).toBe("/alerts/screeners?view=rankings");
     expect(screen.getByRole("link", { name: "Screeners" }).getAttribute("href")).toBe("/alerts/screeners");
@@ -102,7 +116,7 @@ describe("Today", () => {
       : url.endsWith("/today/seen") && init.method === "POST" ? reply({ ok: true })
       : undefined,
     );
-    const user = renderHome("");
+    const user = renderHome("tab=today");
     expect(await screen.findByText("NIFTY is broadly higher.")).toBeTruthy();
     expect(screen.getByText("INFY newly qualified")).toBeTruthy();
     expect(screen.getByText("Weights are stale for 2 members")).toBeTruthy();
@@ -135,7 +149,7 @@ describe("Today", () => {
     ["Paused", { ...ON, watches: false }, quiet, /no new watch or workflow results/],
   ])("says %s rather than guessing", async (state, status, value, text) => {
     mockApi(status, serve(value));
-    renderHome("");
+    renderHome("tab=today");
     expect(await screen.findByText(text)).toBeTruthy();
     expect(screen.getByText(state)).toBeTruthy();
     if (state !== "Quiet") expect(screen.queryByText(/Nothing new since/)).toBeNull();
@@ -143,7 +157,7 @@ describe("Today", () => {
 
   it("does not present an already seen result as new", async () => {
     mockApi(ON, serve({ ...quiet, notices: [{ id: "old", kind: "watch", summary: "Old result", logical_at: "2026-12-19T10:00:00Z" }] }));
-    renderHome("");
+    renderHome("tab=today");
     const finding = await screen.findByRole("region", { name: "Latest finding" });
     expect(within(finding).getByText(/Nothing new since/)).toBeTruthy();
     expect(within(finding).queryByText(/Old result/)).toBeNull();
@@ -152,7 +166,7 @@ describe("Today", () => {
 
   it("leads with one finding and keeps the rest folded", async () => {
     mockApi(ON, serve({ ...today, as_of: fresh, notices: [...today.notices, { id: "w2", kind: "watch", summary: "Second result", logical_at: NOW }] }));
-    renderHome("");
+    renderHome("tab=today");
     const finding = await screen.findByRole("region", { name: "Latest finding" });
     expect(within(finding).getByText(/Morning report ready/)).toBeTruthy();
     expect(within(finding).queryByText(/Second result|INFY newly qualified/)).toBeNull();
@@ -162,7 +176,7 @@ describe("Today", () => {
   it("reads events and broker notices only when that section is opened", async () => {
     const context = { title: "Market context", as_of: fresh, source: "Synthetic", warnings: [], rows: [{ kind: "event", day: "2026-12-21", label: "High · 21 Dec", value: "Policy decision", url: null }] };
     const f = mockApi(ON, (url) => (url.endsWith("/today") ? reply(quiet) : url.endsWith("/market-context") ? reply(context) : undefined));
-    const user = renderHome("");
+    const user = renderHome("tab=today");
     const section = await screen.findByRole("button", { name: "India events and broker notices" });
     expect(calls(f, "/market-context")).toHaveLength(0);
     await user.click(section);
@@ -176,10 +190,10 @@ describe("Today", () => {
       : url.endsWith("/turn") ? reply({ ...JSON.parse(init.body as string), answer: "ok", created_at: NOW, skill: "news" })
       : undefined,
     );
-    const user = renderHome("");
+    const user = renderHome("tab=today");
     await screen.findByText(/Nothing new since/);
     expect(screen.getAllByRole("textbox")).toHaveLength(1);
-    await user.type(screen.getByRole("textbox", { name: "Ask about NIFTY" }), "Is it broad?{Enter}");
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "Is it broad?{Enter}");
     await waitFor(() => expect(calls(f, "/turn", "POST")).toHaveLength(1));
     expect(body(calls(f, "/turn", "POST")[0])).toMatchObject({ text: "Is it broad?", scope: "NIFTY" });
     expect(nav.push).toHaveBeenCalledWith("/assistant?tab=chat");
@@ -187,7 +201,7 @@ describe("Today", () => {
 
   it("offers a retry when there is nothing to show yet", async () => {
     mockApi(ON, (url) => (url.endsWith("/today") ? reply({}, 500) : undefined));
-    renderHome("");
+    renderHome("tab=today");
     expect((await screen.findByText(/Could not load the overview/)).textContent).toMatch(/500/);
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
   });
@@ -209,7 +223,7 @@ describe("Chat", () => {
     await user.click(await screen.findByRole("button", { name: /^Morning check/ }));
     expect(await screen.findByText("32 of 48 are up.")).toBeTruthy();
 
-    await user.type(screen.getByRole("textbox", { name: /Ask about/ }), "And banks?{Enter}");
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "And banks?{Enter}");
     await waitFor(() => expect(calls(f, "/turn", "POST")).toHaveLength(1));
     expect(body(calls(f, "/turn", "POST")[0])).toMatchObject({ thread_id: "t1", text: "And banks?" });
 
@@ -326,7 +340,7 @@ describe("Save to Screeners", () => {
       url.endsWith("/turn") ? reply({ ...JSON.parse(init.body as string), answer: "Ranked.", created_at: NOW, skill: "news", recipe: value }) : undefined,
     );
     const user = renderHome("tab=chat");
-    await user.type(await screen.findByRole("textbox", { name: /Ask about/ }), "rank{Enter}");
+    await user.type(await screen.findByRole("textbox", { name: "Message" }), "rank{Enter}");
     await screen.findByText("Ranked.");
   }
 

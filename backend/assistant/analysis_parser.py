@@ -68,8 +68,8 @@ INDEX = (
     r"(?! (?:stocks|shares|sector)))"
 )
 UNSUPPORTED = [
-    (rf"\b(?:{INDEX})\b", "Only the NIFTY 50 index is supported"),
-    (rf"\b(?:{INDICATORS})\b", "Only EMA and RSI indicators are supported"),
+    (rf"\b(?:{INDEX})\b", "This constituent screen needs NIFTY 50 membership. For Bank Nifty I can check breadth since the previous close."),
+    (rf"\b(?:{INDICATORS})\b", "This screen supports EMA and RSI. Other indicators need their own verified calculation."),
     (
         r"\b(?:insurance|nbfcs?|realty|real estate|media|defen[cs]e|textiles?|chemicals?|(?:psu|private) banks?)\b",
         "That sector is not supported",
@@ -131,6 +131,10 @@ TREND = (
     rf"\b{TRENDING} (?:(?:the|their|its) )?(?:{LIST} (?:days? |periods? )?)?(?:rsi|emas?)\b"
     rf"|{INDICATOR}(?: (?:that is|which is|is|was|has|been|still|also))* (?:{TRENDING}|up|down|mov(?:ed|ing))\b"
     rf"|{INDICATOR}(?: (?:above|over|below|under) \d+)? and (?:still |also )?(?:rising|falling|declining|dropping)\b(?! faster)"
+)
+# Raised when words are left over. The question may be conversation rather than a screen.
+UNVERIFIED = (
+    "I couldn't verify every condition. Try NIFTY 50 gainers over the last hour or a sector with EMA and RSI."
 )
 TWO_STEPS = (
     "I can’t combine those conditions in one question. Ask in two steps: "
@@ -330,8 +334,10 @@ def parse_question(question: str, previous: dict | None = None) -> dict | None:
         return None
     if not (windows or tech or edit or has(r"\b(?:velocity|movement|hourly)\b")):
         return None
+    if has(r"\b(?:news|headlines)\b"):
+        raise ValueError("I can match a 24-hour headline sample to a screen. Try ‘NIFTY 50 last-hour gainers and related news’.")
     if has(
-        r"\b(?:buy|sell|alert|notify|schedule|every|monitor|news|recommend|predict)\b"
+        r"\b(?:buy|sell|alert|notify|schedule|every|monitor|recommend|predict)\b"
     ):
         raise ValueError(
             "Run a screener first. Set any recurring checks separately in Screeners."
@@ -386,9 +392,7 @@ def parse_question(question: str, previous: dict | None = None) -> dict | None:
         "vs",
         "yesterdays",
     }:
-        raise ValueError(
-            "I couldn't verify every condition. Try NIFTY 50 gainers over the last hour or a sector with EMA and RSI."
-        )
+        raise ValueError(UNVERIFIED)
     if stray:
         raise ValueError("Unclear number; specify minutes, hours, days, EMA or RSI")
     if len(sectors) > 1:

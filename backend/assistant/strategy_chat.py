@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 from backend.assistant import (
     memory_learning,
+    pi,
     preferences,
     store,
     strategy_ai,
@@ -39,6 +40,7 @@ class Confirmation(Selection):
 
 
 class Question(Confirmation):
+    model: str | None = Field(None, pattern=pi.MODEL_ID)
     question: str = Field(min_length=1, max_length=800)
 
 
@@ -293,9 +295,10 @@ async def ask(factory, owner, sid, body):
             turn["suggestions"] = _HINTS.get(turn["intent"], [])
         else:
             async with asyncio.timeout(35):
-                turn = await _reply(
-                    factory, owner, ctx, body.question, rows[-1] if rows else None
-                )
+                with pi.using(body.model):
+                    turn = await _reply(
+                        factory, owner, ctx, body.question, rows[-1] if rows else None
+                    )
         turn.setdefault("as_of", ctx["as_of"].isoformat())
         turn.update(
             id=str(body.message_id),

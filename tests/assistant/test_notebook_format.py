@@ -190,6 +190,7 @@ def test_suggest_lists_gaps(text, words):
 
 def test_suggest_does_not_invent_gaps():
     assert suggest("Give us breadth every morning")["gaps"] == []
+    assert suggest("Summarize NIFTY 50 breadth every morning")["gaps"] == []
     gaps = suggest("Leaders over 30 sessions")["gaps"]
     assert len(gaps) == 1 and "30 sessions" in gaps[0]
 

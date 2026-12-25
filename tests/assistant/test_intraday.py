@@ -520,3 +520,28 @@ def test_lagged_kite_bars_use_an_exact_hour_and_disclose_cutoff(data, monkeypatc
     assert "09:19 to 10:19 IST" in result["summary"]
     assert any("Newer prices were incomplete" in w for w in result["card"]["warnings"])
     assert column(result, "60m %")["A"] == round(60 / 1003 * 100, 2)
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("session", "No Kite session"),
+    ("empty", "returned no bars"),
+    ("error", "history request failed"),
+    ("timeout", "timed out"),
+])
+def test_missing_history_has_a_specific_cause(data, monkeypatch, failure, expected):
+    import asyncio
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from backend.assistant import analysis, minute_history
+
+    data["tokens"] = {s: i for i, s in enumerate(data["prices"], 1)}
+    data["prices"][intraday.INDEX].clear()
+    monkeypatch.setattr(minute_history, "_cache", {})
+    reader = AsyncMock()
+    reader.fetch_raw_records.return_value = []
+    reader.fetch_raw_records.side_effect = {"error": RuntimeError("private"), "timeout": TimeoutError()}.get(failure)
+    monkeypatch.setattr(minute_history, "_reader", lambda _: None if failure == "session" else reader)
+    sample = asyncio.run(analysis.evaluate(nullcontext, dict(analysis="movement", windows=[60]), CLOSE, interactive=True))
+    assert expected in sample["summary"] and "private" not in sample["summary"]
+    assert "Last session checked: 6 Jan 2026 IST" in sample["summary"]

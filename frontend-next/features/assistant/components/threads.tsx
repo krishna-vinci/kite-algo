@@ -82,7 +82,7 @@ export function ChatTab() {
   const shown = threads?.filter((t) => found.includes(t) || renaming?.id === t.id);
 
   return (
-    <div className="grid gap-3 md:grid-cols-[260px_minmax(0,1fr)]">
+    <div className="grid gap-3 md:grid-cols-[220px_minmax(0,1fr)]">
       <section aria-label="Threads" className="flex min-w-0 flex-col gap-2">
         <button type="button" aria-expanded={listOpen} aria-controls="thread-list" onClick={() => setListOpen(!listOpen)} className={cn(chipButton, "self-start md:hidden")}>
           Threads{threads ? ` (${threads.length})` : ""}
@@ -121,7 +121,7 @@ export function ChatTab() {
               const title = t.title || "Untitled";
               const current = t.id === a.threadId;
               return (
-                <li key={t.id} className={cn("flex flex-col gap-1 rounded-md border p-2", current && "bg-secondary")}>
+                <li key={t.id} className={cn("flex flex-col gap-1 rounded-md p-2", current && "bg-secondary")}>
                   {renaming?.id === t.id ? (
                     <form
                       onSubmit={(e) => {
@@ -171,7 +171,7 @@ export function ChatTab() {
           </ul>
         </div>
       </section>
-      <div className="flex h-[72dvh] min-h-[420px] min-w-0 flex-col overflow-hidden rounded-xl border bg-background">
+      <div className="flex h-[calc(100dvh-20.5rem)] min-h-[320px] md:h-[calc(100dvh-14rem)] min-w-0 flex-col overflow-hidden rounded-xl border bg-background">
         <AssistantChat />
       </div>
     </div>

@@ -44,10 +44,34 @@ it("accepts only redacted strategy text and a listed previous intent", async () 
 it("resolves both Pi model types and fails closed without explicit service credentials", async () => {
   vi.stubEnv("KITE_ASSISTANT_SECRET", secret);
   vi.stubEnv("KITE_OPENCODE_GO_KEY", "");
-  expect(await (await post({ kind: "status" })).json()).toEqual({ chat: false, jev: false });
+  expect(await (await post({ kind: "status" })).json()).toEqual({ chat: false, jev: false, models: [], default_model: null });
   expect((await post({ kind: "classify", titles: ["Example"] })).status).toBe(503);
   vi.stubEnv("KITE_OPENCODE_GO_KEY", "synthetic-key-never-sent");
-  expect(await (await post({ kind: "status" })).json()).toEqual({ chat: true, jev: true });
+  const status = await (await post({ kind: "status" })).json();
+  expect(status).toMatchObject({ chat: true, jev: true, default_model: "deepseek-v4.1-flash" });
+  expect(status.models).toContain("deepseek-v4.1-flash");
+  expect(status.models).not.toContain("jev-1.14");
+});
+
+it("accepts a configured model on any request and refuses others without replacing them", async () => {
+  vi.stubEnv("KITE_ASSISTANT_SECRET", secret);
+  vi.stubEnv("KITE_OPENCODE_GO_KEY", "");
+  const plan = { kind: "plan_research", topics: ["breadth"] };
+  // Valid input reaches the model step, which has no key here.
+  for (const model of ["deepseek-v4.1-flash", null]) expect((await post({ ...plan, model })).status).toBe(503);
+  for (const model of ["jev-1.14", "missing", "", 5]) expect((await post({ ...plan, model })).status).toBe(400);
+  expect((await post({ kind: "classify", titles: ["Example"], model: "missing" })).status).toBe(503);
+});
+
+it("gives only conversations the larger size limit", async () => {
+  vi.stubEnv("KITE_ASSISTANT_SECRET", secret);
+  vi.stubEnv("KITE_OPENCODE_GO_KEY", "");
+  const turn = { user: "Hi", assistant: "x".repeat(2000) };
+  const talk = { kind: "converse", text: "Hi", scope: "NIFTY", history: Array(5).fill(turn) };
+  expect((await post(talk)).status).toBe(503);
+  expect((await post({ ...talk, agent: "orders" })).status).toBe(400);
+  expect((await post({ ...talk, history: Array(6).fill({ ...turn, assistant: "x".repeat(3000) }) })).status).toBe(413);
+  expect((await post({ kind: "interpret", session: "a".repeat(32), text: "x".repeat(9000) })).status).toBe(413);
 });
 
 it("validates the explanation envelope before sending anything to Pi", async () => {
@@ -92,16 +116,16 @@ it("accepts only a bounded notebook instruction and nothing else", async () => {
   ]) expect((await post(bad)).status).toBe(400);
 });
 
-it("keeps configuration checks available while both inference slots are occupied", async () => {
+it("keeps configuration checks available while all inference slots are occupied", async () => {
   vi.stubEnv("KITE_ASSISTANT_SECRET", secret);
   const pi = await import("@/lib/server/assistant/pi");
   let finish!: () => void;
   const held = new Promise<void>(resolve => { finish = resolve; });
   const spy = vi.spyOn(pi, "interpret").mockImplementation(() => held.then(() => ({})));
   const input = { kind: "interpret", text: "breadth", session: "a".repeat(32) };
-  const pending = [post(input), post(input)];
+  const pending = Array.from({ length: 4 }, () => post(input));
   try {
-    await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(4));
     expect((await post({ kind: "status" })).status).toBe(200);
     expect((await post(input)).status).toBe(429);
   } finally {

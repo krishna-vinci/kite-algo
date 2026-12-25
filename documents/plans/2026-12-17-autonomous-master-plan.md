@@ -2571,3 +2571,41 @@ A waiting tick could write a position listed before a sale back over the settled
 The Practice unit area passed 51 tests and PostgreSQL option exits passed five. The paper execution suite passed 45 and failed one. The MCX gold roll raised ROLL_PLAN_QUANTITY_MISMATCH at execution.py line 2629 on both the prior commit and this change. Leave the roll unqualified. A read-only comparison found three old Practice option positions and one delivery quantity differing from net fills. Their histories need separate review. No historical edits.
 
 Krishna approved a single restart for the P&L read change and this separate Practice fix after checks, with no push. The deployment waits for the scheduled broker session refresh. No live execution, schedule or schema changes.
+
+### 5.106 Broker session blocks second switch · 25 December 2026 IST
+
+The combined candidate `845b1ae27378` includes `efa0865` and `08bb2f4`. All 29 read-only setup summaries and trade fields matched. Median batch time fell from 1,083 to 604 ms over three samples per version. At 08:14, the API and web were still on `5dbf61639fc0`, all nine services unchanged. No push or change to grants, schedules, protection or historical rows. Stack usage was 1,358 MiB.
+
+The existing token failed the read-only broker check. The 08:00 scheduler had logged 28 HTTP 403 responses after redirects marked successful by 08:14. The final page status check precedes request token extraction in `backend/broker_api/session/kite_auth.py`. A synthetic redirect reproduced this error. No real token content was inspected. Resolve login and verify the same account, open positions, orders and protection before a new switch. See `_local/launch-2512/receipt.md`.
+
+### 5.107 Conversational assistant and specialist tools · 25 December 2026 IST
+
+**Local implementation.** Three Claude Opus 5.6 High sessions via Pi covered Python orchestration, the Pi adapter and the chat UI. One conversation can use up to three of the five public specialists, with source checks and a combined answer. Exact checks and local strategy, portfolio, journal and automation controls retain their own permissions. Chat and Settings share the model preference in this browser. DeepSeek 4.1 Flash remains the default and Jev separately labels headlines.
+
+**Verification.** 1,000 assistant and disposable PostgreSQL tests and 443 frontend tests passed. TypeScript, lint and a separate Next.js build passed. Mobile Chrome confirmed real DeepSeek replies and follow-up memory with a fictional company. A market and news question combined two synthetic sources and identified the dated snapshot. Desktop Chrome retained a changed selection across reload. Evidence is in local file `_local/chat-2512/receipt.md`.
+
+**Still open.** Catalog presence does not establish entitlement for every model. Private specialists link to local views. General chat has no private record access or trading tools. This work is uncommitted and has not been deployed. The broker login and pending production switch in §5.106 are unchanged.
+
+### 5.108 Inline specialists and Newsy coverage · 25 December 2026 IST
+
+**Local app.** Supersedes the link-only behavior in §5.107. Strategy, Journal, Portfolio and Automation now answer inside chat using existing permissions. A follow-up can reuse an explicit selection. Private results stay out of general chat history. Schedule drafts still require confirmation. Portfolio checks live exposure, while Journal covers recorded trades.
+
+**Newsy.** Verified articles from all 17 active Markets & Economy feeds, including three direct Bloomberg feeds. Paused three empty redirect aliases. Holdings and index checks now prefer that category in local code.
+
+**Checks.** 1,059 backend and 460 frontend tests passed. Isolated mobile and desktop Chromium exercised all four with synthetic records and the provider unavailable. Reload did not replay private reads. See `_local/chat-2512/specialists.md`. No app deployment, commit, broker login or live changes.
+
+### 5.109 Assistant question and tool audit · 25 December 2026 IST
+
+[Tool inventory, evidence and proposed fixes](../research/2026-12-25-assistant-tool-audit.md). 565 focused tests passed. A separate 27-question routing audit and controlled synthetic answers exposed three scope substitutions, a mixed screener/news rejection and indistinguishable Kite failure causes. Interactive NIFTY 50 minute gaps have a read-through path. General history queries do not. Findings are open. No app code or deployment changes.
+
+### 5.110 Native Pi tools and shared history · 25 December 2026 IST
+
+[Local implementation and 81-entry MCP review](../research/2026-12-25-assistant-native-tools.md). Ten public tools, at most three reads across two batches, shared app/MCP candles and returns, and filtered screen → news. Reproduced scope substitutions now return limitations. Missing history reports its cause where known. No new service or worker permissions.
+
+1,060 assistant tests passed and one disposable PostgreSQL test was skipped. 106 frontend tests passed, including the installed Pi SDK with mocked streaming transport. Repeated 27 routing checks and six synthetic failure cases. No real provider or broker requests, deployment, commit or push. Remaining limits include dated breadth, historical weights, two-strike options, provider behavior and scheduled candle coverage.
+
+### 5.111 Real DeepSeek, saved Kite history and notebook verification · 25 December 2026 IST
+
+[Verification details](../research/2026-12-25-assistant-native-tools.md#live-model-check--25-december-2026). Fixed named dates, saved daily fallback, historical cutoffs and notebook wording. Two daily answers matched independent calculations. The two intraday prompts reported missing bars without inventing results. Real DeepSeek chose the requested return windows and the after-close notebook template. 1,094 backend and 463 frontend tests passed, plus the isolated provider-backed Notes test.
+
+Fresh Kite history and the account preflight both returned TokenException. Production remains on 5dbf61639fc0 pending reconnection, fresh history checks and the §5.106 release checks. Calendar version 5 missed the November 8 special session. No production data edits or trading changes. Local evidence in `_local/verify-2512/receipt.md`.
