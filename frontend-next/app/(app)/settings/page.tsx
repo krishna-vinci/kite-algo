@@ -1,5 +1,6 @@
 "use client";
 
+import { AdminPasswordPanel } from "@/components/settings/admin-password-panel";
 import { AlgoWorkerAccessPanel } from "@/components/settings/algo-worker-access-panel";
 import { IndexBaselinesPanel } from "@/components/settings/index-baselines-panel";
 import { KiteConnectionPanel } from "@/components/settings/kite-connection-panel";
@@ -22,6 +23,7 @@ export default function SettingsPage() {
         tabs={[
           { value: "live-trading", label: "Real money", content: <LiveTradingPanel /> },
           { value: "connection", label: "Login", content: <KiteConnectionPanel /> },
+          { value: "password", label: "Password", content: <AdminPasswordPanel /> },
           { value: "options-data", label: "Options data", content: <OptionsDataPanel /> },
           { value: "reference-data", label: "Index lists", content: <IndexBaselinesPanel /> },
           { value: "worker-access", label: "Outside programs", content: <AlgoWorkerAccessPanel /> },

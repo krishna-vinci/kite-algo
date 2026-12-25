@@ -1,6 +1,14 @@
 import pytest
 
-from backend.app import auth
+from backend.app import admin_credentials, auth
+
+
+@pytest.fixture(autouse=True)
+def _no_database_password(monkeypatch):
+    admin_credentials.reset_cache()
+    monkeypatch.setattr(admin_credentials, "read", lambda: admin_credentials.Credential())
+    yield
+    admin_credentials.reset_cache()
 
 
 def _set_auth_env(monkeypatch, **env):

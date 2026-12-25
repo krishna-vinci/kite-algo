@@ -10,17 +10,27 @@ from typing import Optional
 import jwt
 from fastapi import HTTPException, Request, Response
 
+from backend.app import admin_credentials
+
 
 logger = logging.getLogger(__name__)
 
 ACCESS_COOKIE_NAME = "app_access_token"
 REFRESH_COOKIE_NAME = "app_refresh_token"
+MIN_PASSWORD_LENGTH = 12
+MAX_PASSWORD_LENGTH = 1024
+LOGIN_UNAVAILABLE = "Login is unavailable. Try again shortly."
+
+
+class AdminSetupRequired(RuntimeError):
+    pass
 
 
 @dataclass
 class AppUser:
     username: str
     role: str = "admin"
+    credential_version: int = 0
 
 
 def _allow_insecure_dev_auth_defaults() -> bool:
@@ -110,31 +120,61 @@ def _verify_password_hash(password: str, encoded_hash: str) -> bool:
         return False
 
 
-def verify_app_credentials(username: str, password: str) -> bool:
-    expected_username = get_configured_app_username()
+def legacy_credential_configured() -> bool:
+    return any(
+        os.getenv(name)
+        for name in (
+            "APP_ADMIN_PASSWORD",
+            "APP_ADMIN_PASSWORD_HASH",
+            "APP_ADMIN_PASSWORD_HASH_B64",
+            "APP_ADMIN_PASSWORD_HASH_FILE",
+        )
+    )
+
+
+def _same_text(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8", "surrogatepass"), right.encode("utf-8", "surrogatepass"))
+
+
+def _verify_legacy_password(password: str) -> bool:
     expected_password_hash = _get_password_hash_from_env()
     expected_password = os.getenv("APP_ADMIN_PASSWORD")
-    if not hmac.compare_digest(username, expected_username):
-        return False
     if expected_password_hash:
         return _verify_password_hash(password, expected_password_hash)
     if expected_password:
-        return hmac.compare_digest(password, expected_password)
+        return _same_text(password, expected_password)
     if _allow_insecure_dev_auth_defaults():
         logger.warning(
             "APP admin credentials are not configured; allowing development fallback password because APP_ENV=development and APP_ALLOW_INSECURE_DEV_AUTH=true"
         )
-        return hmac.compare_digest(password, "admin123")
-    raise RuntimeError(
-        "APP_ADMIN_PASSWORD or APP_ADMIN_PASSWORD_HASH* is required unless APP_ENV=development and APP_ALLOW_INSECURE_DEV_AUTH=true"
-    )
+        return _same_text(password, "admin123")
+    error = RuntimeError if legacy_credential_configured() else AdminSetupRequired
+    raise error("No usable admin credential: finish admin setup, or fix APP_ADMIN_PASSWORD / APP_ADMIN_PASSWORD_HASH*")
 
 
-def _encode_token(subject: str, role: str, token_type: str, expires_delta: timedelta) -> str:
+def authenticate_admin(username: str, password: str) -> Optional[int]:
+    """Return the credential version for a correct login, else None.
+
+    A database password, once set, is the only one accepted.
+    """
+    if not _same_text(username, get_configured_app_username()):
+        return None
+    credential = admin_credentials.fresh()
+    if credential.password_hash:
+        return credential.version if _verify_password_hash(password, credential.password_hash) else None
+    return 0 if _verify_legacy_password(password) else None
+
+
+def verify_app_credentials(username: str, password: str) -> bool:
+    return authenticate_admin(username, password) is not None
+
+
+def _encode_token(user: AppUser, token_type: str, expires_delta: timedelta) -> str:
     now = datetime.now(timezone.utc)
     payload = {
-        "sub": subject,
-        "role": role,
+        "sub": user.username,
+        "role": user.role,
+        "cv": user.credential_version,
         "type": token_type,
         "iat": int(now.timestamp()),
         "exp": int((now + expires_delta).timestamp()),
@@ -143,11 +183,11 @@ def _encode_token(subject: str, role: str, token_type: str, expires_delta: timed
 
 
 def create_access_token(user: AppUser) -> str:
-    return _encode_token(user.username, user.role, "access", timedelta(minutes=_access_ttl_minutes()))
+    return _encode_token(user, "access", timedelta(minutes=_access_ttl_minutes()))
 
 
 def create_refresh_token(user: AppUser) -> str:
-    return _encode_token(user.username, user.role, "refresh", timedelta(days=_refresh_ttl_days()))
+    return _encode_token(user, "refresh", timedelta(days=_refresh_ttl_days()))
 
 
 def _decode_token(token: str, expected_type: str) -> AppUser:
@@ -164,7 +204,19 @@ def _decode_token(token: str, expected_type: str) -> AppUser:
     subject = payload.get("sub")
     if not subject:
         raise HTTPException(status_code=401, detail="Token subject missing")
-    return AppUser(username=str(subject), role=str(payload.get("role") or "admin"))
+    version = payload.get("cv", 0)
+    try:
+        # Refresh mints new cookies, so it never trusts the cache. A cookie newer
+        # than the cache means another process changed the password.
+        current = None if expected_type == "refresh" else admin_credentials.session_version()
+        if current is None or version > current:
+            credential = admin_credentials.fresh()
+            current = credential.version
+    except admin_credentials.CredentialUnavailable:
+        raise HTTPException(status_code=503, detail=LOGIN_UNAVAILABLE)
+    if version != current:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return AppUser(username=str(subject), role=str(payload.get("role") or "admin"), credential_version=version)
 
 
 def get_optional_app_user(request: Request) -> Optional[AppUser]:
@@ -230,5 +282,7 @@ def auth_exempt_path(path: str) -> bool:
         "/api/auth/login",
         "/api/auth/refresh",
         "/api/auth/session-status",
+        "/api/auth/setup-status",
+        "/api/auth/setup",
         "/api/health/ready",
     }

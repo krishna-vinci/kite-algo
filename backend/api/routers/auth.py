@@ -1,20 +1,30 @@
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from backend.app import admin_credentials
 from backend.app.auth import (
+    LOGIN_UNAVAILABLE,
+    MAX_PASSWORD_LENGTH,
+    MIN_PASSWORD_LENGTH,
+    AdminSetupRequired,
     AppUser,
+    _allow_insecure_dev_auth_defaults,
+    authenticate_admin,
     clear_auth_cookies,
     get_configured_app_username,
     get_optional_app_user,
     get_refresh_user,
+    hash_password,
     issue_auth_cookies,
+    legacy_credential_configured,
     require_app_user,
-    verify_app_credentials,
 )
+from backend.app.config import get_allowed_cors_origins
 from backend.broker_api import broker_api
 from backend.broker_api.session.kite_session import KiteSession
 from backend.app.database import get_db
@@ -121,20 +131,118 @@ class PaperStrategyRiskUpdateRequest(BaseModel):
     index_upper_boundary: float | None = None
 
 
-@router.post("/auth/login", tags=["Authentication"])
-def app_login(payload: AppLoginRequest, request: Request, response: Response):
-    if not verify_app_credentials(payload.username, payload.password):
-        raise HTTPException(status_code=401, detail="Invalid username or password")
-    user = AppUser(username=payload.username, role="admin")
+def _signed_in(request: Request, response: Response, user: AppUser) -> dict:
     issue_auth_cookies(response, request, user)
     return {"user": {"username": user.username, "role": user.role}}
+
+
+def _require_same_origin(request: Request) -> None:
+    origin = request.headers.get("origin") or ""
+    if origin in get_allowed_cors_origins():
+        return
+    netloc = urlsplit(origin).netloc.lower()
+    # A proxy may rewrite Host and keep the public one in X-Forwarded-Host.
+    # A cross-site page cannot set either.
+    for name in ("x-forwarded-host", "host"):
+        if netloc and netloc == (request.headers.get(name) or "").split(",")[0].strip().lower():
+            return
+    raise HTTPException(status_code=403, detail="This request did not come from the app's own page.")
+
+
+def _new_password(value: Any) -> str:
+    # Checked by hand: framework validation errors echo submitted values.
+    if isinstance(value, str) and MIN_PASSWORD_LENGTH <= len(value) <= MAX_PASSWORD_LENGTH:
+        try:
+            value.encode("utf-8")
+            return value
+        except UnicodeEncodeError:
+            pass
+    raise HTTPException(
+        status_code=400,
+        detail=f"Use a password of {MIN_PASSWORD_LENGTH} to {MAX_PASSWORD_LENGTH} characters.",
+    )
+
+
+def _unavailable() -> HTTPException:
+    return HTTPException(status_code=503, detail=LOGIN_UNAVAILABLE)
+
+
+@router.post("/auth/login", tags=["Authentication"])
+def app_login(payload: AppLoginRequest, request: Request, response: Response):
+    try:
+        version = authenticate_admin(payload.username, payload.password)
+    except admin_credentials.CredentialUnavailable:
+        raise _unavailable()
+    except AdminSetupRequired:
+        raise HTTPException(status_code=409, detail="Set up the admin password first.")
+    if version is None:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return _signed_in(request, response, AppUser(payload.username, credential_version=version))
+
+
+@router.get("/auth/setup-status", tags=["Authentication"])
+def app_setup_status():
+    if legacy_credential_configured() or _allow_insecure_dev_auth_defaults():
+        return {"setup_required": False}
+    try:
+        credential = admin_credentials.fresh()
+    except admin_credentials.CredentialUnavailable:
+        raise _unavailable()
+    if credential.password_hash:
+        return {"setup_required": False}
+    return {"setup_required": True, "username": get_configured_app_username()}
+
+
+@router.post("/auth/setup", tags=["Authentication"])
+def app_setup(request: Request, response: Response, payload: dict[str, Any] = Body(...)):
+    _require_same_origin(request)
+    if legacy_credential_configured():
+        raise HTTPException(status_code=409, detail="An admin password is already configured.")
+    password = _new_password(payload.get("password"))
+    code = str(payload.get("code") or "").strip()
+    refused = HTTPException(status_code=403, detail="That setup code is wrong, used or expired.")
+    try:
+        # Checked before hashing so strangers cannot make the server do that work.
+        if not admin_credentials.setup_code_is_valid(code):
+            raise refused
+        version = admin_credentials.consume_setup_code(code, hash_password(password))
+    except admin_credentials.CredentialUnavailable:
+        raise _unavailable()
+    if version is None:
+        raise refused
+    admin_credentials.remember(version)
+    return _signed_in(request, response, AppUser(get_configured_app_username(), credential_version=version))
+
+
+@router.post("/auth/password", tags=["Authentication"])
+def app_change_password(request: Request, response: Response, payload: dict[str, Any] = Body(...)):
+    user = require_app_user(request)
+    _require_same_origin(request)
+    current = str(payload.get("current_password") or "")
+    password = _new_password(payload.get("new_password"))
+    try:
+        version = authenticate_admin(get_configured_app_username(), current)
+        # 400, not 401: the browser treats 401 as an ended session.
+        if version is None:
+            raise HTTPException(status_code=400, detail="Current password is not right.")
+        if version != user.credential_version:
+            raise HTTPException(status_code=401, detail="App authentication required")
+        if password == current:
+            raise HTTPException(status_code=400, detail="Choose a password different from the current one.")
+        new_version = admin_credentials.replace_password(hash_password(password), version)
+    except admin_credentials.CredentialUnavailable:
+        raise _unavailable()
+    except AdminSetupRequired:
+        raise HTTPException(status_code=409, detail="Set up the admin password first.")
+    if new_version is None:
+        raise HTTPException(status_code=409, detail="The password was just changed elsewhere. Log in again.")
+    admin_credentials.remember(new_version)
+    return _signed_in(request, response, AppUser(user.username, user.role, new_version))
 
 
 @router.post("/auth/refresh", tags=["Authentication"])
 def app_refresh(request: Request, response: Response):
-    user = get_refresh_user(request)
-    issue_auth_cookies(response, request, user)
-    return {"user": {"username": user.username, "role": user.role}}
+    return _signed_in(request, response, get_refresh_user(request))
 
 
 @router.post("/auth/logout", tags=["Authentication"])

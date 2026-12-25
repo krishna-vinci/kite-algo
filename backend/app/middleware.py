@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.app.auth import auth_exempt_path, get_optional_app_user
+from backend.app import admin_credentials
+from backend.app.auth import ACCESS_COOKIE_NAME, LOGIN_UNAVAILABLE, auth_exempt_path, get_optional_app_user
 from backend.app.config import get_allowed_cors_origins
 from backend.broker_api.session.kite_auth import CALLBACK_PATH
 
@@ -23,8 +25,14 @@ async def _auth_middleware(request: Request, call_next):
     if request.method == "OPTIONS" or not path.startswith("/api") or auth_exempt_path(path):
         return await call_next(request)
 
-    user = get_optional_app_user(request)
+    # The credential version is cached; only a stale cache costs a query, off the loop.
+    if admin_credentials.is_fresh() or not request.cookies.get(ACCESS_COOKIE_NAME):
+        user = get_optional_app_user(request)
+    else:
+        user = await run_in_threadpool(get_optional_app_user, request)
     if user is None:
+        if request.cookies.get(ACCESS_COOKIE_NAME) and admin_credentials.unavailable():
+            return JSONResponse(status_code=503, content={"detail": LOGIN_UNAVAILABLE})
         return JSONResponse(status_code=401, content={"detail": "App authentication required"})
 
     request.state.app_user = user

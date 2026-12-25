@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from backend.api.config.openapi import OPENAPI_TAGS
+from backend.app.auth import legacy_credential_configured
 from backend.app.bootstrap import combined_lifespan
 from backend.app.database import SessionLocal
 from backend.app.middleware import setup_middleware
@@ -38,16 +39,9 @@ def _validate_auth_config_at_startup() -> None:
             "APP_JWT_SECRET is required unless APP_ENV=development and APP_ALLOW_INSECURE_DEV_AUTH=true"
         )
 
-    has_admin = bool(
-        os.getenv("APP_ADMIN_PASSWORD")
-        or os.getenv("APP_ADMIN_PASSWORD_HASH")
-        or os.getenv("APP_ADMIN_PASSWORD_HASH_B64")
-        or os.getenv("APP_ADMIN_PASSWORD_HASH_FILE")
-    )
-    if not has_admin and not is_dev:
-        raise RuntimeError(
-            "APP_ADMIN_PASSWORD or APP_ADMIN_PASSWORD_HASH* is required unless APP_ENV=development and APP_ALLOW_INSECURE_DEV_AUTH=true"
-        )
+    # No admin password is required here: new installations set it in the browser
+    # with a code from `python -m backend.app.admin_setup`.
+    has_admin = legacy_credential_configured()
 
     if is_dev:
         if not jwt_secret:
