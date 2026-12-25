@@ -195,8 +195,8 @@ def paper_env():
     The ORDER repository is the REAL PostgreSQL one, so every fill lands in the
     durable ``paper_orders``/``paper_trades`` tables the G1 paper fold reads.
     """
-    with patch("backend.paper_runtime.service.publish_event", autospec=True):
-        yield
+    with patch("backend.paper_runtime.service.publish_event", autospec=True) as publish:
+        yield publish
 
 
 def _paper_service(sf, *, catalog=None, price=PRICE, starting_balance="100000"):
@@ -412,6 +412,40 @@ def trail(sf, plan_id, *, step_no=None):
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def test_waiting_tick_cannot_undo_a_partial_or_full_close(disposable_db, paper_env):
+    paper = _paper_service(disposable_db)
+    repo = paper.repository
+    tick = {"instrument_token": TOKEN, "last_price": PRICE + 1}
+
+    def position():
+        return repo.get_position(ACCOUNT, TOKEN, "MIS")
+
+    def fill(side, quantity):
+        result = run(paper.place_order(
+            account_scope=ACCOUNT, attribution={},
+            order_payload={"exchange": "NSE", "tradingsymbol": "RELIANCE", "product": "MIS",
+                           "transaction_type": side, "quantity": quantity, "order_type": "MARKET", "variety": "regular"},
+        ))
+        assert result["status"] == "filled"
+
+    fill("BUY", 2)
+    for remaining in (1, 0):
+        # The tick listed the old position just before a fill took the account lock.
+        listed = position()
+        fill("SELL", 1)
+        settled = position()
+        assert settled.net_quantity == remaining
+        paper_env.reset_mock()
+        with patch.object(repo, "list_open_positions_for_instrument", return_value=[listed]):
+            run(paper.process_tick(tick))
+            paper_env.assert_not_called()
+        assert position() == settled
+
+    fill("SELL", 2)
+    run(paper.process_tick(tick))
+    assert position().unrealized_pnl == Decimal("-2")
 
 
 # ---------------------------------------------------------------------------

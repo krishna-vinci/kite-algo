@@ -826,6 +826,7 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
   - Slippage is 0.
   - Lot multiples and funds are enforced.
   - Partial fills are opt-in: `PAPER_PARTIAL_FILL_RATIO` defaults to 1.0, a full fill.
+  - A Practice tick [marks the open position](../backend/paper_runtime/repository.py) only if its timestamp still matches the listed row. It updates the price, unrealized P&L and timestamp. A fill that changed the row takes precedence, and a skipped tick publishes no position event.
 - **Practice fees are estimates.** Equity option previews and fills use the [Zerodha domestic rates](https://zerodha.com/charges/)
   for NFO and BFO in [the calculator](../backend/paper_runtime/charges.py). Brokerage is ₹20 on the first fill of an order.
   Each fill uses its own premium for exchange fees, SEBI charges, GST, sale STT and purchase stamp duty, rounded

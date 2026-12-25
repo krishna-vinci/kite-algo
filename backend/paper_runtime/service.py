@@ -1421,14 +1421,9 @@ class PaperTradingService:
         last_price = Decimal(str(tick.get("last_price") or 0))
         if last_price <= 0:
             return
-        average_price = Decimal(position.average_price)
-        unrealized = Decimal("0")
-        if int(position.net_quantity) > 0:
-            unrealized = (last_price - average_price) * Decimal(int(position.net_quantity))
-        elif int(position.net_quantity) < 0:
-            unrealized = (average_price - last_price) * Decimal(abs(int(position.net_quantity)))
-        updated = position.model_copy(update={"unrealized_pnl": unrealized, "updated_at": _utcnow(), "metadata": {**position.metadata, "last_price": str(last_price)}})
-        updated = await asyncio.to_thread(self.repository.upsert_position, updated)
+        updated = await asyncio.to_thread(self.repository.mark_position, position, last_price, _utcnow())
+        if updated is None:
+            return
         await publish_event("paper.positions.events", paper_position_event_payload(event_type="mark_to_market", position=updated))
 
     def _place_order_locked_uow(

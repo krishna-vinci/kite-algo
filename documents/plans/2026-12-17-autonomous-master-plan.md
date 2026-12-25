@@ -2563,3 +2563,11 @@ A separate latest-mark read optimization keeps every stage carrying an order ID 
 Through 05:39 IST, 295 one-minute checks found no service restart, change of authority, schedule or protection policy. NIFTY 50 and NIFTY 500 incremental fundamentals completed with zero failures. During the scheduled backup at 02:30, PostgreSQL's reported usage rose by 412 MiB. Active file cache rose by 411 MiB while anonymous memory stayed near 38 MiB. The whole stack exceeded 1 GiB. No database cap or tuning change.
 
 Krishna approved a separate API release of the read projection after checks. The Journal suite passed 175 cases, the portfolio integration passed, and 36 since-entry and eight notebook cases passed. No schema change, correction of old data or trading change. Keep the market-hour comparison open.
+
+### 5.105 Practice price updates during fills · 25 December 2026 IST
+
+A waiting tick could write a position listed before a sale back over the settled position. Both a partial sale and a full exit reproduced the error. The Practice repository now updates only price, unrealized P&L and timestamp for an open row that still matches the listed timestamp. It skips changed rows without publishing. No new query per tick. The PostgreSQL regression and 60 concurrent update trials preserved every fill. The two deterministic in-memory replays also passed.
+
+The Practice unit area passed 51 tests and PostgreSQL option exits passed five. The paper execution suite passed 45 and failed one. The MCX gold roll raised ROLL_PLAN_QUANTITY_MISMATCH at execution.py line 2629 on both the prior commit and this change. Leave the roll unqualified. A read-only comparison found three old Practice option positions and one delivery quantity differing from net fills. Their histories need separate review. No historical edits.
+
+Krishna approved a single restart for the P&L read change and this separate Practice fix after checks, with no push. The deployment waits for the scheduled broker session refresh. No live execution, schedule or schema changes.

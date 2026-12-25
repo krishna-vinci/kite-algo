@@ -48,6 +48,16 @@ class FakePaperRepository:
         self.positions[(position.account_scope, position.instrument_token, position.product)] = position
         return position
 
+    def mark_position(self, snapshot, price, marked_at):
+        current = self.get_position(snapshot.account_scope, snapshot.instrument_token, snapshot.product)
+        if not current or not current.net_quantity or current.updated_at != snapshot.updated_at:
+            return None
+        return self.upsert_position(current.model_copy(update={
+            "unrealized_pnl": (price - current.average_price) * current.net_quantity,
+            "metadata": {**current.metadata, "last_price": str(price)},
+            "updated_at": marked_at,
+        }))
+
     def insert_trade(self, trade):
         self.trades[(trade.account_scope, trade.trade_id)] = trade
         return trade

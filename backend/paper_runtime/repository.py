@@ -356,6 +356,34 @@ class SqlAlchemyPaperRepository:
         finally:
             db.close()
 
+    def mark_position(self, snapshot: PaperPosition, price: Decimal, marked_at: datetime) -> Optional[PaperPosition]:
+        """A fill may have changed the listed position while the tick waited for the account lock."""
+        with self.unit_of_work() as unit:
+            row = unit.db.execute(
+                text(
+                    """
+                    UPDATE public.paper_positions
+                    SET unrealized_pnl = (:price - average_price) * net_quantity,
+                        updated_at = :marked_at,
+                        metadata_json = COALESCE(metadata_json::jsonb, '{}')
+                            || jsonb_build_object('last_price', CAST(:price_text AS text))
+                    WHERE account_scope = :account_scope AND instrument_token = :token AND product = :product
+                      AND net_quantity <> 0 AND updated_at = :listed_at
+                    RETURNING *
+                    """
+                ),
+                {
+                    "account_scope": snapshot.account_scope,
+                    "token": snapshot.instrument_token,
+                    "product": snapshot.product,
+                    "listed_at": snapshot.updated_at,
+                    "price": price,
+                    "price_text": str(price),
+                    "marked_at": marked_at,
+                },
+            ).fetchone()
+            return self._position_from_row(row) if row else None
+
     def get_position(self, account_scope: str, instrument_token: int, product: str) -> Optional[PaperPosition]:
         db = self.session_factory()
         try:
