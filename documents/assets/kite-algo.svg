@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 404" width="1040" height="404" role="img" aria-labelledby="title desc">
+  <title id="title">One hour on Kite Algo</title>
+  <desc id="desc">Illustrative NIFTY 50 breadth and a separate price alert for INFY. Thirty-four stocks advanced, two were flat and fourteen declined.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="0.5">
+      <stop stop-color="#0a1726"/><stop offset="1" stop-color="#102831"/>
+    </linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#6fe0d1" opacity=".12"/>
+    </pattern>
+    <style>
+      text{font-family:Inter,Arial,sans-serif;fill:#f5fafc;font-weight:500}
+      .small{font-size:17px;fill:#b3c6d5}
+      .tag{font-size:15px;letter-spacing:1.6px;font-weight:650}
+      .pos{fill:#52ebc0}
+      .neg{fill:#ff8985}
+      .hair{stroke:#acccdc;stroke-opacity:.2}
+      .up{fill:#52ebc0;stroke:#52ebc0}
+      .down{fill:#ff8985;stroke:#ff8985}
+    </style>
+  </defs>
+  <rect width="1040" height="404" rx="22" fill="url(#bg)"/>
+  <path d="M650 0H1018Q1040 0 1040 22V350Z" fill="url(#dots)"/>
+  <g transform="translate(38 24)">
+    <path d="M0 14L40 0 25 40 18 22Z" fill="#55e7c2"/>
+    <path d="M0 14L40 0 18 22Z" fill="#b8fff0"/>
+    <path d="M18 22L40 0 12 29 7 38 9 27Z" fill="#25bfb8"/>
+  </g>
+  <text x="92" y="55" font-size="29" letter-spacing="-.8" style="font-weight:700">Kite Algo</text>
+  <text class="tag" x="1000" y="52" text-anchor="end" style="fill:#aec5d1">SAMPLE SESSION  /  14:30 – 15:30 IST</text>
+  <path d="M38 85H1002 M492 117V369" class="hair"/>
+  <g transform="translate(40 0)">
+    <text y="132" class="tag pos">NIFTY 50    /    BREADTH</text>
+    <text y="185" font-size="32" letter-spacing="-.9" style="font-weight:600">How many stocks rose</text>
+    <text y="224" font-size="32" letter-spacing="-.9" style="font-weight:600">in the last hour?</text>
+    <text y="300" font-size="69" class="pos" style="font-weight:650;letter-spacing:-3px">34</text>
+    <text x="96" y="299" font-size="31" style="fill:#aec5d1">of 50</text>
+    <rect y="322" width="274" height="10" rx="3" class="pos"/>
+    <rect x="279" y="322" width="16" height="10" rx="2" fill="#a3bac8"/>
+    <rect x="300" y="322" width="112" height="10" rx="3" class="neg"/>
+    <text y="364" class="small pos">34 advanced</text>
+    <text x="168" y="364" class="small">2 flat</text>
+    <text x="312" y="364" class="small neg">14 declined</text>
+  </g>
+  <g transform="translate(532 0)">
+    <text class="tag" y="132">INFY   /   NSE</text>
+    <text y="132" x="468" class="small" text-anchor="end">5 min candles</text>
+    <path d="M0 164H468 M0 241H468 M0 280H468 M15 150V301 M113 150V301 M211 150V301 M309 150V301 M407 150V301" stroke="#bddaea" stroke-opacity=".1" fill="none"/>
+    <path d="M0 202H383" stroke="#ffce80" stroke-width="1.8" stroke-dasharray="6 5"/>
+    <text x="468" y="209" text-anchor="end" font-size="20" style="fill:#ffda9a">₹1,600</text>
+    <g stroke-width="2">
+      <g class="up"><path d="M15 252V300M79 246V295M111 225V274M175 229V282M207 218V266M271 210V251M303 171V236M367 152V196"/>
+        <rect x="7" y="261" width="16" height="23" rx="1"/><rect x="71" y="258" width="16" height="19" rx="1"/>
+        <rect x="103" y="236" width="16" height="22" rx="1"/><rect x="167" y="246" width="16" height="17" rx="1"/>
+        <rect x="199" y="230" width="16" height="16" rx="1"/><rect x="263" y="222" width="16" height="19" rx="1"/>
+        <rect x="295" y="182" width="16" height="40" rx="1"/><rect x="359" y="159" width="16" height="31" rx="1"/>
+      </g>
+      <g class="down"><path d="M47 245V287M143 223V276M239 212V257M335 166V199"/>
+        <rect x="39" y="261" width="16" height="16" rx="1"/><rect x="135" y="236" width="16" height="27" rx="1"/>
+        <rect x="231" y="230" width="16" height="11" rx="1"/><rect x="327" y="182" width="16" height="8" rx="1"/>
+      </g>
+    </g>
+    <circle cx="303" cy="202" r="16" fill="#ffce80" opacity=".2"/>
+    <circle cx="303" cy="202" r="6.5" fill="#ffce80" stroke="#172638" stroke-width="3"/>
+    <rect y="323" width="468" height="51" rx="10" fill="#ffda9a" fill-opacity=".08" stroke="#ffda9a" stroke-opacity=".25"/>
+    <g transform="translate(18 335)" fill="none" stroke="#ffda9a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 19Q5 16 5 12V10A8 8 0 0 1 21 10V12Q21 16 24 19ZM10 23Q13 27 16 23"/>
+    </g>
+    <text x="58" y="356" font-size="20" style="fill:#ffe2af;font-weight:600">INFY crossed above ₹1,600</text>
+  </g>
+</svg>

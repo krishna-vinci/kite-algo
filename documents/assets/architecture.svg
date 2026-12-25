@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 702" width="1040" height="702" role="img" aria-labelledby="title desc">
+  <title id="title">Kite Algo architecture</title>
+  <desc id="desc">Go streams prices to the web app and publishes ticks through Redis. Python strategies propose targets to FastAPI. FastAPI manages permissions, server-side exits and the choice of simulated or broker execution. Fills flow into the PostgreSQL journal. Alerts and research are separate from order execution.</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,Arial,sans-serif;text-anchor:middle;font-weight:500;font-size:18px;fill:#bdcddd}
+      .name{font-size:23px;font-weight:650;fill:#f6fafb;letter-spacing:-.5px}
+      .label{font-weight:650;font-size:15px;letter-spacing:1.5px;fill:#87bcff}
+      .card{fill:#132537;stroke:#2e455b;stroke-width:1.5}
+      .line{stroke-width:2.5;stroke:#96bbe0;fill:none;marker-end:url(#end)}
+      .edge{fill:#c6e0f9;font-size:16px}
+    </style>
+    <marker id="end" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse">
+      <path fill="#96bbe0" d="M0 0 10 5 0 10Z"/>
+    </marker>
+  </defs>
+  <rect width="1040" height="702" rx="22" fill="#0b1725"/>
+  <!-- Prices and research -->
+  <rect class="card" x="32" y="30" width="258" height="104" rx="14"/>
+  <text class="label" x="161" y="62">MARKET FEED</text>
+  <text class="name" x="161" y="92">Zerodha Kite</text>
+  <text x="161" y="118">Live ticks</text>
+  <path class="line" d="M290 82H351"/>
+  <rect class="card" x="356" y="30" width="328" height="104" rx="14"/>
+  <text class="label" x="520" y="62">GO</text>
+  <text class="name" x="520" y="92">Market runtime</text>
+  <text x="520" y="118">Shared subscriptions</text>
+  <path class="line" d="M684 82H745"/>
+  <rect class="card" x="750" y="30" width="258" height="104" rx="14"/>
+  <text class="label" x="879" y="62">NEXT.JS</text>
+  <text class="name" x="879" y="92">Trading workspace</text>
+  <text x="879" y="118">Charts · AI research</text>
+  <path class="line" d="M437 134V222"/>
+  <text class="edge" x="355" y="185">Ticks via Redis</text>
+  <path class="line" marker-start="url(#end)" d="M879 139V165Q879 179 865 179H617Q603 179 603 193V222"/>
+  <text class="edge" x="732" y="170">API requests</text>
+  <!-- App and strategy boundaries -->
+  <rect class="card" x="32" y="241" width="258" height="122" rx="14"/>
+  <text x="161" y="272" class="label">PYTHON SDK</text>
+  <text class="name" x="161" y="306">Strategy runner</text>
+  <text x="161" y="338">Proposes targets</text>
+  <path class="line" d="M290 302H351"/>
+  <rect x="356" y="227" width="328" height="150" rx="14" fill="#0e3336" stroke="#55dfbf" stroke-width="2"/>
+  <text class="label" x="520" y="258" style="fill:#68efd0">FASTAPI</text>
+  <text class="name" x="520" y="290">Execution &amp; protection</text>
+  <text x="520" y="322">Ownership · risk · approval</text>
+  <text x="520" y="349">Order dispatch · exit rules</text>
+  <path class="line" d="M684 302H745"/>
+  <rect class="card" x="750" y="241" width="258" height="122" rx="14"/>
+  <text class="label" x="879" y="272">MONITORING</text>
+  <text class="name" x="879" y="306">Alerts &amp; scans</text>
+  <text x="879" y="338">App · Telegram · ntfy</text>
+  <!-- Execution and attribution -->
+  <path class="line" d="M520 377V404H238Q224 404 224 418V440"/>
+  <path class="line" d="M520 404H802Q816 404 816 418V440"/>
+  <circle cx="520" cy="404" r="5.5" fill="#96bbe0"/>
+  <rect class="card" x="66" y="445" width="316" height="96" rx="14"/>
+  <text class="label" x="224" y="476" style="fill:#68efd0">PRACTICE</text>
+  <text class="name" x="224" y="514">Order simulator</text>
+  <rect class="card" x="658" y="445" width="316" height="96" rx="14"/>
+  <text class="label" x="816" y="476" style="fill:#ffcf83">LIVE</text>
+  <text class="name" x="816" y="514">Order writer → Kite</text>
+  <path class="line" d="M224 541V553Q224 567 238 567H431Q445 567 445 581V592"/>
+  <path class="line" d="M816 541V553Q816 567 802 567H609Q595 567 595 581V592"/>
+  <text class="edge" x="328" y="591">Simulated fills</text>
+  <text class="edge" x="712" y="591">Broker fills</text>
+  <rect class="card" x="241" y="597" width="558" height="77" rx="14"/>
+  <text class="label" x="520" y="624">POSTGRESQL</text>
+  <text class="name" x="520" y="656">Positions · P&amp;L · strategy journal</text>
+</svg>
