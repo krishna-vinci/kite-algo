@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.auth import auth_exempt_path, get_optional_app_user
 from backend.app.config import get_allowed_cors_origins
+from backend.broker_api.session.kite_auth import CALLBACK_PATH
+
 
 async def _auth_middleware(request: Request, call_next):
+    if request.scope["path"] == CALLBACK_PATH:
+        # Uvicorn builds the access log from the ASGI scope when the response starts.
+        request.scope["query_string"] = b""
+        server = request.scope.get("server")
+        local_get = server and server[0] == "127.0.0.1" and request.method == "GET"
+        return Response(
+            status_code=200 if local_get else 404,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
     path = request.url.path
     if request.method == "OPTIONS" or not path.startswith("/api") or auth_exempt_path(path):
         return await call_next(request)

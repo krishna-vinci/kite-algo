@@ -268,6 +268,13 @@ checks the installed kiteconnect 5.2.2 initializer against a known digest. A dif
   (`backend/broker_api/session/kite_auth.py:17-183`). There is one `system` session.
   - The app **will not boot without Kite** (`bootstrap.py:567-634,984-995`).
   - The access token is stored in plain text (`kite_session.py:27-33`).
+- **Backend loopback callback: EXISTS.** The [API](../backend/app/middleware.py) on port 8777 serves
+  an empty GET at `http://127.0.0.1:8777/broker/callback` on its loopback interface. It removes the
+  query from the Uvicorn access log. No second listener or container is needed. Docker publishes 18777
+  on the host. A remote browser's loopback points at that browser's device.
+  [Connect redirects](../backend/broker_api/session/kite_auth.py) to the exact backend URL are checked
+  in the originating client so startup never waits on its own API. An incoming GET cannot establish
+  a broker session. The URL must be registered separately, after the updated backend is available.
 - **Mid-session token recovery: EXISTS** (commit `1c26b8c`). When a system Kite call fails with `TokenException`,
   the expiry hook marks broker readiness down and starts one background recovery
   (`backend/broker_api/session/kite_session.py:40-59,72`, `backend/broker_api/session/token_recovery.py:46-105`).

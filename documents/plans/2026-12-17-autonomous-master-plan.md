@@ -2609,3 +2609,17 @@ The existing token failed the read-only broker check. The 08:00 scheduler had lo
 [Verification details](../research/2026-12-25-assistant-native-tools.md#live-model-check--25-december-2026). Fixed named dates, saved daily fallback, historical cutoffs and notebook wording. Two daily answers matched independent calculations. The two intraday prompts reported missing bars without inventing results. Real DeepSeek chose the requested return windows and the after-close notebook template. 1,094 backend and 463 frontend tests passed, plus the isolated provider-backed Notes test.
 
 Fresh Kite history and the account preflight both returned TokenException. Production remains on 5dbf61639fc0 pending reconnection, fresh history checks and the §5.106 release checks. Calendar version 5 missed the November 8 special session. No production data edits or trading changes. Local evidence in `_local/verify-2512/receipt.md`.
+
+### 5.112 Redirect diagnosis and local test · 25 December 2026 IST
+
+The deployed login and token storage files match December 23. The registered landing page returned a Cloudflare challenge for a query with public login status parameters. The observed 403 occurs before the token exchange. Port 8777 logs query parameters and serves no callback route. A [loopback test page](../../scripts/kite_callback.py) passed a synthetic redirect on 127.0.0.1:8778 inside an isolated copy of the API image. It is a blank page only. No production listener, developer-console change, broker login or session write. See [Kite's personal desktop guidance](https://kite.trade/docs/connect/v3/apps/).
+
+### 5.113 Loopback listener deployed separately · 25 December 2026 IST
+
+Krishna approved deployment of the callback only. The independent [Compose project](../../compose.callback.yml) joined the running backend network namespace. The backend followed a synthetic 302 to the listener and received an empty 200 with no cache, no referrer and zero listener log lines. The service bound only to 127.0.0.1:8778. No API restart, new host port, session exchange or broker configuration edit. This leaves §5.111 on hold. A replacement API container needs the listener reattached. Kite's [manual login guidance](https://forum.kite.trade/t/multiple-apps-with-same-redirect-and-postback-url/14821) still applies. Local evidence in `_local/callback-2512/receipt.md`.
+
+### 5.114 Backend port only · 25 December 2026 IST
+
+Supersedes §5.113. Krishna approved a local commit and retirement of the unused callback container and requested that the API restart be held. The listener on 8778 is gone. Production `kite-app` kept its original process. The registered URL was still unchanged at the last owner update.
+
+The [single-port version](../kite-algo-platform-reference.md#3-broker-integration) checks the exact local redirect before any self-request. A synthetic broker redirect, temporary session storage, same-account reuse, account isolation and access-log redaction were tested offline. Docker still maps host 18777 to API 8777. No production switch or live login. Keep the console unchanged until the updated backend is running. Revalidate the broker account, orders, exposure, protection and market connections before the held release. Evidence in `_local/callback-2512/integrated/receipt.md`.

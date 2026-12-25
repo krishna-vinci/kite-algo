@@ -20,6 +20,8 @@ USER_ID = os.getenv("KITE_USER_ID")
 PASSWORD = os.getenv("KITE_PASSWORD")
 TOTP_KEY = os.getenv("KITE_TOTP_KEY")
 HEADLESS_LOGIN_TIMEOUT_SECONDS = max(5, int(os.getenv("KITE_HEADLESS_LOGIN_TIMEOUT_SECONDS", "15")))
+CALLBACK_PATH = "/broker/callback"
+CALLBACK_URL = f"http://127.0.0.1:8777{CALLBACK_PATH}"
 
 
 def _require_env(name: str, value: str | None) -> str:
@@ -54,6 +56,35 @@ def _request_token_from_url(url: str) -> str | None:
     return parse_qs(urlparse(url).query).get("request_token", [None])[0]
 
 
+def _approval_url(session: requests.Session, response: requests.Response, timeout: int) -> str:
+    """Stop at the API's own callback. During startup the API cannot serve itself."""
+    for _ in range(requests.sessions.DEFAULT_REDIRECT_LIMIT):
+        if response.status_code >= 400:
+            raise ValueError(f"Kite Connect approval failed (HTTP {response.status_code})")
+        if response.status_code not in (301, 302, 303, 307, 308) or response.next is None:
+            return response.url
+
+        target = response.next.url
+        if urlparse(target).hostname == "127.0.0.1":
+            origin = urlparse(response.url)
+            query = parse_qs(urlparse(target).query, keep_blank_values=True)
+            tokens = query.get("request_token", [])
+            if (
+                origin.scheme != "https"
+                or origin.netloc not in {"kite.zerodha.com", "api.kite.trade", "kite.trade"}
+                or target.partition("?")[0] != CALLBACK_URL
+                or "#" in target
+                or response.next.method != "GET"
+                or query.get("status") != ["success"]
+                or len(tokens) != 1
+                or not tokens[0].strip()
+            ):
+                raise ValueError("Invalid Kite Connect loopback redirect")
+            return target
+        response = session.send(response.next, allow_redirects=False, timeout=timeout)
+    raise ValueError("Too many Kite Connect redirects")
+
+
 def _approve_connect_app(
     session: requests.Session,
     approve_url: str,
@@ -85,7 +116,7 @@ def _approve_connect_app(
     return session.post(
         "https://kite.zerodha.com/connect/finish",
         data={"sess_id": sess_id, "api_key": api_key, "authorize": public_token},
-        allow_redirects=True,
+        allow_redirects=False,
         timeout=timeout,
     )
 
@@ -146,29 +177,19 @@ def login_headless() -> tuple[KiteConnect, str]:
     if twofa_response.status_code != 200:
         raise ValueError(f"2FA failed: {twofa_response.text[:200]}")
 
-    final = session.get(f"{approve_url}&skip_session=true", allow_redirects=True, timeout=timeout)
-    if final.status_code >= 400:
-        raise ValueError(
-            "Kite Connect approval failed "
-            f"(HTTP {final.status_code}; {_describe_connect_redirect(final.url)})"
-        )
-
-    request_token = _request_token_from_url(final.url)
+    final = session.get(f"{approve_url}&skip_session=true", allow_redirects=False, timeout=timeout)
+    final_url = _approval_url(session, final, timeout)
+    request_token = _request_token_from_url(final_url)
     if not request_token:
-        approved = _approve_connect_app(session, approve_url, api_key, timeout, current_url=final.url)
+        approved = _approve_connect_app(session, approve_url, api_key, timeout, current_url=final_url)
         if approved is not None:
-            if approved.status_code >= 400:
-                raise ValueError(
-                    "Kite Connect app approval failed "
-                    f"(HTTP {approved.status_code}; {_describe_connect_redirect(approved.url)})"
-                )
-            final = approved
-            request_token = _request_token_from_url(final.url)
+            final_url = _approval_url(session, approved, timeout)
+            request_token = _request_token_from_url(final_url)
 
     if not request_token:
         raise ValueError(
             "Kite Connect approval did not return request_token "
-            f"({_describe_connect_redirect(final.url)}). Check that KITE_API_KEY belongs to an active Kite Connect app, "
+            f"({_describe_connect_redirect(final_url)}). Check that KITE_API_KEY belongs to an active Kite Connect app, "
             "that the redirect URL is valid, and that the configured KITE_USER_ID/TOTP account is allowed to approve the app."
         )
 

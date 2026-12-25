@@ -16,7 +16,67 @@ OLD_TOKEN = "fake-expired-token"
 NEW_TOKEN = "fake-replacement-token"
 
 
-def test_headless_login_keeps_access_token_out_of_logs(monkeypatch, caplog):
+def test_callback_is_blank_and_loopback_only():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.app.middleware import setup_middleware
+
+    app = FastAPI()
+    setup_middleware(app)
+    path = "/broker/callback?status=success&request_token=synthetic"
+    client = TestClient(app, base_url="http://127.0.0.1:8777")
+    response = client.get(path)
+    assert response.status_code == 200 and response.content == b""
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert client.post(path).status_code == 404
+    assert TestClient(app).get(path, headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 404
+
+
+def test_approval_stops_before_backend_even_during_startup(monkeypatch):
+    # Exercise Requests' redirect handling without a running API or any network.
+    requests = kite_auth.requests
+    session = requests.Session()
+    session.trust_env = False
+    start = "https://kite.zerodha.com/connect/authorize"
+    finish = "https://kite.zerodha.com/connect/finish"
+    callback = "http://127.0.0.1:8777/broker/callback?status=success&request_token=synthetic"
+    calls = []
+
+    def send(self, request, **kwargs):
+        calls.append(request.url)
+        response = requests.Response()
+        response.status_code = 302
+        response.url = request.url
+        response.request = request
+        response._content = b""
+        response.headers["Location"] = {start: finish, finish: callback}[request.url]
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    response = session.get(start, allow_redirects=False)
+    assert kite_auth._approval_url(session, response, 1) == callback
+    assert calls == [start, finish]
+
+
+@pytest.mark.parametrize("status,origin,query", [
+    (403, "https://kite.zerodha.com", "status=success&request_token=synthetic"),
+    (302, "https://other.invalid", "status=success&request_token=synthetic"),
+    (302, "https://kite.zerodha.com", "status=error&request_token=synthetic"),
+    (302, "https://kite.zerodha.com", "status=success&request_token=synthetic&request_token=second"),
+])
+def test_local_callback_rejects_invalid_responses_without_logging_secrets(status, origin, query):
+    session = Mock()
+    target = Mock(method="GET", url=f"{kite_auth.CALLBACK_URL}?{query}")
+    with pytest.raises(ValueError) as exc:
+        kite_auth._approval_url(session, Mock(status_code=status, url=origin, next=target), 1)
+    assert "synthetic" not in str(exc.value)
+    session.send.assert_not_called()
+
+
+@pytest.mark.parametrize("loopback", [False, True])
+def test_headless_login_keeps_access_token_out_of_logs(monkeypatch, caplog, broker, loopback):
     monkeypatch.setattr(kite_auth, "API_KEY", "fake-key")
     monkeypatch.setattr(kite_auth, "API_SECRET", "fake-secret")
     monkeypatch.setattr(kite_auth, "USER_ID", "fake-user")
@@ -24,10 +84,11 @@ def test_headless_login_keeps_access_token_out_of_logs(monkeypatch, caplog):
     monkeypatch.setattr(kite_auth, "TOTP_KEY", "fake-totp-key")
     monkeypatch.setattr(kite_auth.pyotp, "TOTP", Mock(return_value=Mock(now=lambda: "123456")))
     session = Mock(headers={})
-    session.get.side_effect = [
-        Mock(url="https://kite.example/approve?test=1"),
-        Mock(url="https://app.example/callback?request_token=fake-request-token", status_code=200),
-    ]
+    approval = "https://kite.zerodha.com/connect/authorize?test=1"
+    target = Mock(method="GET", url=kite_auth.CALLBACK_URL + "?status=success&request_token=fake-request-token")
+    final = (Mock(url=approval, status_code=302, next=target) if loopback
+             else Mock(url="https://app.example/callback?request_token=fake-request-token", status_code=200))
+    session.get.side_effect = [Mock(url=approval), final]
     session.post.side_effect = [
         Mock(status_code=200, json=lambda: {"data": {"request_id": "fake-request-id"}}),
         Mock(status_code=200),
@@ -36,11 +97,26 @@ def test_headless_login_keeps_access_token_out_of_logs(monkeypatch, caplog):
     access_token = "fake-access-token-z8t96q"
     kite = Mock()
     kite.generate_session.return_value = {"access_token": access_token}
+    kite.profile.return_value = {"user_id": "A"}
     monkeypatch.setattr(kite_auth, "KiteConnect", Mock(return_value=kite))
 
     with caplog.at_level("INFO", logger=kite_auth.__name__):
-        assert kite_auth.login_headless() == (kite, access_token)
+        if loopback:
+            from backend.broker_api.broker_api import run_headless_login_and_persist_system_token
 
+            factory, _, _ = broker
+            with factory() as db:
+                run_headless_login_and_persist_system_token(db)
+                db.commit()
+            with factory() as db:
+                assert kite_session.get_system_access_token(db) == access_token
+                assert kite_session.get_kite(Mock(headers={"x-session-id": "same-user"}), db).access_token == access_token
+                assert db.get(kite_session.KiteSession, "other-user").access_token == "other"
+            session.send.assert_not_called()
+        else:
+            assert kite_auth.login_headless() == (kite, access_token)
+
+    kite.generate_session.assert_called_once_with("fake-request-token", api_secret="fake-secret")
     kite.set_access_token.assert_called_once_with(access_token)
     assert "Headless Kite login succeeded" in caplog.text
     assert access_token[-6:] not in caplog.text
