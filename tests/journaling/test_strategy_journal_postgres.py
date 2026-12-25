@@ -376,6 +376,41 @@ def test_overview_batches_by_mode_without_blending_cost_basis(disposable_db, mon
         view.pnl_context.reset(token)
 
 
+def test_summary_keeps_nested_order_links_and_exit_reason_without_failed_history(disposable_db):
+    from backend.journaling.fill_reassignment import option_order_ids
+    from backend.journaling.repositories.strategy_trades import load_strategy_evidence
+    from backend.journaling.strategy_journal import load_trades
+
+    sf = disposable_db
+    _seed_strategy(sf, "opt")
+    _option(sf, "opt", seed_generation(sf, published_at="2026-12-16T03:00:00Z"))
+    _option_fill(sf, "opt", "entry", "BUY", minute=0, price=100)
+    _option_fill(sf, "opt", "exit", "SELL", minute=2, price=102)
+    failed = {"stage_digest": "refused", "state": "rejected", "legs": [{"order_id": None}]}
+    stages = [
+        {"order_id": "entry"}, {"legs": [{"order_id": 123}]},
+        {"legs": [{"children": [{"order_id": "child"}]}]},
+        {"legs": [{"order_id": "exit"}], "reason": "max_loss"},
+        {"legs": [{"physical_orders": [{"order_id": "exit"}]}], "reason": "target"},
+    ]
+    history = [failed] * 100 + stages + [failed]
+    _exec(sf, "UPDATE public.option_run_states SET orders=CAST(:data AS jsonb) WHERE strategy_run_id='opt-opt'", {"data": json.dumps(history)})
+    args = dict(owner=OWNER, environment="live", cutoff=NOW)
+    def read(compact):
+        with sf() as db:
+            return next(load_strategy_evidence(db, pnl_summary=compact, **args))[2]["opt-opt"]
+
+    assert read(True)["orders"] == history  # An open run always retains its full history.
+    _exec(sf, "UPDATE public.option_run_states SET status='exited' WHERE strategy_run_id='opt-opt'")
+    full, summary = read(False), read(True)
+    assert full["orders"] == history and summary["orders"] == stages
+    assert option_order_ids(summary) == option_order_ids(full) == {"entry", "exit", "123", "child"}
+    with sf() as db:
+        trades, _ = load_trades(db, observations="latest", **args)
+        assert trades == load_trades(db, **args)[0]
+        assert trades[0]["exit"]["reason"] == "target"
+
+
 def test_summary_pnl_uses_latest_priced_mark_at_cutoff(request):
     sf = request.getfixturevalue("disposable_db")
     _seed_strategy(sf, "opt")

@@ -161,6 +161,7 @@ def load_trades(
         _scope_lock(db)
     for account, strategies, runs, plans, fills, positions, changes in load_strategy_evidence(
         db, environment=environment, cutoff=cutoff, owner=owner, strategy_id=strategy_id, idea_id=idea_id,
+        pnl_summary=observations == "latest" and day_start is None and not persist,
     ):
         if open_costs_by_setup is not None:
             # Keep known empty books distinct from unlinked legacy strategies.

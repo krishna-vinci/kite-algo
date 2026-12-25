@@ -64,13 +64,24 @@ FACTS = """
     ORDER BY at, trade_id
 """
 
-OPTION_RUNS = """
-    SELECT b.option_run_id, b.worker_run_id, b.strategy_id, b.plan_id, r.*
+_OPTION_RUNS = """
+    SELECT b.option_run_id, b.worker_run_id, b.strategy_id, b.plan_id, {fields}
     FROM public.strategy_plan_option_runs b
     JOIN public.option_run_states r ON r.strategy_run_id = b.option_run_id
     WHERE b.account_id = :account AND b.execution_environment = :environment
       AND b.phase = 'entry' AND b.strategy_id = ANY(:strategies)
 """
+
+OPTION_RUNS = _OPTION_RUNS.format(fields="r.*")
+# Completed runs can contain thousands of refused stages. Summary reads need
+# the original order and nesting of stages with IDs for attribution and exit
+# reasons. Incident reports and all non-summary callers keep the full history.
+_PNL_RUNS = _OPTION_RUNS.format(fields="""
+    r.status, r.updated_at, r.protection, r.metadata, r.trades,
+    CASE WHEN r.status = 'exited' AND jsonb_typeof(r.orders) = 'array'
+         THEN jsonb_path_query_array(r.orders, '$[*] ? (exists(@.**.order_id ? (@ != null)))')
+         ELSE r.orders END AS orders
+""")
 
 ORDER_PLANS = """
     SELECT order_id, plan_id, step_no FROM (
@@ -173,7 +184,7 @@ def _strategy_accounts(db, owner, strategy_id, idea_id):
     return accounts
 
 
-def load_strategy_evidence(db, *, environment, cutoff, owner=None, strategy_id=None, idea_id=None):
+def load_strategy_evidence(db, *, environment, cutoff, owner=None, strategy_id=None, idea_id=None, pnl_summary=False):
     accounts = _strategy_accounts(db, owner, strategy_id, idea_id)
     if strategy_id is not None and not accounts:
         raise LookupError("Strategy not found")
@@ -189,7 +200,8 @@ def load_strategy_evidence(db, *, environment, cutoff, owner=None, strategy_id=N
                   AND strategy_id = ANY(:strategies)
             """, args)
         }
-        option_runs = {row["option_run_id"]: dict(row) for row in _rows(db, OPTION_RUNS, args)}
+        runs_sql = _PNL_RUNS if pnl_summary else OPTION_RUNS
+        option_runs = {row["option_run_id"]: dict(row) for row in _rows(db, runs_sql, args)}
         plans = {str(row["plan_id"]): row for row in _rows(db, PLANS, args)}
         physical = defaultdict(set)
         for row in _rows(db, ORDER_PLANS, args):
