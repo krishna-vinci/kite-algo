@@ -1,5 +1,7 @@
 # Pi tools and MCP coverage
 
+> Historical test record. The [25 December release](../plans/2026-12-17-autonomous-master-plan.md#5122-release-and-browser-sign-in--25-december-2026-ist) supersedes the deployment status below.
+
 25 December 2026 · Local implementation after the [question audit](2026-12-25-assistant-tool-audit.md). Deployment and a paid provider check remain outstanding.
 
 ## What runs where

@@ -2623,3 +2623,85 @@ Krishna approved deployment of the callback only. The independent [Compose proje
 Supersedes §5.113. Krishna approved a local commit and retirement of the unused callback container and requested that the API restart be held. The listener on 8778 is gone. Production `kite-app` kept its original process. The registered URL was still unchanged at the last owner update.
 
 The [single-port version](../kite-algo-platform-reference.md#3-broker-integration) checks the exact local redirect before any self-request. A synthetic broker redirect, temporary session storage, same-account reuse, account isolation and access-log redaction were tested offline. Docker still maps host 18777 to API 8777. No production switch or live login. Keep the console unchanged until the updated backend is running. Revalidate the broker account, orders, exposure, protection and market connections before the held release. Evidence in `_local/callback-2512/integrated/receipt.md`.
+
+### 5.115 Backend callback deployed · 25 December 2026 IST
+
+Krishna approved the restart and saved the redirect `http://127.0.0.1:8777/broker/callback` before cutover. The previous redirect returned 403 and the old process timed out when following the local redirect. Production now runs the two backend files from `f460d07` on the existing image base. The gateway reattached with its original image ID. The runner, frontend and market runtime stayed up. No extra listener, migration, trading permission or schedule changes.
+
+Startup renewed the session at 13:32:19 IST. A separate read-only Kite check verified the saved account and found zero open net positions and zero pending orders. Both market connections reported connected. The API returned 200 internally for the empty callback and 404 through host port 18777. The test query was absent from access logs. One writer and the active Practice protection matched preflight. The next scheduled renewal and open-market ticks remain unverified. Local release checks are in `_local/callback-2512/release/`.
+
+### 5.116 AI verification after Kite recovery · 25 December 2026 IST
+
+[Verification and evidence](../research/2026-12-25-ai-verification.md). Fresh hourly RSI, both NIFTY windows, scoped news, DeepSeek and notebook checks completed. 493 isolated backend, 9 notebook and 124 UI tests passed. Three separate provider-enabled assertions differed. Hold the AI release pending return-date and saved-price discrepancies. All four alert/screener tasks in the [review](../research/2026-12-25-alerts-screeners-ai-review.md) remain incomplete. Production stays on §5.115. No account changes.
+
+### 5.117 Alert and screener correctness and in-app skills · 25 December 2026 IST
+
+Approved the [agent plan with conditions](2026-12-25-screeners-alerts-ai-master-plan.md#approval). Stage 1 remains open. Local fixes cover rule calculations, verified daily sessions, pause, terminal states, grouped delivery, historical dates, partial data and reviewed alert drafts. [Checks and limitations](../research/2026-12-25-ai-and-screener-fixes.md) include real DeepSeek on previously captured public market data, a temporary notebook and five specialist probes. No deployment or historical repairs. Preserve §5.115. Remaining work includes a source audit, old definitions and subscriptions, bounded IV/OI coverage, real-session delivery and later stages.
+
+### 5.118 Chat drafts and verified Muhurat calendar · 25 December 2026 IST
+
+[Local checks and corrected EMA replay](../research/2026-12-25-ai-and-screener-fixes.md#follow-up-verification--25-december). Assistant drafts preserve EMA/SMA operands and percentage intervals. The options reader labels partial IV/OI coverage. The corrected November session yields 8 upward crosses over 18 sessions, independently confirmed for all 900 stock-days. The AI and calendar changes remain local. Production needs calendar refresh and verification before the EMA scan is restored. No production scan changes.
+
+### 5.119 Historical NSE Budget sessions · 25 December 2026 IST
+
+Local calendar fix for the two [Budget sessions](../kite-algo-platform-reference.md) on 1 February 2025 and 2026. The scheduled refresh can correct older holiday rows even after year rollover. The alerts agent reports both faulty scans archived with history preserved. Keep the EMA scan archived until deployment and calendar verification. No calendar write or production restart in this task.
+
+| File | Change |
+|---|---|
+| `backend/broker_api/market/nse_calendar_source.py` | Apply dated NSE circulars during generation and merge. |
+| `tests/broker_api/test_nse_calendar_source.py` | Check Budget weekends, earlier years, overrides, source references and repeat refresh. |
+| `documents/kite-algo-platform-reference.md` | Document the hours, sources and historical limits. |
+| `documents/plans/2026-12-17-autonomous-master-plan.md` | Record the verification and scope. |
+| `AGENT_MEMORY.md` | Hand off the calendar refresh checks. |
+
+Local commands and results
+
+```sh
+timeout 60 bash _local/fix2512/test tests/broker_api/test_nse_calendar_source.py tests/broker_api/test_exchange_calendar.py tests/broker_api/test_daily_candle_finalization.py # 61 passed, 2 SQLAlchemy warnings
+PYTHONPATH=. PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/postgres REDIS_URL=redis://127.0.0.1:1/0 .venv/bin/python _local/fix2512/muhurat.py # 900/900 comparisons, 8 upward crosses
+```
+
+The offline replay starts in March 2026. It confirms the December result remains unchanged. The February cases use test fixtures.
+
+### 5.120 Assistant delivery and destination settings · 25 December 2026 IST
+
+Local verification of the shared working tree after 5534310, including uncommitted Stage 7 code. No production changes, outbound messages, staging or deployment. Hold release pending a decision on delivery precedence and a regression test. The 120-second Next.js HTTP rewrite timeout applies across proxied API calls. Intraday rules check up to 60 daily qualifiers with a 90-second budget.
+
+- Enabling the skipped tests alone produced 21 setup errors at `test_assistant_delivery_postgres.py:27`. SQLAlchemy could not resolve the hosted execution request table on shared metadata. Preloading the strategy models before pytest gave 21 passes. The standalone fixture still needs isolation.
+- The two extra probes reproduced current behavior. Changing strategy news after assistant confirmation made the same ntfy target unavailable. A trigger confirmed after destination quiet hours were configured sent at 10:01 during the 09:30–11:00 quiet period. Only the fake adapter was called. See `backend/assistant/delivery.py` (`_fingerprint`, `_matches`) and `backend/notifications/worker.py` (assistant urgency). Keep actual recipient changes subject to fresh confirmation.
+- Files changed here are this progress entry, the handoff in `AGENT_MEMORY.md`, and a local diagnostic in `_local/fix2512/test_channel_scope.py`. No application edits.
+
+With disposable PostgreSQL on localhost port 15433, a fresh schema per test, disabled dotenv and `ASSISTANT_TEST_PG=1`
+
+```sh
+timeout 90 .venv/bin/python -c 'import backend.strategies.models, pytest; raise SystemExit(pytest.main(["-q", "--tb=short", "tests/integration/test_assistant_delivery_postgres.py"]))'
+timeout 90 .venv/bin/python -m pytest -q --tb=short _local/fix2512/test_channel_scope.py
+```
+
+### 5.121 Assistant delivery integration · 25 December 2026 IST
+
+Supersedes the two local delivery issues and test setup blocker in §5.120. Verified on the working tree at `f062f0a`. That commit also removed the global 120-second override. The application now polls slow scan jobs.
+
+- `backend/assistant/delivery.py` excludes destination preferences from recipient identity. Research keeps its confirmed digest times and obeys both quiet windows through the existing worker deadline check. Quiet digests stay in the app. Eligible triggers group afterwards. A recipient or secret reference change still invalidates consent.
+- `tests/integration/test_assistant_delivery_postgres.py` creates only the required tables. Added four checks for channel edits, overlapping quiet periods, queued expiration and in-app digests.
+- `documents/kite-algo-platform-reference.md` describes the delivery policy.
+- `documents/plans/2026-12-17-autonomous-master-plan.md` records the release status and checks.
+- `AGENT_MEMORY.md` records the handoff.
+
+First three regression cases failed before the fix. Final checks used disposable PostgreSQL at 127.0.0.1:15433 and a recording adapter. No worker edits, real sends, deployment, migration or trading changes.
+
+```sh
+# Isolated database with ASSISTANT_TEST_PG=1 and PYTHON_DOTENV_DISABLED=1
+timeout 90 .venv/bin/python -m pytest -q --tb=short tests/integration/test_assistant_delivery_postgres.py # 25 passed
+timeout 30 bash _local/fix2512/test tests/assistant/test_delivery.py tests/assistant/test_strategy_monitor.py # 63 passed
+```
+
+Next release checks include combined deployment verification, calendar verification, real phone delivery and the five-session trial. Keep the EMA scan archived until the calendar check.
+
+### 5.122 Release and browser sign-in · 25 December 2026 IST
+
+- Deployed the API and frontend with alerts, screeners, assistant changes and calendar corrections in `f90b624`, then browser sign-in in `038cab7`. The gateway reconnected. The existing runner, market service, database and Redis stayed running. No trading permissions, schedules or notification flags changed. No trades were submitted.
+- Verified a private backup by reading the archive, checking required tables and verifying the checksum. Startup advanced only from `20261224_assistant_notebook` to `20261225_admin_credential`. The new single-owner table stayed empty. Existing sign-in and access controls passed. No owner password was changed. [New installation and upgrade steps](../getting-started.md#set-your-app-password).
+- Release checks included 496 targeted backend checks, 166 frontend checks, 39 SDK example tests, 33 authentication checks including disposable PostgreSQL, 33 market route tests and 47 hosted route tests with simulated brokers. A mobile and desktop browser walkthrough exercised first setup, password change and fresh login with synthetic accounts. Production checks used the existing session, verified protected routes reject anonymous access and checked the watchdog, broker, gateway, callback privacy and both market connections. These checks took place on a holiday.
+- [Public guides](../README.md), an [agent maintenance skill](../../.agents/skills/kite-algo-docs/SKILL.md) and [documentation checks](../../.github/workflows/public-docs.yml) are in `7ce2966`. The example in `bea3664` is Practice-only.
+- NIFTY session priming failed after five startup attempts. Check fresh quotes and options when trading resumes. The current calendar still reports 1 February 2025 and 8 November 2026 as holidays. Check the next successful refresh, verify both special sessions, then review the archived EMA scan before recreating it with a new baseline. Keep both faulty rules archived for now. Verify live prices, option ticks, holding coverage, phone latency and five complete sessions per the [alert plan](2026-12-25-screeners-alerts-ai-master-plan.md). External AI delivery remains off.
