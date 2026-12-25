@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +32,8 @@ from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
 
+from backend.alerts.predicates import Observation  # noqa: E402
+from backend.api.routers import alerts_operator as operator_router  # noqa: E402
 from backend.api.routers import alerts_operator_platform as platform_router  # noqa: E402
 from backend.api.services import alerts_operator as operator_service  # noqa: E402
 from backend.app.auth import AppUser  # noqa: E402
@@ -39,6 +41,7 @@ from backend.workflows.compiler import compile_document  # noqa: E402
 from backend.workflows.parser import parse_workflow_dict  # noqa: E402
 from backend.workflows.repository import (  # noqa: E402
     Base,
+    SignalEvent,
     SqlAlchemyWorkflowRepository,
 )
 from backend.workflows.service import EvaluationService  # noqa: E402
@@ -768,3 +771,152 @@ def test_candle_warming_works_for_a_screener_without_an_active_revision(
     warmed = client.post(f"{BASE}/screeners/{workflow.id}/warm-candles")
     assert warmed.status_code == 200, warmed.text
     assert warmer.warmed_calls == [(["NSE:RELIANCE", "NSE:TCS"], "nse_equity")]
+
+
+# ---------------------------------------------------------------------------
+# trigger feed and watch again
+# ---------------------------------------------------------------------------
+
+
+ORIGIN = {"Origin": "http://localhost:3000"}
+FEED_T0 = datetime(2026, 9, 9, 5, 0, tzinfo=timezone.utc)
+
+
+def _operator_app(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch)
+    client.app.include_router(operator_router.router, prefix="/api")
+    client.app.dependency_overrides[operator_router._alerts_db] = lambda: session_factory
+    return client
+
+
+def _once_document(name="once", **alert):
+    document = json.loads(json.dumps(PLAIN_DOCUMENT))
+    document["name"] = name
+    document["stages"][0]["conditions"]["all"][0]["right"]["value"] = 100
+    document["alerts"][0].update({"trigger": "once", **alert})
+    return document
+
+
+def _tick(session_factory, price, at):
+    repository = SqlAlchemyWorkflowRepository(session_factory)
+    service = EvaluationService(repository, session_factory, owner_id="test-worker")
+    return [
+        service.handle_observation(sub, Observation(ts=at, epoch_id="e1", ltp=price))
+        for sub in repository.list_active_subscriptions()
+    ]
+
+
+def test_trigger_feed_explains_the_alert_and_hides_other_owners(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch)
+    _seed_workflow(session_factory, _once_document())
+    _seed_workflow(session_factory, _once_document("theirs"), owner="someone-else")
+    _tick(session_factory, 99.0, FEED_T0)
+    _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=5))
+
+    feed = client.get("/api/alerts/triggers").json()
+    assert [t["workflow_name"] for t in feed["triggers"]] == ["once"]
+    entry = feed["triggers"][0]
+    assert entry["instrument_key"] == "NSE:RELIANCE"
+    assert entry["reasons"] == ["Price crossed above 100: it was 99, then 101"]
+    assert entry["deliveries"] == [] and feed["next_before"] is None
+
+
+def test_trigger_feed_keeps_one_scan_run_together_across_pages(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch)
+    workflow, _ = _seed_workflow(session_factory, PLAIN_DOCUMENT)
+
+    def _scan(run, at, count):
+        return [SignalEvent(
+            workflow_id=workflow.id, occurrence_key=f"{run}:{i}", fired_at=at,
+            evidence={"message_kind": "screener_attachment", "run_id": run, "attachment_id": "a",
+                      "instrument_key": f"NSE:S{i}", "action": "entry", "rank": i,
+                      "values": {"close": 10.0 + i}},
+        ) for i in range(count)]
+
+    with session_factory() as session:
+        session.add_all(_scan("new", FEED_T0 + timedelta(days=1), 5) + _scan("old", FEED_T0, 4))
+        session.commit()
+    first = client.get("/api/alerts/triggers?limit=2").json()
+    assert [(t["kind"], t["member_count"]) for t in first["triggers"]] == [("screener", 5)]
+    assert first["triggers"][0]["members"][0]["instrument_key"] == "NSE:S0"
+    second = client.get("/api/alerts/triggers", params={"limit": 50, "before": first["next_before"]}).json()
+    assert [t["member_count"] for t in second["triggers"]] == [4]
+    assert second["next_before"] is None
+
+
+def test_watch_again_starts_fresh_and_needs_a_new_cross(session_factory, monkeypatch):
+    client = _operator_app(session_factory, monkeypatch)
+    workflow, _ = _seed_workflow(session_factory, _once_document())
+    url = f"/api/alerts/workflows/{workflow.id}/watch-again"
+    assert client.post(url, headers=ORIGIN).status_code == 409  # still watching
+
+    _tick(session_factory, 99.0, FEED_T0)
+    assert _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=5))[0].emitted
+    assert _tick(session_factory, 99.0, FEED_T0 + timedelta(seconds=6)) == []  # finished
+
+    assert client.post(url, headers=ORIGIN).json()["updated"] == 1
+    # Already past the level: the first check only records the price.
+    assert not _tick(session_factory, 105.0, FEED_T0 + timedelta(seconds=10))[0].emitted
+    assert not _tick(session_factory, 99.0, FEED_T0 + timedelta(seconds=11))[0].emitted
+    assert _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=12))[0].emitted
+    with session_factory() as session:
+        assert len(session.query(SignalEvent).all()) == 2
+
+
+def test_watch_again_refuses_a_passed_end_date(session_factory, monkeypatch):
+    client = _operator_app(session_factory, monkeypatch)
+    workflow, _ = _seed_workflow(
+        session_factory, _once_document(expires_at="2026-09-10T00:00:00Z"))
+    _tick(session_factory, 99.0, FEED_T0)
+    assert _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=5))[0].emitted
+    response = client.post(f"/api/alerts/workflows/{workflow.id}/watch-again", headers=ORIGIN)
+    assert response.status_code == 409 and "end date" in response.json()["detail"]
+
+
+def test_list_reports_the_rule_and_when_it_last_fired(session_factory, monkeypatch):
+    client = _operator_app(session_factory, monkeypatch)
+    _seed_workflow(session_factory, _once_document())
+    _tick(session_factory, 99.0, FEED_T0)
+    _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=5))
+    row = client.get("/api/alerts/workflows").json()["workflows"][0]
+    assert row["rule_text"] == "Price crosses above 100"
+    assert row["last_fired_at"].startswith("2026-09-09T")
+    assert row["lifecycle_state"] == "triggered"
+
+
+def test_saving_an_edit_keeps_a_paused_alert_paused(session_factory, monkeypatch):
+    client = _operator_app(session_factory, monkeypatch)
+    workflow, _ = _seed_workflow(session_factory, _once_document())
+    base = f"/api/alerts/workflows/{workflow.id}"
+    client.post(f"{base}/pause", headers=ORIGIN)
+    edited = _once_document()
+    edited["stages"][0]["conditions"]["all"][0]["right"]["value"] = 120
+    saved = client.patch(base, json={"document": edited, "expected_revision": 1}, headers=ORIGIN).json()
+    url = f"{base}/activate?revision={saved['revision']}&keep_state=true"
+    assert client.post(url, headers=ORIGIN).status_code == 200
+    row = client.get("/api/alerts/workflows").json()["workflows"][0]
+    assert (row["lifecycle_state"], row["rule_text"]) == ("paused", "Price crosses above 120")
+    assert client.post(url, headers=ORIGIN).status_code == 200, "saving again is not an error"
+
+
+def test_editing_back_to_a_fired_rule_watches_again(session_factory, monkeypatch):
+    client = _operator_app(session_factory, monkeypatch)
+    workflow, _ = _seed_workflow(session_factory, _once_document())
+    base = f"/api/alerts/workflows/{workflow.id}"
+    _tick(session_factory, 99.0, FEED_T0)
+    assert _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=5))[0].emitted
+    for frequency in ("daily", "once"):
+        changed = client.post(f"{base}/notification-frequency", json={"frequency": frequency}, headers=ORIGIN)
+        assert changed.json()["activated"] is True
+        assert client.get(base).json()["lifecycle_state"] == "active"
+
+
+def test_keep_reminding_uses_the_trigger_that_repeats(session_factory, monkeypatch):
+    client = _operator_app(session_factory, monkeypatch)
+    workflow, _ = _seed_workflow(session_factory, _once_document())
+    client.post(f"/api/alerts/workflows/{workflow.id}/notification-frequency",
+                json={"frequency": "reminder", "reminder_interval_s": 60}, headers=ORIGIN)
+    _tick(session_factory, 99.0, FEED_T0)
+    assert _tick(session_factory, 101.0, FEED_T0 + timedelta(seconds=5))[0].emitted
+    assert not _tick(session_factory, 102.0, FEED_T0 + timedelta(seconds=30))[0].emitted
+    assert _tick(session_factory, 102.0, FEED_T0 + timedelta(seconds=70))[0].emitted

@@ -270,7 +270,7 @@ export function UniversesPage({ scope }: Readonly<{ scope: string | null }>) {
           Advanced: edit raw source_config JSON instead
         </label>
 
-        {configError ? <p className="text-xs text-rose-300">{configError}</p> : null}
+        {configError ? <p className="text-xs text-loss">{configError}</p> : null}
 
         <div className="flex flex-wrap gap-2">
           <Button

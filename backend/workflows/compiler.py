@@ -956,6 +956,27 @@ def _validate_condition_group(
         _validate_condition(cond, f"{where}[{index}]", issues)
 
 
+# Operators that read equally well with the constant on the left (100 < close).
+_TWO_SIDED_OPS = frozenset({"gt", "gte", "lt", "lte", "crosses_above", "crosses_below"})
+
+
+def _is_constant_operand(operand: Operand) -> bool:
+    """True for a literal, or arithmetic built only from literals."""
+    if operand.kind == "value":
+        return operand.value is not None
+    if operand.kind != "indicator" or operand.name is not None:
+        return False
+    children = [
+        _coerce_expression_arg(arg)
+        for op_name, args in (operand.params or {}).items()
+        if op_name in registry.ARITHMETIC_OPS and isinstance(args, list)
+        for arg in args
+    ]
+    return bool(children) and all(
+        child is not None and _is_constant_operand(child) for child in children
+    )
+
+
 def _validate_condition(
     condition: Condition,
     where: str,
@@ -969,6 +990,17 @@ def _validate_condition(
                 where,
                 "unknown_operator",
                 f"unknown operator '{condition.op}'",
+            )
+        )
+    elif _is_constant_operand(condition.left) and (
+        condition.op not in _TWO_SIDED_OPS or _is_constant_operand(condition.right)
+    ):
+        _add(
+            ValidationIssue(
+                f"{where}.left",
+                "bad_value",
+                f"the left side of '{condition.op}' is a constant, so no market data "
+                "can change the result; use a field or indicator such as {field: close}",
             )
         )
     if condition.op == "within":

@@ -1471,6 +1471,9 @@ def test_embedded_assembly_processes_runtime_tick_end_to_end(
         components.worker.session_provider = None
         components.worker.service.session_provider = None
         components.worker.service._session_provider_with_context = False
+        # Every thread shares this harness's one SQLite connection, so a write by
+        # the scheduler thread would discard the evaluator's savepoint.
+        components.screener_scheduler.poll_once = lambda: 0
         stop = asyncio.Event()
         task = asyncio.create_task(entry.run_alerts(components, stop))
         for _ in range(100):

@@ -55,3 +55,21 @@ export function summarizeList(items: string[], visible = 3): string {
   if (items.length <= visible) return items.join(", ");
   return `${items.slice(0, visible).join(", ")} +${items.length - visible} more`;
 }
+
+const IST = "Asia/Kolkata";
+
+/** "14:32:05", always Indian time. */
+export function istClock(iso: string, seconds = false): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "time unknown";
+  return date.toLocaleTimeString("en-GB", {
+    timeZone: IST, hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}),
+  });
+}
+
+/** "24 Dec 2026", the Indian calendar day. */
+export function istDay(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "Date unknown";
+  return date.toLocaleDateString("en-GB", { timeZone: IST, day: "numeric", month: "short", year: "numeric" });
+}

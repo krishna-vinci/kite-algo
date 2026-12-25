@@ -7,7 +7,9 @@
  * untouched in the document — these functions are display and translation only.
  */
 
-import type { AlertDraft, AlertTriggerDraft, Operand } from "@/features/alerts/lib/authoring";
+import {
+  OPERATOR_LABELS, type AlertDraft, type AlertTriggerDraft, type Operand,
+} from "@/features/alerts/lib/authoring";
 
 // ---------------------------------------------------------------------------
 // evaluation (clock) and timeframes
@@ -44,6 +46,22 @@ export function timeframeLabel(code: string | null | undefined): string {
   return TIMEFRAME_LABELS[key] ?? key;
 }
 
+/** "15-minute", "daily": how a candle is named in a sentence. */
+export function candleWords(code: string | null | undefined): string {
+  if (code === "day") return "daily";
+  if (code === "week") return "weekly";
+  return timeframeLabel(code).replace(/^(\d+) (\w+?)s?$/, "$1-$2");
+}
+
+/** "RSI", "VOLUME SMA": an indicator as traders write it. */
+export function indicatorName(name: string): string {
+  return name.replaceAll("_", " ").toUpperCase();
+}
+
+const FIELD_WORDS: Record<string, string> = {
+  ltp: "price", close: "closing price", open: "opening price", change_pct: "change today",
+};
+
 export function timeframeOptions(codes: readonly string[]): Array<{ value: string; label: string }> {
   return codes.map((code) => ({ value: code, label: timeframeLabel(code) }));
 }
@@ -56,6 +74,12 @@ export function evaluationLabel(clock: string | null | undefined): string {
 /** Operators measured between completed candles rather than against a level. */
 const CANDLE_ONLY_OPERATORS = new Set(["rises_pct", "falls_pct", "rose_pct", "fell_pct"]);
 
+export function isPriceLevel(condition: { left: Operand; op?: string }) {
+  return condition.left.kind === "field" &&
+    ["ltp", "close", "open", "high", "low"].includes(condition.left.name) &&
+    !CANDLE_ONLY_OPERATORS.has(condition.op ?? "");
+}
+
 /** Whether this definition needs a timeframe control at all. */
 export function needsTimeframe(draft: Pick<AlertDraft, "clock" | "conditions">): boolean {
   if (draft.clock === "candle_close") return true;
@@ -66,62 +90,54 @@ export function needsTimeframe(draft: Pick<AlertDraft, "clock" | "conditions">):
 // notification frequency (trigger + reminder)
 // ---------------------------------------------------------------------------
 
-export type FrequencyChoice = "once" | "repeated" | "reminder";
+export type FrequencyChoice = "once" | "daily" | "repeated" | "reminder";
 
 export const FREQUENCY_OPTIONS: Array<{
   value: FrequencyChoice;
   label: string;
   hint: string;
 }> = [
-  {
-    value: "once",
-    label: "Once when it happens",
-    hint: "One notification, then the alert goes quiet until you switch it on again.",
-  },
-  {
-    value: "repeated",
-    label: "Every time it happens again",
-    hint: "Notifies on each new crossing, so you hear about a level every time it is crossed.",
-  },
-  {
-    value: "reminder",
-    label: "Remind me while it remains true",
-    hint: "Repeats at an interval for as long as the condition stays true.",
-  },
+  { value: "once", label: "Once", hint: "Tells you the first time, then stops." },
+  { value: "daily", label: "Once a day", hint: "Tells you at most once in each trading day." },
+  { value: "repeated", label: "Every time", hint: "Tells you each time it happens again." },
+  { value: "reminder", label: "Keep reminding", hint: "Repeats while it stays true." },
 ];
 
-export function frequencyOf(trigger: Pick<AlertTriggerDraft, "trigger" | "reminder_interval_s">): FrequencyChoice {
-  if ((trigger.reminder_interval_s ?? null) !== null) return "reminder";
-  return trigger.trigger === "on_transition" ? "repeated" : "once";
+/** What a trigger is stored as. Only `reminder` repeats while a condition holds. */
+const FREQUENCY_TRIGGER: Record<FrequencyChoice, string> = {
+  once: "once",
+  daily: "once_per_session",
+  repeated: "on_transition",
+  reminder: "reminder",
+};
+
+export function frequencyOf(trigger: Pick<AlertTriggerDraft, "trigger">): FrequencyChoice {
+  const found = FREQUENCY_OPTIONS.find((option) => FREQUENCY_TRIGGER[option.value] === trigger.trigger);
+  return found?.value ?? "once";
 }
 
 export function applyFrequency(
   trigger: AlertTriggerDraft,
   choice: FrequencyChoice,
 ): AlertTriggerDraft {
-  if (choice === "reminder") {
-    return {
-      ...trigger,
-      trigger: "on_transition",
-      reminder_interval_s: trigger.reminder_interval_s ?? 900,
-    };
-  }
-  if (choice === "repeated") {
-    return { ...trigger, trigger: "on_transition", reminder_interval_s: null };
-  }
-  return { ...trigger, trigger: "once", reminder_interval_s: null };
+  return {
+    ...trigger,
+    trigger: FREQUENCY_TRIGGER[choice],
+    reminder_interval_s: choice === "reminder" ? (trigger.reminder_interval_s ?? 900) : null,
+  };
 }
 
 /** One sentence describing when the operator will hear from this alert. */
-export function describeFrequency(trigger: AlertTriggerDraft): string {
+export function describeFrequency(trigger: AlertTriggerDraft, when = ""): string {
   const choice = frequencyOf(trigger);
   const parts: string[] = [];
-  if (choice === "once") parts.push("You are notified once, on the first time it happens.");
-  else if (choice === "repeated") parts.push("You are notified every time it happens again.");
+  if (choice === "once") parts.push("Tells you once");
+  else if (choice === "daily") parts.push("Tells you at most once a day");
+  else if (choice === "repeated") parts.push("Tells you every time");
   else
-    parts.push(
-      `You are reminded every ${formatDuration(trigger.reminder_interval_s ?? 900)} for as long as it stays true.`,
-    );
+    parts.push(`Tells you every ${formatDuration(trigger.reminder_interval_s ?? 900)} while it stays true`);
+  // The rule belongs in the first sentence, before the limits.
+  parts[0] += when ? ` when ${when}.` : ".";
   if (trigger.cooldown_s) {
     parts.push(`At most one notification every ${formatDuration(trigger.cooldown_s)}.`);
   }
@@ -325,11 +341,11 @@ export function describeOperand(operand: Operand): string {
     case "constant":
       return formatPrice(operand.value);
     case "field":
-      return operand.name;
+      return FIELD_WORDS[operand.name] ?? operand.name.replaceAll("_", " ");
     case "indicator":
       return operand.period === undefined
-        ? operand.name.toUpperCase()
-        : `${operand.name.toUpperCase()} ${operand.period}`;
+        ? indicatorName(operand.name)
+        : `${indicatorName(operand.name)} ${operand.period}`;
   }
 }
 
@@ -345,11 +361,15 @@ export function describeOperand(operand: Operand): string {
 export function describeCondition(
   instrumentLabel: string,
   operatorLabel: string,
-  condition: { left: Operand; right: Operand },
+  condition: { left: Operand; right: Operand; op?: string },
   target: number | null | undefined,
 ): string {
   if (condition.right.kind === "constant") {
-    return describeRule(instrumentLabel, operatorLabel, target);
+    if (isPriceLevel(condition)) return describeRule(instrumentLabel, operatorLabel, target);
+    if (CANDLE_ONLY_OPERATORS.has(condition.op ?? "")) {
+      return `${instrumentLabel} ${condition.op?.startsWith("rise") ? "rises" : "falls"} ${condition.right.value}%`.trim();
+    }
+    return `${instrumentLabel} ${describeOperand(condition.left)} ${operatorLabel} ${condition.right.value}`.trim();
   }
   const sides = `${describeOperand(condition.left)} ${operatorLabel} ${describeOperand(condition.right)}`;
   return sides.replace(/\s+/g, " ").trim();
@@ -360,14 +380,28 @@ export function suggestName(
   symbol: string,
   operatorLabel: string,
   value: number | null | undefined,
-  operands?: { left: Operand; right: Operand },
+  operands?: { left: Operand; right: Operand; op?: string },
 ): string {
   if (!symbol) return "";
   // An operand-vs-operand rule names both of its sides; the level form below
   // would have no price to put after the operator.
-  if (operands && operands.right.kind !== "constant") {
+  if (operands && (operands.right.kind !== "constant" || !isPriceLevel(operands))) {
     return describeCondition(symbol, operatorLabel, operands, value).replace(/\s+/g, " ").trim();
   }
   const target = value === null || value === undefined ? "" : formatPrice(value).replace("₹", "");
   return `${symbol} ${operatorLabel} ${target}`.replace(/\s+/g, " ").trim();
+}
+
+/** What the alert will do, in one sentence, exactly as it will be saved. */
+export function summarizeAlert(draft: AlertDraft, label: string): string {
+  const [first, ...rest] = draft.conditions;
+  if (!first) return "";
+  const target = first.right.kind === "constant" ? first.right.value : null;
+  let rule = describeCondition(label, OPERATOR_LABELS[first.op] ?? first.op, first, target);
+  // A rule about two lines does not name the instrument, so the sentence does.
+  if (first.right.kind !== "constant" && label) rule = `${label} ${rule}`;
+  const extra = rest.length + draft.anyConditions.length + draft.notConditions.length;
+  if (extra) rule += `, with ${extra} more ${extra === 1 ? "condition" : "conditions"}`;
+  if (draft.clock === "candle_close") rule += `, on ${candleWords(draft.timeframe)} candles`;
+  return describeFrequency(draft.alert, rule);
 }

@@ -103,7 +103,7 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
             secret_env names a server-side environment variable resolved at send time. The secret
             value is never stored here and never returned by the API.
           </p>
-          {configError ? <p className="text-xs text-rose-300">{configError}</p> : null}
+          {configError ? <p className="text-xs text-loss">{configError}</p> : null}
         </div>
         <Button
           className="mt-3"
@@ -129,7 +129,7 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
           Save channel
         </Button>
         {upsert.error ? (
-          <p className="mt-2 text-xs text-rose-300">
+          <p className="mt-2 text-xs text-loss">
             {alertsErrorMessage(upsert.error, "Could not save the channel.")}
           </p>
         ) : null}
@@ -169,7 +169,7 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
                 {/* Sending a real message is a deliberate two-step action. */}
                 {revealedFor === channel.channel_id ? (
                   <span className="flex items-center gap-2">
-                    <span className="text-xs text-amber-300">This sends a real message.</span>
+                    <span className="text-xs text-warn">This sends a real message.</span>
                     <Button
                       size="xs"
                       disabled={test.isPending}
@@ -385,12 +385,12 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
           Create token
         </Button>
         {presetsQuery.error ? (
-          <p className="mt-2 text-xs text-rose-300">
+          <p className="mt-2 text-xs text-loss">
             {alertsErrorMessage(presetsQuery.error, "Could not load the presets.")}
           </p>
         ) : null}
         {create.error ? (
-          <p className="mt-2 text-xs text-rose-300">
+          <p className="mt-2 text-xs text-loss">
             {alertsErrorMessage(create.error, "Could not create the token.")}
           </p>
         ) : null}
@@ -425,7 +425,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
                   // Surfaced rather than hidden: a mismatched scope silently
                   // reads an empty alerts view, which looks like "nothing is
                   // configured" instead of "wrong scope".
-                  <p className="mt-1 text-xs text-amber-300">
+                  <p className="mt-1 text-xs text-warn">
                     This token is for a different account, so it will see different alerts, or none.
                   </p>
                 ) : null}
@@ -449,7 +449,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
       )}
 
       {revoke.error ? (
-        <p className="text-xs text-rose-300">
+        <p className="text-xs text-loss">
           {alertsErrorMessage(revoke.error, "Could not turn off the token.")}
         </p>
       ) : null}
@@ -519,7 +519,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
           <p className="text-xs text-muted-foreground">
             The fields this source may send. Plain numbers and text only.
           </p>
-          {schemaError ? <p className="text-xs text-rose-300">{schemaError}</p> : null}
+          {schemaError ? <p className="text-xs text-loss">{schemaError}</p> : null}
         </div>
         <Button
           className="mt-3"
@@ -549,7 +549,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
           Add
         </Button>
         {create.error ? (
-          <p className="mt-2 text-xs text-rose-300">
+          <p className="mt-2 text-xs text-loss">
             {alertsErrorMessage(create.error, "Could not add the data source.")}
           </p>
         ) : null}
@@ -685,7 +685,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
       )}
 
       {revoke.error || issueCredential.error || revokeCredential.error ? (
-        <ul className="flex flex-col gap-1 text-xs text-rose-300">
+        <ul className="flex flex-col gap-1 text-xs text-loss">
           {revoke.error ? <li>{alertsErrorMessage(revoke.error, "Could not remove the data source.")}</li> : null}
           {issueCredential.error ? (
             <li>{alertsErrorMessage(issueCredential.error, "Could not create a key.")}</li>
@@ -741,7 +741,7 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
         {credentialsQuery.isLoading ? (
           <Skeleton className="h-16 w-full rounded-lg" />
         ) : credentialsQuery.error ? (
-          <p className="text-xs text-rose-300">
+          <p className="text-xs text-loss">
             {alertsErrorMessage(credentialsQuery.error, "Could not load keys.")}
           </p>
         ) : credentials.length === 0 ? (
@@ -783,7 +783,7 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
         {valuesQuery.isLoading ? (
           <Skeleton className="h-16 w-full rounded-lg" />
         ) : valuesQuery.error ? (
-          <p className="text-xs text-rose-300">
+          <p className="text-xs text-loss">
             {alertsErrorMessage(valuesQuery.error, "Could not load values.")}
           </p>
         ) : values.length === 0 ? (
@@ -865,7 +865,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
           </ul>
         )}
         {runtime.startup_error ? (
-          <p className="mt-2 text-sm text-rose-300">startup error: {runtime.startup_error}</p>
+          <p className="mt-2 text-sm text-loss">startup error: {runtime.startup_error}</p>
         ) : null}
       </Panel>
 

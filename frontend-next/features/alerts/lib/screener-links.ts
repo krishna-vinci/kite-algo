@@ -1,4 +1,4 @@
-/** Keep the account resolved by AlertsScopeGate when leaving the classic library. */
+/** Keep the account resolved by AlertsScopeGate when leaving the market scans. */
 export function screenerLinks(scope: string | null) {
   const account = scope ? `scope=${encodeURIComponent(scope)}` : "";
   const extra = account ? `&${account}` : "";

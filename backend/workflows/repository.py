@@ -79,6 +79,92 @@ def _is_postgres(session: Any) -> bool:
     return bind is not None and getattr(getattr(bind, "dialect", None), "name", "") == "postgresql"
 
 
+#: At most one revision per workflow is in force. ``paused``
+#: (including universe alerts with changing members) is in force but not
+#: executed: every reader selecting ``active`` skips it.
+IN_FORCE_STATUSES = ("active", "paused")
+#: Subscription states that never go back to ``active``.
+TERMINAL_SUBSCRIPTION_STATES = ("expired", "completed")
+
+
+def _lock_workflow(session: Any, workflow_id: str) -> None:
+    """Serialize lifecycle changes per workflow (no-op on SQLite)."""
+    if _is_postgres(session):
+        session.execute(select(Workflow.id).where(Workflow.id == workflow_id).with_for_update())
+
+
+def _stop_subscriptions(
+    session: Any, workflow_id: str, *, keep_revision_id: Optional[str] = None
+) -> None:
+    """Park the active subscriptions of archived/replaced revisions."""
+    revisions = select(WorkflowRevision.id).where(WorkflowRevision.workflow_id == workflow_id)
+    if keep_revision_id is not None:
+        revisions = revisions.where(WorkflowRevision.id != keep_revision_id)
+    session.execute(
+        update(AlertSubscription)
+        .where(
+            AlertSubscription.revision_id.in_(revisions),
+            AlertSubscription.state == "active",
+        )
+        .values(state="paused")
+        .execution_options(synchronize_session="fetch")
+    )
+
+
+def pause_held(session: Any, workflow_id: str, revision_id: str) -> bool:
+    """Read under lock. A stale sync or edit cannot revive a withdrawn revision."""
+    _lock_workflow(session, workflow_id)
+    status = session.execute(
+        select(WorkflowRevision.status).where(
+            WorkflowRevision.workflow_id == workflow_id,
+            WorkflowRevision.id == revision_id,
+        )
+    ).scalar_one_or_none()
+    if status not in IN_FORCE_STATUSES:
+        raise DomainConflict("The workflow changed. Refresh before continuing.")
+    if status == "paused":
+        return True
+    live = [
+        state
+        for state, config in session.execute(
+            select(AlertSubscription.state, AlertSubscription.config).where(
+                AlertSubscription.revision_id == revision_id,
+                AlertSubscription.state.notin_(TERMINAL_SUBSCRIPTION_STATES),
+            )
+        ).all()
+        if not (config or {}).get("universe_departed")
+    ]
+    return bool(live) and all(state == "paused" for state in live)
+
+
+def _set_live_subscriptions(session: Any, revision_id: str, state: str) -> int:
+    """Move a revision's live subscriptions to ``state``; returns how many.
+
+    Terminal rows are excluded in the UPDATE itself, so a completion committed
+    concurrently is never overwritten. Departed universe members stay paused:
+    only the membership sync may re-admit them.
+    """
+    rows = session.execute(
+        select(AlertSubscription.id, AlertSubscription.config).where(
+            AlertSubscription.revision_id == revision_id,
+            AlertSubscription.state.notin_(TERMINAL_SUBSCRIPTION_STATES),
+        )
+    ).all()
+    ids = [sub_id for sub_id, config in rows if not (config or {}).get("universe_departed")]
+    if not ids:
+        return 0
+    result = session.execute(
+        update(AlertSubscription)
+        .where(
+            AlertSubscription.id.in_(ids),
+            AlertSubscription.state.notin_(TERMINAL_SUBSCRIPTION_STATES),
+        )
+        .values(state=state)
+        .execution_options(synchronize_session="fetch")
+    )
+    return int(result.rowcount or 0)
+
+
 # ---------------------------------------------------------------------------
 # domain errors
 # ---------------------------------------------------------------------------
@@ -129,7 +215,7 @@ class WorkflowRevision(Base):
     revision = Column(Integer, nullable=False)
     canonical_hash = Column(String(64), nullable=False, index=True)
     document = Column(JSON, nullable=False, default=dict)
-    status = Column(String(16), nullable=False, default="draft")  # draft|active|archived
+    status = Column(String(16), nullable=False, default="draft")  # draft|active|paused|archived
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
     activated_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -442,13 +528,15 @@ class SqlAlchemyWorkflowRepository:
         db: Optional[Session] = None,
         now: Optional[datetime] = None,
     ):
-        """Activate one revision, archiving every other active revision.
+        """Activate one revision, archiving every other in-force revision.
 
-        Accepts revisions in status ``draft`` **or** ``archived``: rolling back
-        to an older revision re-activates it. An already-active revision (or a
-        revision of another workflow) raises :class:`DomainConflict`; the
-        single-active invariant is always preserved. Activating also un-archives
-        the workflow itself.
+        Accepts revisions in status ``draft``, ``archived`` (rollback) or
+        ``paused``. An already-active revision (or a revision of another
+        workflow) raises :class:`DomainConflict`; the single-active invariant
+        is always preserved. Activating also un-archives the workflow itself.
+
+        Replaced revisions' active subscriptions are parked, and the target's
+        parked ones are re-armed; completed/expired ones stay that way.
         """
         if db is not None:
             return self._activate_revision(db, workflow_id, revision_id, now)
@@ -473,19 +561,25 @@ class SqlAlchemyWorkflowRepository:
             raise DomainConflict(
                 f"revision {revision_id} does not belong to workflow {workflow_id}"
             )
-        if revision.status not in ("draft", "archived"):
+        previous_status = revision.status
+        if previous_status not in ("draft", "archived", "paused"):
             raise DomainConflict(
-                f"revision {revision_id} is {revision.status!r}; only draft or "
-                "archived revisions can be activated"
+                f"revision {revision_id} is {revision.status!r}; only draft, "
+                "archived or paused revisions can be activated"
             )
-        # Serialize concurrent activations per workflow on Postgres.
-        if _is_postgres(session):
-            session.execute(select(Workflow.id).where(Workflow.id == workflow_id).with_for_update())
+        _lock_workflow(session, workflow_id)
         session.execute(
             update(WorkflowRevision)
-            .where(WorkflowRevision.workflow_id == workflow_id, WorkflowRevision.status == "active")
+            .where(
+                WorkflowRevision.workflow_id == workflow_id,
+                WorkflowRevision.id != revision_id,
+                WorkflowRevision.status.in_(IN_FORCE_STATUSES),
+            )
             .values(status="archived")
         )
+        _stop_subscriptions(session, workflow_id, keep_revision_id=revision_id)
+        if previous_status != "draft":
+            _set_live_subscriptions(session, revision_id, "active")
         revision.status = "active"
         revision.activated_at = timestamp
         # Reactivation (e.g. rollback after archive) un-archives the workflow.
@@ -493,6 +587,121 @@ class SqlAlchemyWorkflowRepository:
         workflow.updated_at = timestamp
         session.flush()
         return revision
+
+    def set_workflow_paused(self, workflow_id: str, paused: bool, *, db: Session):
+        """Pause/resume the in-force revision; the caller owns the transaction.
+
+        Fixed alerts pause through subscriptions. Screeners and universe
+        alerts also keep the pause on the revision so that losing every
+        member cannot reset the operator's choice.
+        Returns ``(revision, subscriptions_updated)``.
+        """
+        _lock_workflow(db, workflow_id)
+        revision = db.execute(
+            select(WorkflowRevision)
+            .where(
+                WorkflowRevision.workflow_id == workflow_id,
+                WorkflowRevision.status.in_(IN_FORCE_STATUSES),
+            )
+            .order_by(WorkflowRevision.activated_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if revision is None:
+            raise DomainConflict("Workflow has no active revision")
+        state = "paused" if paused else "active"
+        updated = _set_live_subscriptions(db, revision.id, state)
+        on_revision = (
+            bool((revision.document or {}).get("screener"))
+            or bool((revision.document or {}).get("universe"))
+            or revision.status == "paused"
+        )
+        if not on_revision and not updated and db.execute(
+            select(AlertSubscription.id)
+            .where(
+                AlertSubscription.revision_id == revision.id,
+                AlertSubscription.state.in_(TERMINAL_SUBSCRIPTION_STATES),
+            )
+            .limit(1)
+        ).first():
+            raise DomainConflict(
+                "Workflow has already finished; there is nothing to pause or resume"
+            )
+        if on_revision or not updated:
+            revision.status = state
+        db.flush()
+        return revision, updated
+
+    def watch_again(self, workflow_id: str, *, db: Session) -> int:
+        """Restart the finished one-time alerts of the revision in force.
+
+        History is kept. Each one starts like a new alert: the first check only
+        records where the price is, so a level already passed must be crossed
+        again. ``last_bar_ts`` survives so an old candle is not checked twice.
+        """
+        _lock_workflow(db, workflow_id)
+        revision = db.execute(
+            select(WorkflowRevision).where(
+                WorkflowRevision.workflow_id == workflow_id,
+                WorkflowRevision.status == "active",
+            )
+        ).scalar_one_or_none()
+        if revision is None:
+            raise DomainConflict("This alert is not switched on. Resume it first.")
+        rows = db.execute(
+            select(AlertSubscription.id, AlertSubscription.config).where(
+                AlertSubscription.revision_id == revision.id,
+                AlertSubscription.state == "completed",
+            )
+        ).all()
+        ids = [sub_id for sub_id, config in rows if not (config or {}).get("universe_departed")]
+        if not ids:
+            raise DomainConflict("Nothing to restart: this alert has not finished.")
+        if pause_held(db, workflow_id, revision.id):
+            raise DomainConflict("This alert is paused. Resume it first.")
+        from backend.alerts.engine import _parse_dt
+
+        now = _utcnow()
+        for alert in (revision.document or {}).get("alerts") or []:
+            ends = alert.get("expires_at") if isinstance(alert, dict) else None
+            moment = _parse_dt(ends)
+            if moment is not None and moment <= now:
+                raise DomainConflict("This alert has passed its end date. Edit the date first.")
+        for checkpoint in db.execute(
+            select(EvaluationCheckpoint).where(EvaluationCheckpoint.subscription_id.in_(ids))
+        ).scalars():
+            last_bar = (checkpoint.state or {}).get("last_bar_ts")
+            checkpoint.state = {"last_bar_ts": last_bar} if last_bar else {}
+        db.execute(
+            update(AlertSubscription)
+            .where(AlertSubscription.id.in_(ids), AlertSubscription.state == "completed")
+            .values(state="active")
+            .execution_options(synchronize_session="fetch")
+        )
+        db.flush()
+        return len(ids)
+
+    def archive_workflow(
+        self, workflow_id: str, *, db: Session, now: Optional[datetime] = None
+    ) -> int:
+        """Archive a workflow and its revisions, and stop its subscriptions.
+
+        The caller owns the transaction. Returns how many revisions changed.
+        """
+        workflow = db.get(Workflow, workflow_id)
+        if workflow is None:
+            raise KeyError(workflow_id)
+        _lock_workflow(db, workflow_id)
+        workflow.archived_at = now or _utcnow()
+        result = db.execute(
+            update(WorkflowRevision)
+            .where(
+                WorkflowRevision.workflow_id == workflow_id,
+                WorkflowRevision.status != "archived",
+            )
+            .values(status="archived")
+        )
+        _stop_subscriptions(db, workflow_id)
+        return int(result.rowcount or 0)
 
     def get_workflow(self, workflow_id: str, *, db: Optional[Session] = None):
         if db is not None:

@@ -14,11 +14,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  indicatorOperand,
   operatorGroup,
   operatorLabel,
   type Condition,
   type Operand,
 } from "@/features/alerts/lib/authoring";
+import { describeOperand, indicatorName } from "@/features/alerts/lib/plain-language";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 
 type OperandEditorProps = Readonly<{
@@ -34,22 +36,22 @@ function OperandEditor({ value, onChange, capabilities, label }: OperandEditorPr
     value.kind === "indicator" ? capabilities.features[value.name]?.params?.period : undefined;
 
   return (
-    <div className="flex items-start gap-2">
+    <div className="flex flex-wrap items-start gap-2">
       <Select
         value={value.kind}
         onValueChange={(kind) => {
           if (kind === "constant") onChange({ kind: "constant", value: 0 });
           else if (kind === "field") onChange({ kind: "field", name: capabilities.fields[0] ?? "close" });
-          else onChange({ kind: "indicator", name: indicatorOptions[0] ?? "rsi" });
+          else onChange(indicatorOperand(indicatorOptions.includes("rsi") ? "rsi" : indicatorOptions[0] ?? "rsi", capabilities.features));
         }}
       >
         <SelectTrigger size="sm" aria-label={`${label} kind`} className="w-[9rem]">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="constant">value</SelectItem>
-          <SelectItem value="field">bar field</SelectItem>
-          <SelectItem value="indicator">indicator</SelectItem>
+          <SelectItem value="constant">a number</SelectItem>
+          <SelectItem value="field">price or volume</SelectItem>
+          <SelectItem value="indicator">an indicator</SelectItem>
         </SelectContent>
       </Select>
 
@@ -72,7 +74,7 @@ function OperandEditor({ value, onChange, capabilities, label }: OperandEditorPr
           <SelectContent>
             {capabilities.fields.map((field) => (
               <SelectItem key={field} value={field}>
-                {field}
+                {describeOperand({ kind: "field", name: field })}
               </SelectItem>
             ))}
           </SelectContent>
@@ -83,7 +85,7 @@ function OperandEditor({ value, onChange, capabilities, label }: OperandEditorPr
         <>
           <Select
             value={value.name}
-            onValueChange={(name) => onChange({ kind: "indicator", name })}
+            onValueChange={(name) => onChange(indicatorOperand(name, capabilities.features))}
           >
             <SelectTrigger size="sm" aria-label={`${label} indicator`} className="w-[9rem]">
               <SelectValue />
@@ -91,7 +93,7 @@ function OperandEditor({ value, onChange, capabilities, label }: OperandEditorPr
             <SelectContent>
               {indicatorOptions.map((indicator) => (
                 <SelectItem key={indicator} value={indicator}>
-                  {indicator}
+                  {indicatorName(indicator)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -104,7 +106,7 @@ function OperandEditor({ value, onChange, capabilities, label }: OperandEditorPr
                 className="w-[7rem]"
                 min={indicatorBounds.min}
                 max={indicatorBounds.max}
-                value={value.period ?? capabilities.features[value.name]?.defaults?.period ?? indicatorBounds.min}
+                value={value.period ?? ""}
                 onChange={(event) =>
                   onChange({ kind: "indicator", name: value.name, period: Number(event.target.value) })
                 }
@@ -140,6 +142,10 @@ type ConditionEditorProps = Readonly<{
   /** A group may be empty when it is optional (any/not); the `all` group may not. */
   allowEmpty?: boolean;
   addLabel?: string;
+  /** Row number of the first condition, when an earlier one is edited elsewhere. */
+  startIndex?: number;
+  /** Keeps ids and labels apart when one page shows several groups. */
+  group?: string;
 }>;
 
 /**
@@ -158,7 +164,10 @@ export function ConditionEditor({
   title,
   allowEmpty = false,
   addLabel = "Add condition",
+  startIndex = 0,
+  group: groupName,
 }: ConditionEditorProps) {
+  const prefix = groupName ? `${groupName}-` : "";
   const operatorEntries = Object.entries(operators ?? capabilities.operators);
 
   const updateAt = (index: number, next: Condition) => {
@@ -170,45 +179,47 @@ export function ConditionEditor({
   return (
     <div className="flex flex-col gap-3">
       {title ? (
-        <p className="text-xs text-muted-foreground/60">{title}</p>
+        <p className="text-sm font-medium">{title}</p>
       ) : null}
 
-      {conditions.map((condition, index) => {
+      {conditions.map((condition, position) => {
+        const index = position + startIndex;
+        const spoken = `${groupName ? `${groupName} ` : ""}condition ${index + 1}`;
         const group = operatorGroup(condition.op, capabilities.operators);
         const hysteresisAllowed = group === "level" && condition.right.kind === "constant";
         return (
           <div
-            key={index}
+            key={position}
             // The anchor the editor's own issue list links back to, so a
             // missing operand is one click from the row that can fix it.
-            id={`condition-row-${index}`}
+            id={`${prefix}condition-row-${index}`}
             className="flex flex-col gap-2 rounded-lg border border-border/60 bg-background/40 p-3"
           >
             <div className="flex flex-wrap items-end gap-3">
               <div className="flex flex-col gap-1">
-                <Label className="text-xs text-muted-foreground/60">
-                  Left
+                <Label className="text-xs text-muted-foreground">
+                  Compare
                 </Label>
                 <OperandEditor
-                  label={`condition ${index + 1} left`}
+                  label={`${spoken} left`}
                   value={condition.left}
                   capabilities={capabilities}
-                  onChange={(left) => updateAt(index, { ...condition, left })}
+                  onChange={(left) => updateAt(position, { ...condition, left })}
                 />
               </div>
 
               <div className="flex flex-col gap-1">
                 <Label
-                  htmlFor={`condition-op-${index}`}
-                  className="text-xs text-muted-foreground/60"
+                  htmlFor={`${prefix}condition-op-${index}`}
+                  className="text-xs text-muted-foreground"
                 >
-                  Operator
+                  Rule
                 </Label>
                 <Select
                   value={condition.op}
-                  onValueChange={(op) => updateAt(index, { ...condition, op })}
+                  onValueChange={(op) => updateAt(position, { ...condition, op })}
                 >
-                  <SelectTrigger id={`condition-op-${index}`} size="sm" className="w-[16rem]">
+                  <SelectTrigger id={`${prefix}condition-op-${index}`} size="sm" className="w-[16rem]">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -223,14 +234,14 @@ export function ConditionEditor({
               </div>
 
               <div className="flex flex-col gap-1">
-                <Label className="text-xs text-muted-foreground/60">
-                  Right
+                <Label className="text-xs text-muted-foreground">
+                  With
                 </Label>
                 <OperandEditor
-                  label={`condition ${index + 1} right`}
+                  label={`${spoken} right`}
                   value={condition.right}
                   capabilities={capabilities}
-                  onChange={(right) => updateAt(index, { ...condition, right })}
+                  onChange={(right) => updateAt(position, { ...condition, right })}
                 />
               </div>
 
@@ -238,9 +249,9 @@ export function ConditionEditor({
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                aria-label={`Remove condition ${index + 1}`}
+                aria-label={`Remove ${spoken}`}
                 disabled={!allowEmpty && conditions.length === 1}
-                onClick={() => onChange(conditions.filter((_, i) => i !== index))}
+                onClick={() => onChange(conditions.filter((_, i) => i !== position))}
               >
                 <Trash2Icon className="size-4" />
               </Button>
@@ -248,43 +259,40 @@ export function ConditionEditor({
 
             {group === "level" ? (
               <p className="text-xs text-muted-foreground">
-                This reports whether the condition is true right now. It does not report that it <em>became</em> true.
+                True whenever this holds, not only at the moment it changes.
               </p>
             ) : null}
 
             {hysteresisAllowed ? (
               <div className="flex flex-wrap items-center gap-2">
                 <Checkbox
-                  id={`condition-hysteresis-${index}`}
+                  id={`${prefix}condition-hysteresis-${index}`}
                   checked={Boolean(condition.hysteresis)}
                   onCheckedChange={(checked) =>
-                    updateAt(index, {
+                    updateAt(position, {
                       ...condition,
                       hysteresis: checked === true ? { release: 0 } : null,
                     })
                   }
                 />
-                <Label htmlFor={`condition-hysteresis-${index}`} className="text-xs">
-                  Hold until it passes back beyond a release level
+                <Label htmlFor={`${prefix}condition-hysteresis-${index}`} className="text-xs">
+                  Stay matched until it passes back beyond a second level
                 </Label>
                 {condition.hysteresis ? (
                   <Input
                     type="number"
                     step="any"
-                    aria-label={`condition ${index + 1} hysteresis release`}
+                    aria-label={`${spoken} hysteresis release`}
                     className="w-[9rem]"
                     value={condition.hysteresis.release}
                     onChange={(event) =>
-                      updateAt(index, {
+                      updateAt(position, {
                         ...condition,
                         hysteresis: { release: Number(event.target.value) },
                       })
                     }
                   />
                 ) : null}
-                <span className="text-xs text-muted-foreground">
-                  Constant release only: {capabilities.hysteresis.threshold}
-                </span>
               </div>
             ) : null}
           </div>

@@ -2,7 +2,7 @@
 
 import { AlertCircleIcon, CheckIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useMemo, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 
@@ -28,6 +28,7 @@ import { InstrumentPicker } from "@/features/alerts/components/instrument-picker
 import { OperatorIssueList } from "@/features/alerts/components/operator-issue-list";
 import { UniverseTargetingEditor } from "@/features/alerts/components/universe-targeting-editor";
 import { createAlertsWorkflow, patchAlertsWorkflow } from "@/features/alerts/api";
+import { alertsKeys } from "@/features/alerts/hooks/keys";
 import {
   useAlertsCapabilities,
   useAlertsChannels,
@@ -65,6 +66,7 @@ type ScreenerEditorProps = Readonly<{
 
 export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: ScreenerEditorProps) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const { classic, scopeQuery } = screenerLinks(scope);
   const capabilitiesQuery = useAlertsCapabilities(scope);
   const channelsQuery = useAlertsChannels(scope);
@@ -108,6 +110,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
       return response.workflow_id;
     },
     onMutate: () => setConflict(false),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: alertsKeys.all }),
     onSuccess: (workflowId) => router.push(`/alerts/screeners/${workflowId}${scopeQuery}`),
     onError: (error) => {
       if (error instanceof ApiClientError && error.status === 409) setConflict(true);
@@ -131,6 +134,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
   const backHref = isEditing ? `/alerts/screeners/${edit!.workflowId}${scopeQuery}` : classic;
   const acceptedExchanges = capabilities.session_exchanges[draft.session] ?? [];
   const storedFields = capabilities.screener.stored_data_fields;
+  const intraday = !draft.schedule.every.endsWith("d");
   const schedulerCalendars = capabilities.screener.schedule_calendars;
   const calendarBacked = schedulerCalendars.includes(draft.schedule.calendar);
 
@@ -143,7 +147,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
         backHref={backHref}
         onBack={attemptExit}
         trail={[
-          { label: isEditing ? "Screener" : "Classic screeners", href: backHref },
+          { label: isEditing ? "Screener" : "Screeners", href: backHref },
           { label: isEditing ? draft.name || "Edit screener" : "New screener" },
         ]}
       />
@@ -381,7 +385,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="flex flex-col gap-1">
-                <Label htmlFor="top-n">Ranked results kept (top_n)</Label>
+                <Label htmlFor="top-n">Keep the top</Label>
                 <Input
                   id="top-n"
                   type="number"
@@ -390,8 +394,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
                 />
               </div>
               <p className="self-end text-xs text-muted-foreground">
-                Tie-break is fixed by the server: {capabilities.screener.tie_break}. Equal scores
-                therefore still have one stable order.
+                Stocks with equal scores are listed by name.
               </p>
             </div>
           </div>
@@ -406,7 +409,14 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
                 <Select
                   value={draft.schedule.every}
                   onValueChange={(every) =>
-                    setDraft({ ...draft, schedule: { ...draft.schedule, every } })
+                    setDraft({
+                      ...draft,
+                      schedule: {
+                        ...draft.schedule,
+                        every,
+                        at: every.endsWith("d") ? draft.schedule.at || "session_close" : "",
+                      },
+                    })
                   }
                 >
                   <SelectTrigger id="schedule-every">
@@ -449,23 +459,30 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
                   </SelectContent>
                 </Select>
               </div>
-              <div className="flex flex-col gap-1">
-                <Label htmlFor="schedule-at">At</Label>
-                <Select
-                  value={draft.schedule.at || "session_close"}
-                  onValueChange={(at) => setDraft({ ...draft, schedule: { ...draft.schedule, at } })}
-                >
-                  <SelectTrigger id="schedule-at">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="session_close">session close</SelectItem>
-                    <SelectItem value="09:15">09:15 IST</SelectItem>
-                    <SelectItem value="12:00">12:00 IST</SelectItem>
-                    <SelectItem value="15:15">15:15 IST</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
+              {intraday ? (
+                <p className="self-end text-sm text-muted-foreground">
+                  During market hours only{draft.schedule.at && draft.schedule.at !== "session_close"
+                    ? `, starting at ${draft.schedule.at} IST` : ""}.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="schedule-at">At</Label>
+                  <Select
+                    value={draft.schedule.at || "session_close"}
+                    onValueChange={(at) => setDraft({ ...draft, schedule: { ...draft.schedule, at } })}
+                  >
+                    <SelectTrigger id="schedule-at">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="session_close">session close</SelectItem>
+                      <SelectItem value="09:15">09:15 IST</SelectItem>
+                      <SelectItem value="12:00">12:00 IST</SelectItem>
+                      <SelectItem value="15:15">15:15 IST</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
             </div>
 
             {/* The backend's own reason, shown rather than discovered at save
@@ -475,11 +492,11 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
                 <AlertCircleIcon />
                 <AlertTitle>This calendar cannot be scheduled</AlertTitle>
                 <AlertDescription>
-                  Only {schedulerCalendars.join(", ")} is calendar-backed. {capabilities.screener.schedule_note}
+                  Scheduled scans work for NSE stocks only.
                 </AlertDescription>
               </Alert>
             ) : (
-              <p className="text-xs text-muted-foreground">{capabilities.screener.schedule_note}</p>
+              <p className="text-xs text-muted-foreground">Scheduled scans work for NSE stocks only.</p>
             )}
 
             <div className="flex flex-col gap-1 sm:max-w-sm">
@@ -606,7 +623,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
 
                 <div className="flex flex-wrap gap-3">
                   {channels.length === 0 ? (
-                    <p className="text-xs text-rose-300">
+                    <p className="text-xs text-loss">
                       No notification channels are configured.{" "}
                       <Link className="underline" href="/alerts/operations">
                         Add one under Alerts → Operations
@@ -760,7 +777,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
                 bare
               />
             ) : (
-              <p className="flex items-center gap-2 text-sm text-emerald-300">
+              <p className="flex items-center gap-2 text-sm text-gain">
                 <CheckIcon className="size-4" /> No client-side problems found. The server still
                 validates on save.
               </p>

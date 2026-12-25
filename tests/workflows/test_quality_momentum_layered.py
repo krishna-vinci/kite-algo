@@ -234,7 +234,8 @@ def test_unknown_upstream_layer_blocks_firing(session_factory):
         Observation(ts=T0 + timedelta(minutes=5), epoch_id="candle", ltp=120, open=110,
                     high=120, low=110, close=120, volume=1000.0, final=True),
         features={
-            "ema:{\"period\":20}:close": 110.0,
+            # Still below the slow line, so the next bar is a genuine cross.
+            "ema:{\"period\":20}:close": 104.0,
             "ema:{\"period\":50}:close": 105.0,
             "sma:{\"period\":20}:volume@1": 500.0,
         },

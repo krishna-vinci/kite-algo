@@ -12,6 +12,9 @@ import type { MarketQuote } from "@/features/alerts/lib/market-stream";
 export type AlertState =
   | "archived"
   | "draft"
+  | "triggered"
+  | "expired"
+  | "scheduled"
   | "paused"
   | "needs-attention"
   | "market-closed"
@@ -28,6 +31,7 @@ export type AlertStateView = {
 };
 
 export type AlertStateInput = {
+  screener?: boolean;
   lifecycle: string | null | undefined;
   /** Server warnings; any error-severity warning outranks the other states. */
   hasErrorWarning?: boolean;
@@ -48,6 +52,15 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
       label: "Archived",
       tone: "neutral",
       hint: "Archived alerts are not checked.",
+    };
+  }
+  if (lifecycle === "triggered" || lifecycle === "expired") {
+    const fired = lifecycle === "triggered";
+    return {
+      state: lifecycle,
+      label: fired ? "Triggered" : "Expired",
+      tone: fired ? "positive" : "neutral",
+      hint: fired ? "This alert has finished. Open it to review its history." : "The alert period has ended.",
     };
   }
   if (input.hasErrorWarning) {
@@ -75,6 +88,9 @@ export function describeAlertState(input: AlertStateInput): AlertStateView {
     };
   }
 
+  if (input.screener) {
+    return { state: "scheduled", label: "Scheduled", tone: "neutral", hint: "Open the screener to check its latest run." };
+  }
   const freshness = input.quote?.freshness;
   if (freshness === "MARKET CLOSED") {
     return {

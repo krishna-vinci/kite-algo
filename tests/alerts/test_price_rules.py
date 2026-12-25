@@ -15,6 +15,7 @@ from backend.alerts.predicates import (
     cond_key,
     evaluate_condition,
     evaluate_stage,
+    feature_operand_id,
 )
 from backend.alerts.types import Condition, Operand, Stage
 
@@ -128,6 +129,52 @@ def test_crossing_at_exact_equality_fires():
     r3 = evaluate_condition(down, obs(101.0), {})
     r4 = evaluate_condition(down, obs(100.0), r3.state)
     assert r4.fired is True
+
+
+def _moving_cross_fires(op, pairs):
+    """Feed (close, sma) pairs through one cross condition."""
+    sma = Operand(kind="indicator", name="sma", params={"period": 5})
+    c = Condition(left=Operand(kind="field", name="close"), op=op, right=sma)
+    state, fires = {}, []
+    for close, level in pairs:
+        r = evaluate_condition(
+            c, obs(close=close, final=True), state, None, {feature_operand_id(sma): level}
+        )
+        state = r.state
+        fires.append(r.fired)
+    return fires
+
+
+def test_moving_level_cross_compares_each_side_with_its_own_time():
+    # Already above: the average jumping past the OLD close is not a cross.
+    assert _moving_cross_fires("crosses_above", [(100.0, 90.0), (102.0, 101.0)]) == [False, False]
+    # The average falling below an unchanged close is a cross.
+    assert _moving_cross_fires("crosses_above", [(100.0, 101.0), (100.0, 99.0)]) == [False, True]
+    # Equal, then beyond, fires once.
+    assert _moving_cross_fires(
+        "crosses_above", [(100.0, 100.0), (101.0, 100.0), (102.0, 100.0)]
+    ) == [False, True, False]
+    assert _moving_cross_fires(
+        "crosses_below", [(100.0, 100.0), (99.0, 100.0), (98.0, 100.0)]
+    ) == [False, True, False]
+
+
+def test_incomplete_final_bar_breaks_cross_and_percentage_comparisons():
+    assert _moving_cross_fires(
+        "crosses_above", [(99, 100), (100, None), (101, 100), (99, 100), (102, 100)]
+    ) == [False, False, False, False, True]
+    assert _bar_pct_fires("rises_pct", [95, None, 100, 105]) == [False, False, False, True]
+
+
+def test_moving_level_cross_without_saved_previous_level_does_not_fire():
+    sma = Operand(kind="indicator", name="sma", params={"period": 5})
+    c = Condition(left=Operand(kind="field", name="close"), op="crosses_above", right=sma)
+    state = {"conds": {key(c): {"prev": 99.0, "epoch_id": "e1"}}, "epoch_id": "e1"}
+    r = evaluate_condition(
+        c, obs(close=101.0, final=True), state, None, {feature_operand_id(sma): 100.0}
+    )
+    assert r.fired is False
+    assert csub(r, c)["prev_level"] == 100.0
 
 
 def test_level_ops_equality_is_fixed_per_operator():
@@ -434,6 +481,28 @@ def test_falls_pct_fires_on_threshold_cross():
     assert r2.matched is False and r2.fired is False
     r3 = evaluate_condition(c, obs(97.0), r2.state)
     assert r3.matched is True and r3.fired is True  # -3% vs baseline
+
+
+def _bar_pct_fires(op, closes):
+    c = cond(op, 2.0, left="close")
+    state, fires = {}, []
+    for close in closes:
+        r = evaluate_condition(c, obs(close=close, final=True), state)
+        state = r.state
+        fires.append(r.fired)
+    return fires
+
+
+def test_candle_pct_ops_compare_with_the_previous_completed_bar():
+    # 102 is +2% from the first bar but under 1% from the previous one.
+    assert _bar_pct_fires("rises_pct", [100.0, 101.0, 102.0, 105.0, 105.1]) == [
+        False, False, False, True, False,
+    ]
+    assert _bar_pct_fires("falls_pct", [100.0, 99.0, 98.0, 95.0]) == [
+        False, False, False, True,
+    ]
+    # No percentage exists from zero.
+    assert _bar_pct_fires("rises_pct", [0.0, 5.0, 6.0]) == [False, False, True]
 
 
 # --- within ---------------------------------------------------------------

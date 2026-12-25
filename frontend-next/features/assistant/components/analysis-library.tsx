@@ -5,7 +5,6 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type R
 import { flushSync } from "react-dom";
 
 import { Button } from "@/components/ui/button";
-import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import { AnalysisFields, control, filterConflict, filterLabel, isFilterList, type Analysis } from "@/features/assistant/components/analysis-fields";
 import { istTime } from "@/features/assistant/components/evidence";
 import { ResultView, scheduleLabel } from "@/features/assistant/components/workflows";
@@ -43,7 +42,7 @@ const EXAMPLES: { name: string; about: string; recipe: Partial<ScreenerRecipe> }
 const TABS: [Tab, string][] = [["mine", "My screeners"], ["draft", "Drafts"]];
 /** Other parts of the Screeners page. They share the one row of tabs. */
 export type LibrarySection = "rankings" | "classic";
-const SECTIONS: [LibrarySection, string][] = [["rankings", "Rankings"], ["classic", "Classic"]];
+const SECTIONS: [LibrarySection, string][] = [["rankings", "Rankings"], ["classic", "Market scans"]];
 const msg = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong.");
 const when = (v: string | null) => (v ? istTime(v) : "not scheduled");
 const kept = (days: number) => (days ? `Scheduled history kept ${days} days` : "Scheduled history not kept");
@@ -643,7 +642,6 @@ export function AnalysisLibrary({ draft = null, onDraftClose, section = null, on
 
   return (
     <div className="flex min-w-0 flex-col gap-3 pb-8">
-      <AlertsPageHeader backHref="/alerts" trail={[{ label: "Alerts", href: "/alerts" }, { label: "Screeners" }]} />
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Screeners</h1>

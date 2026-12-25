@@ -483,7 +483,7 @@ export function documentToScreenerDraft(
       schedule: {
         every: durationFromSeconds(schedule.every),
         calendar: String(schedule.calendar ?? "nse_equity"),
-        at: typeof schedule.at === "string" ? schedule.at : "session_close",
+        at: typeof schedule.at === "string" ? schedule.at : durationFromSeconds(schedule.every).endsWith("d") ? "session_close" : "",
       },
       rank: {
         by: rankBy,

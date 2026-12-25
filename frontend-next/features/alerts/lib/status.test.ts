@@ -68,6 +68,9 @@ describe("deriveFreshness", () => {
 });
 
 describe("deriveLifecycle", () => {
+  it.each(["triggered", "expired"] as const)("keeps %s out of the active list", (state) => {
+    expect(deriveLifecycle(workflow({ lifecycle_state: state }))).toBe(state);
+  });
   it("is archived when the workflow is archived, even with an active revision", () => {
     expect(
       deriveLifecycle(
@@ -147,6 +150,9 @@ describe("worstWarningSeverity", () => {
 });
 
 describe("deriveLifecycle", () => {
+  it.each(["triggered", "expired"] as const)("keeps %s out of the active list", (state) => {
+    expect(deriveLifecycle(workflow({ lifecycle_state: state }))).toBe(state);
+  });
   const base = {
     archived: false,
     workflow_id: "w",

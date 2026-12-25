@@ -46,6 +46,12 @@ describe("AppShell", () => {
     expect((await screen.findAllByLabelText("2 approvals waiting")).length).toBeGreaterThan(0);
   });
 
+  it("marks Screeners, not Alerts, on a screener page", () => {
+    const { desktop } = renderShell("/alerts/screeners/s-1");
+    expect(within(desktop).getByRole("link", { name: "Screeners" })).toHaveAttribute("aria-current", "page");
+    expect(within(desktop).getByRole("link", { name: "Alerts" })).not.toHaveAttribute("aria-current");
+  });
+
   it("keeps Safety two taps away on a phone", async () => {
     const { phone } = renderShell("/dashboard");
     await userEvent.setup().click(within(phone).getByRole("button", { name: "More" }));

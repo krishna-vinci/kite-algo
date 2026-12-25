@@ -168,6 +168,39 @@ def test_screener_only_fields_accepted_in_screener_documents():
     assert compiled.document.screener.rank.by.name == "turnover"
 
 
+def _compile_condition(left, op, right):
+    stages = [
+        {
+            "id": "scan",
+            "type": "filter",
+            "clock": "candle_close",
+            "timeframe": "1d",
+            "conditions": {"all": [{"left": left, "op": op, "right": right}]},
+        }
+    ]
+    return compile_document(parse_workflow_dict(_doc(VALID, stages=stages)))
+
+
+@pytest.mark.parametrize(
+    "left, op, right",
+    [
+        ({"value": 0}, "rises_pct", {"value": 2}),
+        ({"subtract": [5, 5]}, "falls_pct", {"value": 2}),
+        ({"value": 5}, "gt", {"value": 2}),
+        ({"value": 100}, "breaks_prev_high", {"field": "prev_day_high"}),
+    ],
+)
+def test_constant_left_side_is_rejected(left, op, right):
+    with pytest.raises(WorkflowValidationError) as exc:
+        _compile_condition(left, op, right)
+    assert any(i.where.endswith(".left") and "constant" in i.message for i in exc.value.issues)
+
+
+def test_constant_left_side_is_allowed_against_market_data():
+    _compile_condition({"value": 100}, "lt", {"field": "close"})
+    _compile_condition({"subtract": [{"field": "close"}, 5]}, "gt", {"value": 2})
+
+
 def test_reference_screener_fixture_compiles_and_round_trips():
     from pathlib import Path
 

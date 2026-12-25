@@ -1250,6 +1250,8 @@ async def build_alerts_components(
         from backend.workflows.catalog_token_map import CatalogTokenMap
 
         screener_history = PgCandleHistory(engine, CatalogTokenMap(session_factory))
+        from backend.strategies.market_session import verified_session_window
+
         screener_scheduler = ScreenerScheduler(
             session_factory=session_factory,
             workflow_repo=workflow_repo,
@@ -1267,11 +1269,7 @@ async def build_alerts_components(
             universe_service=worker.universe_service,
             fundamentals_loader=fundamentals_loader,
             channel_resolver=channel_resolver,
-            session_gate=(
-                lambda at, _provider=build_market_session_provider(engine): _provider(
-                    "nse_equity", "NSE:SCREENER", at
-                )
-            ),
+            session_hours=lambda day: verified_session_window("NSE", day),
             owner_id=f"{runtime_owner_id}:screener",
             poll_interval_s=float(os.environ.get("ALERTS_SCREENER_POLL_INTERVAL_S", "30")),
             lease_ttl_s=float(os.environ.get("ALERTS_SCREENER_LEASE_TTL_S", "300")),

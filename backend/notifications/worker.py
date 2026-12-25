@@ -73,6 +73,7 @@ from backend.notifications.message import (
     build_message,
     build_breadth_message,
     build_run_message,
+    build_screener_group_message,
     build_screener_message,
     format_event_time,
 )
@@ -229,6 +230,15 @@ def make_resolver(
                 subject, body = build_breadth_message(
                     workflow_name=workflow_name,
                     stage_id=str(evidence.get("stage_id") or "-"),
+                    evidence=evidence,
+                    event_id=event.id,
+                    ist_str=ist_str,
+                    utc_str=utc_str,
+                )
+            elif kind == "screener_attachment" and evidence.get("members"):
+                # One run changed several instruments: one grouped message.
+                subject, body = build_screener_group_message(
+                    screener_name=str(evidence.get("screener") or "screener"),
                     evidence=evidence,
                     event_id=event.id,
                     ist_str=ist_str,

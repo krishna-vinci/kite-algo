@@ -17,7 +17,7 @@
 
 import Link from "next/link";
 import { AlertCircleIcon, CheckIcon, InfoIcon, PlayIcon } from "lucide-react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
@@ -43,8 +43,10 @@ import {
   createAlertsWorkflow,
   fetchAlertsUniverse,
 } from "@/features/alerts/api";
+import { alertsKeys } from "@/features/alerts/hooks/keys";
 import { useAlertsCapabilities, useAlertsChannels } from "@/features/alerts/hooks/use-alerts-queries";
 import { exchangeOf, sessionForExchange, sessionLabel } from "@/features/alerts/lib/authoring";
+import { describeOperand } from "@/features/alerts/lib/plain-language";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import {
   DURATION_CHOICES,
@@ -67,6 +69,7 @@ function generatedName(universeNames: string[], condition: string, topN: number)
 
 export function QuickScreenerComposer({ scope }: { scope: string | null }) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const { classic, scopeQuery, advanced } = screenerLinks(scope);
   const capabilitiesQuery = useAlertsCapabilities(scope);
   const channelsQuery = useAlertsChannels(scope);
@@ -107,7 +110,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
   })();
 
   const conditionText = `${
-    draft.conditions[0]?.left.kind === "field" ? draft.conditions[0].left.name : "value"
+    draft.conditions[0]?.left.kind === "field" ? draft.conditions[0].left.name.replaceAll("_", " ") : "value"
   } ${
     { gt: "above", gte: "at or above", lt: "below", lte: "at or below" }[
       draft.conditions[0]?.op ?? ""
@@ -163,6 +166,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
       router.push(`/alerts/screeners/${created.workflow_id}${scopeQuery}`);
       return { kind: "saved" as const, workflowId: created.workflow_id };
     },
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: alertsKeys.all }),
     onSuccess: (result) => {
       if (result.kind !== "saved") setOutcome(result);
     },
@@ -192,12 +196,12 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
         backHref={classic}
         onBack={attemptExit}
         trail={[
-          { label: "Classic screeners", href: classic },
+          { label: "Screeners", href: classic },
           { label: "New screener" },
         ]}
       />
       <p className="text-sm text-muted-foreground">
-        Scan a universe, rank what qualifies, and run it on a schedule.
+        Choose a stock list, the rules a stock must meet, and how to rank what is left.
       </p>
 
       {outcome?.kind === "draft-saved" ? (
@@ -236,7 +240,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
 
       <Panel className="flex flex-col gap-5 p-5">
         <div className="flex flex-col gap-2">
-          <Label>Scan</Label>
+          <Label>Stocks to check</Label>
           <UniverseTargetingEditor
             scope={scope}
             value={draft.universe}
@@ -245,15 +249,14 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
         </div>
 
         <div className="flex flex-col gap-2">
-          <Label>Qualification</Label>
+          <Label>Keep stocks where</Label>
           <ConditionEditor
             conditions={draft.conditions}
             capabilities={capabilities}
             onChange={(conditions) => setDraft({ ...draft, conditions })}
           />
           <p className="text-xs text-muted-foreground">
-            Daily candles are used, so a symbol without stored history is reported as unavailable
-            rather than silently skipped.
+            Uses daily candles. A stock without enough history is listed as unavailable, not skipped.
           </p>
         </div>
 
@@ -272,7 +275,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
               <SelectContent>
                 {(storedFields.length ? storedFields : capabilities.fields).map((field) => (
                   <SelectItem key={field} value={field}>
-                    {field}
+                    {describeOperand({ kind: "field", name: field })}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -350,7 +353,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
             </Select>
           </div>
         </div>
-        <p className="text-xs text-muted-foreground">{capabilities.screener.schedule_note}</p>
+        <p className="text-xs text-muted-foreground">Scheduled scans work for NSE stocks only.</p>
 
         <div className="flex flex-col gap-2">
           <label className="flex items-center gap-2 text-sm" htmlFor="quick-notify-entry">
@@ -362,27 +365,26 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
               onChange={(event) => setNotifyEntry(event.target.checked)}
               disabled={enabledChannels.length === 0}
             />
-            Notify me when a symbol enters this list (optional)
+            Message me when a stock joins the result
           </label>
           {notifyEntry && enabledChannels.length ? (
             <p className="text-xs text-muted-foreground">
-              Sends to {enabledChannels[0].name} · {enabledChannels[0].provider}. The first
-              complete run only establishes the baseline, so it is silent.
+              Sends to {enabledChannels[0].name} ({enabledChannels[0].provider}). The first full run
+              sends nothing: it only records what already matches.
             </p>
           ) : null}
           {enabledChannels.length === 0 ? (
             <Alert role="status">
               <InfoIcon className="size-4" />
               <AlertDescription>
-                No notification destination is configured; the scan still runs and its results are
-                kept.
+                No Telegram or ntfy destination is set up. The scan still runs and keeps its results.
               </AlertDescription>
             </Alert>
           ) : null}
         </div>
 
         <div className="flex flex-col gap-2">
-          <Label htmlFor="quick-screener-session">Session</Label>
+          <Label htmlFor="quick-screener-session">Market</Label>
           <Select
             value={effectiveSession}
             onValueChange={(session) => {
@@ -403,8 +405,8 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
           </Select>
           <p className="text-xs text-muted-foreground">
             {inferredSession
-              ? `Set from the universe's instruments (${sessionLabel(inferredSession)}).`
-              : "Must match the instruments the universe resolves to."}
+              ? "Set from the stocks in your list."
+              : "Must match the stocks in your list."}
           </p>
         </div>
 
@@ -414,7 +416,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
             id="quick-screener-name"
             value={draft.name || generatedName(universeNamesEarly, conditionText, draft.top_n)}
             onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-            placeholder="Generated from the definition"
+            placeholder="Named for you"
           />
         </div>
 
@@ -433,7 +435,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
             onClick={() => create.mutate("activate")}
           >
             <PlayIcon className="size-4" />
-            {pending ? "Working…" : "Create and activate"}
+            {pending ? "Working…" : "Create scan"}
           </Button>
           <Button
             type="button"
@@ -447,7 +449,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
             className="text-xs underline text-muted-foreground"
             href={advanced}
           >
-            Need more conditions, attachments or a different clock? Use the advanced editor
+            More options
           </Link>
         </div>
       </Panel>

@@ -9,9 +9,9 @@ type StatusBadgeProps = Readonly<{
 }>;
 
 const toneClasses: Record<StatusTone, string> = {
-  positive: "border-emerald-400/30 bg-emerald-400/10 text-emerald-300",
-  warning: "border-amber-400/30 bg-amber-400/10 text-amber-300",
-  danger: "border-rose-400/30 bg-rose-400/10 text-rose-300",
+  positive: "border-gain/30 bg-gain/10 text-gain",
+  warning: "border-warn/30 bg-warn-soft text-warn",
+  danger: "border-loss/30 bg-loss/10 text-loss",
   neutral: "border-border/70 bg-background/60 text-muted-foreground",
 };
 

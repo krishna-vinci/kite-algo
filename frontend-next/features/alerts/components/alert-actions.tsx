@@ -197,7 +197,7 @@ export function DeleteWorkflowDialog({
     >
       <div className="w-full max-w-lg rounded-xl border border-border/70 bg-card p-5 shadow-lg">
         <div className="flex items-start gap-2">
-          <AlertTriangleIcon className="mt-0.5 size-4 text-rose-400" aria-hidden />
+          <AlertTriangleIcon className="mt-0.5 size-4 text-loss" aria-hidden />
           <div>
             <h2 className="text-sm font-semibold">Delete “{name}”?</h2>
             <p className="mt-1 text-xs text-muted-foreground">

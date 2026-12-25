@@ -17,6 +17,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { UnifiedAlertEditor } from "@/features/alerts/components/unified-alert-editor";
 import { useAlertsWorkflow } from "@/features/alerts/hooks/use-alerts-queries";
 import { AlertsMarketStreamProvider } from "@/features/alerts/hooks/use-market-stream";
+import { deriveLifecycle } from "@/features/alerts/lib/status";
 import { documentToDraft, emptyDraft } from "@/features/alerts/lib/authoring";
 
 export function AlertsEditPage({
@@ -68,6 +69,7 @@ export function AlertsEditPage({
           baseDocument: workflow.document ?? null,
           workflowName: workflow.name,
           yaml: workflow.yaml ?? null,
+          state: deriveLifecycle(workflow),
         }}
         initialDraft={initialDraft}
         conversionError={conversion.ok ? undefined : conversion.reason}

@@ -21,7 +21,7 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.api.routers.worker_shared import _require_action, require_worker_token
@@ -857,24 +857,21 @@ async def activate_workflow(
     )
 
 
-def _set_subscription_state(session_factory: Any, revision: WorkflowRevision, state: str) -> int:
-    session = session_factory()
-    try:
-        result = session.execute(
-            update(AlertSubscription)
-            .where(
-                AlertSubscription.revision_id == revision.id,
-                AlertSubscription.state.notin_(("expired", "completed")),
+def _change_workflow_state(session_factory, workflow_id, owner_id, *, paused):
+    with session_factory() as session:
+        _owned_workflow(session, workflow_id, owner_id)
+        try:
+            revision, updated = SqlAlchemyWorkflowRepository(session_factory).set_workflow_paused(
+                workflow_id, paused, db=session
             )
-            .values(state=state)
+        except DomainConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        result = WorkflowMutationResponse(
+            workflow_id=workflow_id, revision=int(revision.revision),
+            state="paused" if paused else "active", updated=updated,
         )
         session.commit()
-        return int(result.rowcount or 0)
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
+        return result
 
 
 async def pause_workflow(
@@ -883,21 +880,7 @@ async def pause_workflow(
     session_factory: Any = Depends(_alerts_db),
 ):
     _, owner_id = await _authorize(request, "workflows:write")
-    session = session_factory()
-    try:
-        _owned_workflow(session, workflow_id, owner_id)
-        revision = session.execute(
-            select(WorkflowRevision)
-            .where(WorkflowRevision.workflow_id == workflow_id, WorkflowRevision.status == "active")
-            .order_by(WorkflowRevision.activated_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-    finally:
-        session.close()
-    if revision is None:
-        raise HTTPException(status_code=409, detail="Workflow has no active revision")
-    updated = _set_subscription_state(session_factory, revision, "paused")
-    return WorkflowMutationResponse(workflow_id=workflow_id, revision=int(revision.revision), state="paused", updated=updated)
+    return _change_workflow_state(session_factory, workflow_id, owner_id, paused=True)
 
 
 async def resume_workflow(
@@ -906,21 +889,7 @@ async def resume_workflow(
     session_factory: Any = Depends(_alerts_db),
 ):
     _, owner_id = await _authorize(request, "workflows:write")
-    session = session_factory()
-    try:
-        _owned_workflow(session, workflow_id, owner_id)
-        revision = session.execute(
-            select(WorkflowRevision)
-            .where(WorkflowRevision.workflow_id == workflow_id, WorkflowRevision.status == "active")
-            .order_by(WorkflowRevision.activated_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-    finally:
-        session.close()
-    if revision is None:
-        raise HTTPException(status_code=409, detail="Workflow has no active revision")
-    updated = _set_subscription_state(session_factory, revision, "active")
-    return WorkflowMutationResponse(workflow_id=workflow_id, revision=int(revision.revision), state="active", updated=updated)
+    return _change_workflow_state(session_factory, workflow_id, owner_id, paused=False)
 
 
 async def archive_workflow(
@@ -933,16 +902,8 @@ async def archive_workflow(
     session = session_factory()
     try:
         workflow = _owned_workflow(session, workflow_id, owner_id)
-        workflow.archived_at = datetime.now(timezone.utc)
-        revisions_archived = int(
-            session.execute(
-                update(WorkflowRevision)
-                .where(
-                    WorkflowRevision.workflow_id == workflow_id,
-                    WorkflowRevision.status != "archived",
-                )
-                .values(status="archived")
-            ).rowcount or 0
+        revisions_archived = SqlAlchemyWorkflowRepository(session_factory).archive_workflow(
+            workflow_id, db=session
         )
         session.commit()
         return WorkflowMutationResponse(

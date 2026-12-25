@@ -150,7 +150,7 @@ describe("universe targeting", () => {
 
 describe("universeDraftIssues", () => {
   it("requires at least one named reference", () => {
-    expect(universeDraftIssues(emptyUniverseDraft()).join(" ")).toMatch(/at least one reference/);
+    expect(universeDraftIssues(emptyUniverseDraft()).join(" ")).toMatch(/Choose a stock list/);
   });
 
   it("rejects a blank reference — an empty name is not a wildcard", () => {
@@ -159,7 +159,7 @@ describe("universeDraftIssues", () => {
       exclude: [],
       deduplicate: true,
     });
-    expect(issues.join(" ")).toMatch(/needs a name/);
+    expect(issues.join(" ")).toMatch(/for every row/);
   });
 
   it("accepts a fully specified expression", () => {

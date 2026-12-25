@@ -180,7 +180,7 @@ export function WorkflowDeliveriesPanel({
                       <TableCell className="text-sm">
                         {delivery.attempts}
                         {delivery.last_error ? (
-                          <span className="ml-2 text-xs text-rose-300" title={delivery.last_error}>
+                          <span className="ml-2 text-xs text-loss" title={delivery.last_error}>
                             last error
                           </span>
                         ) : null}

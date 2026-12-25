@@ -57,7 +57,7 @@ export function OneTimeSecretDialog({
           >
             {secret ?? "—"}
           </code>
-          <p className="text-xs text-rose-300">
+          <p className="text-xs text-loss">
             This is the only time this value is shown. It is stored as a hash and cannot be shown again. If you lose it, revoke this credential and issue a new one.
           </p>
         </div>

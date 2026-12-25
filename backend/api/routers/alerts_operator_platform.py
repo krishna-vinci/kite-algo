@@ -17,6 +17,7 @@ concurrency.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -40,6 +41,7 @@ from backend.api.schemas.universes import (
     UniverseRevisionsResponse,
     UniverseSummary,
 )
+from backend.api.services.alert_triggers import list_triggers
 from backend.api.services.alerts_operator import require_operator_scope
 from backend.api.services.csrf import enforce_same_origin
 from backend.api.routers.worker_signals import (
@@ -58,6 +60,26 @@ def _iso(value: Any) -> Optional[str]:
     if hasattr(value, "isoformat"):
         return value.isoformat()
     return str(value)
+
+
+# ---------------------------------------------------------------------------
+# trigger feed
+# ---------------------------------------------------------------------------
+
+
+@router.get("/triggers")
+def trigger_feed(
+    scope: str = Depends(require_operator_scope),
+    session_factory: Any = Depends(_alerts_db),
+    limit: int = Query(50, ge=1, le=200),
+    before: Optional[datetime] = Query(None),
+    workflow_id: Optional[str] = Query(None),
+):
+    """What fired and why, newest first. History of archived rules is kept."""
+    with session_factory() as session:
+        return {"ok": True, "scope": scope, **list_triggers(
+            session, scope, limit=limit, before=before, workflow_id=workflow_id
+        )}
 
 
 # ---------------------------------------------------------------------------

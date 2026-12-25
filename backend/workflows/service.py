@@ -74,10 +74,12 @@ from backend.workflows.models import (
 from backend.workflows.parser import WorkflowParseError, parse_workflow_dict
 from backend.workflows.registry import stage_uses_fundamentals
 from backend.workflows.repository import (
+    TERMINAL_SUBSCRIPTION_STATES,
     ActiveSubscription,
     AlertSubscription,
     LeaseConflict,
     SqlAlchemyWorkflowRepository,
+    pause_held,
 )
 
 __all__ = ["HandleResult", "EvaluationService"]
@@ -369,6 +371,10 @@ class EvaluationService:
         guard keeps them silent until warmed); departed members are PAUSED
         with a visible reason — their event history is retained.
 
+        While the operator has the alert paused, new and rejoining members are
+        admitted PAUSED, so a membership change never resumes it. Members that
+        leave meanwhile are marked departed before a later Resume.
+
         A member that REJOINS is resumed, and its retained breadth
         contribution is cleared (Phase 4 F10): re-entry must not restore
         participation from before the departure, so the rule is honestly
@@ -393,10 +399,10 @@ class EvaluationService:
         owned = db is None
         session = db if db is not None else self.session_factory()
         try:
+            admitted_state = "paused" if pause_held(session, revision.workflow_id, revision.id) else "active"
             existing = session.execute(
                 select(AlertSubscription).where(
                     AlertSubscription.revision_id == revision.id,
-                    AlertSubscription.instrument_symbol == AlertSubscription.instrument_symbol,
                 )
             ).scalars().all()
             member_rows = [
@@ -413,7 +419,9 @@ class EvaluationService:
                 stage.id for stage in document.stages if stage.breadth is not None
             }
             for alert in document.alerts:
-                for (_alert_id, member), (symbol, exchange) in wanted.items():
+                for (alert_id, member), (symbol, exchange) in wanted.items():
+                    if alert_id != alert.id:
+                        continue
                     if (alert.id, member) in known_pairs:
                         # Already materialized. A row that had DEPARTED is
                         # rejoining: resume it and clear its retained
@@ -431,8 +439,10 @@ class EvaluationService:
                             config.pop("universe_departed", None)
                             if universe_revision is not None:
                                 config["universe_revision"] = universe_revision
-                            row.config = config
-                            row.state = "active"
+                            if not self._move_live_subscription(
+                                session, row.id, config=config, state=admitted_state
+                            ):
+                                continue
                             readmitted += 1
                             if alert.source in breadth_stage_ids:
                                 breadth_resets.append((alert.source, member))
@@ -457,7 +467,7 @@ class EvaluationService:
                             instrument_key=member,
                             trigger=alert.trigger,
                             config=config,
-                            state="active",
+                            state=admitted_state,
                         )
                     )
                     created += 1
@@ -467,12 +477,13 @@ class EvaluationService:
             for row in member_rows:
                 if (row.alert_id, row.instrument_key) in wanted_keys:
                     continue
-                if row.state == "active":
+                if row.state not in TERMINAL_SUBSCRIPTION_STATES and not row.config.get("universe_departed"):
                     config = dict(row.config or {})
                     config["universe_departed"] = True
-                    row.config = config
-                    row.state = "paused"
-                    departed += 1
+                    if self._move_live_subscription(
+                        session, row.id, config=config, state="paused"
+                    ):
+                        departed += 1
             if breadth_resets:
                 self._clear_breadth_contributions(
                     session,
@@ -500,6 +511,22 @@ class EvaluationService:
         finally:
             if owned:
                 session.close()
+
+    @staticmethod
+    def _move_live_subscription(
+        session: Session, subscription_id: str, *, config: dict, state: str
+    ) -> bool:
+        """Guarded state change: never overwrites a completed/expired row, even
+        one that finished after the caller read it."""
+        result = session.execute(
+            update(AlertSubscription)
+            .where(
+                AlertSubscription.id == subscription_id,
+                AlertSubscription.state.notin_(TERMINAL_SUBSCRIPTION_STATES),
+            )
+            .values(config=config, state=state)
+        )
+        return bool(result.rowcount)
 
     def _clear_breadth_contributions(
         self,

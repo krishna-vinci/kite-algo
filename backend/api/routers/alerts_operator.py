@@ -24,6 +24,7 @@ Design constraints, all deliberate:
 
 from __future__ import annotations
 
+import contextlib
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -32,6 +33,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select
 
+from backend.alerts.explain import describe_stage
 from backend.api.routers.worker_workflows import (
     _alerts_db,
     _parse_issues,
@@ -69,6 +71,9 @@ from backend.workflows.parser import (
     parse_workflow_yaml,
 )
 from backend.workflows.repository import (
+    IN_FORCE_STATUSES,
+    pause_held,
+    TERMINAL_SUBSCRIPTION_STATES,
     DomainConflict,
     IdempotencyConflict,
     RevisionConflict,
@@ -163,30 +168,33 @@ async def operator_capabilities(
 
 
 def _lifecycle_state(session: Any, workflow: Any, payload: Dict[str, Any]) -> str:
-    """The operator-facing lifecycle: archived | draft | paused | active.
-
-    Derived from the revision status AND the subscription states, because a
-    paused workflow keeps an active revision (that is what makes Resume cheap).
+    """The operator-facing lifecycle:
+    archived | draft | paused | active | triggered | expired.
     """
     if workflow.archived_at is not None:
         return "archived"
-    active = payload.get("active_revision") or {}
-    if active.get("revision_id") is None:
+    if payload.get("active_revision") is None:
         return "draft"
-    from backend.workflows.repository import AlertSubscription
+    return _lifecycle_states_for_workflows(session, [workflow.id]).get(
+        str(workflow.id), "active"
+    )
 
-    states = [
-        str(state)
-        for (state,) in session.execute(
-            select(AlertSubscription.state).where(
-                AlertSubscription.revision_id == active.get("revision_id")
-            )
-        ).all()
-    ]
-    live = [state for state in states if state not in ("expired", "completed")]
-    if live and all(state == "paused" for state in live):
+
+def _effective_lifecycle(revision: WorkflowRevision, states: List[str]) -> str:
+    """Lifecycle of an in-force revision, given its subscription states.
+
+    A screener is paused through its revision; an alert through its
+    subscriptions. An alert with nothing left to evaluate has finished, and must
+    not read as still watching.
+    """
+    if revision.status == "paused":
         return "paused"
-    return "active"
+    if _is_screener(revision) or not states:
+        return "active"
+    live = [state for state in states if state not in TERMINAL_SUBSCRIPTION_STATES]
+    if live:
+        return "paused" if all(state == "paused" for state in live) else "active"
+    return "triggered" if "completed" in states else "expired"
 
 
 def _rule_summary(document: Any) -> Optional[Dict[str, Any]]:
@@ -227,6 +235,16 @@ def _rule_summary(document: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def _rule_text(document: Any) -> str:
+    """Every rule that can fire (or select a stock), in plain words."""
+    fired = {alert.source for alert in document.alerts}
+    stages = [
+        stage for stage in document.stages
+        if stage.type != "feature" and (stage.id in fired or not fired or stage.type == "filter")
+    ]
+    return "; ".join(text for text in map(describe_stage, stages) if text)
+
+
 def _enrich_workflow(
     session: Any, workflow: WorkflowModel, session_factory: Any
 ) -> Dict[str, Any]:
@@ -242,7 +260,8 @@ def _enrich_workflow(
         .order_by(WorkflowRevision.revision.desc())
     ).scalars().all()
     latest = revisions[0] if revisions else None
-    active = next((r for r in revisions if r.status == "active"), None)
+    # The revision in force: a paused screener's own status is "paused".
+    active = next((r for r in revisions if r.status in IN_FORCE_STATUSES), None)
 
     summary: Dict[str, Any] = {
         "workflow_id": workflow.id,
@@ -304,6 +323,9 @@ def _enrich_workflow(
     # the wording, and anything that is not a simple field-vs-constant comparison
     # reports None rather than a half-description.
     summary["rule"] = _rule_summary(document)
+    summary["rule_text"] = _rule_text(document)
+    if document.screener is not None:
+        summary["schedule"] = document.screener.schedule.to_document_dict()
     summary["channels"] = sorted(
         {name for alert in document.alerts for name in (alert.channels or ())}
     )
@@ -395,6 +417,43 @@ def _freshness_for_workflows(
     return result
 
 
+def _activity_for_workflows(session: Any, workflow_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    """When each rule last fired, and when each scan last ran and how it ended."""
+    if not workflow_ids:
+        return {}
+    from backend.workflows.repository import SignalEvent
+    from backend.workflows.screener_repository import ScreenerRun
+
+    result: Dict[str, Dict[str, Any]] = {}
+    for workflow_id, fired_at in session.execute(
+        select(SignalEvent.workflow_id, func.max(SignalEvent.fired_at))
+        .where(SignalEvent.workflow_id.in_(workflow_ids))
+        .where(SignalEvent.occurrence_key.notlike("correction:%"))
+        .group_by(SignalEvent.workflow_id)
+    ).all():
+        result.setdefault(str(workflow_id), {})["last_fired_at"] = _iso(fired_at)
+    latest = (
+        select(ScreenerRun.workflow_id, func.max(ScreenerRun.created_at).label("newest"))
+        .where(ScreenerRun.workflow_id.in_(workflow_ids))
+        .group_by(ScreenerRun.workflow_id)
+        .subquery()
+    )
+    for run in session.execute(
+        select(ScreenerRun).join(
+            latest,
+            (ScreenerRun.workflow_id == latest.c.workflow_id)
+            & (ScreenerRun.created_at == latest.c.newest),
+        )
+    ).scalars():
+        result.setdefault(str(run.workflow_id), {})["last_run"] = {
+            "run_id": str(run.id),
+            "status": run.status,
+            "at": _iso(run.completed_at or run.created_at),
+            "failure_reason": run.failure_reason,
+        }
+    return result
+
+
 def _revision_summary(revision: Optional[WorkflowRevision]) -> Optional[Dict[str, Any]]:
     if revision is None:
         return None
@@ -435,38 +494,37 @@ def _instrument_summary(keys: List[str], document: Any) -> str:
 def _lifecycle_states_for_workflows(
     session: Any, workflow_ids: List[str]
 ) -> Dict[str, str]:
-    """Effective lifecycle per workflow, in one query for the whole page.
+    """Effective lifecycle per workflow, in two queries for the whole page.
 
-    Pause/Resume act on SUBSCRIPTIONS while the revision stays active, so the
-    revision status alone would tell the list "active" for a workflow the
+    Pausing an alert acts on SUBSCRIPTIONS while the revision stays active, so
+    the revision status alone would tell the list "active" for a workflow the
     operator explicitly paused — and the row would then offer the wrong action.
     """
     if not workflow_ids:
         return {}
-    from backend.workflows.repository import AlertSubscription, WorkflowRevision
+    from backend.workflows.repository import AlertSubscription
 
-    rows = session.execute(
-        select(
-            WorkflowRevision.workflow_id,
-            WorkflowRevision.id,
-            AlertSubscription.state,
-        )
-        .outerjoin(AlertSubscription, AlertSubscription.revision_id == WorkflowRevision.id)
+    revisions = session.execute(
+        select(WorkflowRevision)
         .where(WorkflowRevision.workflow_id.in_(workflow_ids))
-        .where(WorkflowRevision.status == "active")
-    ).all()
+        .where(WorkflowRevision.status.in_(IN_FORCE_STATUSES))
+    ).scalars().all()
     states: Dict[str, List[str]] = {}
-    for workflow_id, _revision_id, state in rows:
-        if state is None:
-            continue
-        states.setdefault(str(workflow_id), []).append(str(state))
+    for revision_id, state, config in session.execute(
+        select(
+            AlertSubscription.revision_id,
+            AlertSubscription.state,
+            AlertSubscription.config,
+        ).where(AlertSubscription.revision_id.in_([r.id for r in revisions]))
+    ).all():
+        # A departed universe member is parked by the sync, not by the operator.
+        if not (config or {}).get("universe_departed"):
+            states.setdefault(str(revision_id), []).append(str(state))
     return {
-        workflow_id: (
-            "paused"
-            if values and all(value == "paused" for value in values)
-            else "active"
+        str(revision.workflow_id): _effective_lifecycle(
+            revision, states.get(str(revision.id), [])
         )
-        for workflow_id, values in states.items()
+        for revision in revisions
     }
 
 
@@ -496,10 +554,14 @@ async def list_workflows(
         lifecycles = _lifecycle_states_for_workflows(
             session, [workflow.id for workflow in workflows]
         )
+        activity = _activity_for_workflows(
+            session, [workflow.id for workflow in workflows]
+        )
     for row in rows:
+        row.update(activity.get(row["workflow_id"], {}))
         row["freshness"] = freshness.get(row["workflow_id"], _empty_freshness())
         # Archived and never-activated rows keep their own state; the batch only
-        # distinguishes paused from active for rows that have an active revision.
+        # covers rows that have a revision in force.
         if row.get("archived"):
             row["lifecycle_state"] = "archived"
         elif row.get("active_revision") is None:
@@ -827,31 +889,19 @@ async def archive_workflow(
     scope: str = Depends(require_operator_scope),
     session_factory: Any = Depends(_alerts_db),
 ):
-    """Archive the workflow and every one of its revisions.
+    """Archive the workflow and every one of its revisions, and stop its alerts.
 
-    Same effect as the worker route: events and deliveries are RETAINED so an
-    archived workflow stays inspectable (spec E-30).
+    Events and deliveries are RETAINED so an archived workflow stays inspectable
+    (spec E-30).
     """
-    from datetime import datetime, timezone
-
-    from sqlalchemy import update
-
     enforce_same_origin(request)
     with session_factory() as session:
         workflow = session.get(WorkflowModel, workflow_id)
         if workflow is None or workflow.owner_id != scope:
             raise HTTPException(status_code=404, detail="Workflow not found")
-        workflow.archived_at = datetime.now(timezone.utc)
-        revisions_archived = int(
-            session.execute(
-                update(WorkflowRevision)
-                .where(
-                    WorkflowRevision.workflow_id == workflow_id,
-                    WorkflowRevision.status != "archived",
-                )
-                .values(status="archived")
-            ).rowcount or 0
-        )
+        revisions_archived = SqlAlchemyWorkflowRepository(
+            session_factory
+        ).archive_workflow(workflow_id, db=session)
         session.commit()
         archived_at = _iso(workflow.archived_at)
     return {
@@ -885,41 +935,51 @@ async def resume_workflow(
     return _set_state(request, workflow_id, scope, session_factory, "active")
 
 
+@router.post("/workflows/{workflow_id}/watch-again")
+def watch_workflow_again(
+    request: Request,
+    workflow_id: str,
+    scope: str = Depends(require_operator_scope),
+    session_factory: Any = Depends(_alerts_db),
+):
+    """Restart a one-time alert that has fired. Its history is kept."""
+    enforce_same_origin(request)
+    with session_factory() as session:
+        workflow = session.get(WorkflowModel, workflow_id)
+        if workflow is None or workflow.owner_id != scope or workflow.archived_at is not None:
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        try:
+            restarted = SqlAlchemyWorkflowRepository(session_factory).watch_again(
+                workflow_id, db=session
+            )
+        except DomainConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        session.commit()
+    return {"ok": True, "workflow_id": workflow_id, "state": "active", "updated": restarted}
+
+
 def _set_state(request: Request, workflow_id: str, scope: str, session_factory: Any, state: str):
-    from sqlalchemy import update
-
-    from backend.workflows.repository import AlertSubscription
-
     enforce_same_origin(request)
     with session_factory() as session:
         workflow = session.get(WorkflowModel, workflow_id)
         if workflow is None or workflow.owner_id != scope:
             raise HTTPException(status_code=404, detail="Workflow not found")
-        active = session.execute(
-            select(WorkflowRevision).where(
-                WorkflowRevision.workflow_id == workflow_id,
-                WorkflowRevision.status == "active",
-            )
-        ).scalar_one_or_none()
-        if active is None:
-            raise HTTPException(status_code=409, detail="Workflow has no active revision")
-        result = session.execute(
-            update(AlertSubscription)
-            .where(
-                AlertSubscription.revision_id == active.id,
-                AlertSubscription.state.notin_(("expired", "completed")),
-            )
-            .values(state=state)
-        )
+        try:
+            revision, updated = SqlAlchemyWorkflowRepository(
+                session_factory
+            ).set_workflow_paused(workflow_id, state == "paused", db=session)
+        except DomainConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         # Commit expires the instance on a default session, and the session is
-        # closed on exit: read the value while it is still attached.
-        revision_number = int(active.revision)
-        updated = int(result.rowcount or 0)
+        # closed on exit: read the values while it is still attached.
+        revision_number = int(revision.revision)
+        revision_status = str(revision.status)
         session.commit()
     return {
         "ok": True,
         "workflow_id": workflow_id,
         "revision": revision_number,
+        "revision_status": revision_status,
         "state": state,
         "updated": updated,
     }
@@ -1075,8 +1135,12 @@ async def activate_workflow(
     scope: str = Depends(require_operator_scope),
     session_factory: Any = Depends(_alerts_db),
     revision: Optional[int] = Query(None, ge=1),
+    keep_state: bool = Query(False),
 ):
     """Activate a revision (latest by default; an explicit one is the rollback path).
+
+    ``keep_state`` is the edit path: a paused alert stays paused, and saving
+    without a change is not an error.
 
     Re-validates the STORED document first, exactly as the worker route does, so
     an invalid stored revision never activates. Materialization delegates to
@@ -1115,6 +1179,32 @@ async def activate_workflow(
                 detail={"ok": False, "issues": [item.model_dump() for item in issues]},
             ) from exc
         target_id = target.id
+        in_force = session.execute(
+            select(WorkflowRevision.id)
+            .where(WorkflowRevision.workflow_id == workflow_id)
+            .where(WorkflowRevision.status.in_(IN_FORCE_STATUSES))
+        ).scalars().first() if keep_state else None
+        if in_force is not None and workflow.archived_at is None:
+            result = {
+                "ok": True,
+                "workflow_id": workflow_id,
+                "revision": int(target.revision),
+                "revision_id": target.id,
+                "canonical_hash": target.canonical_hash,
+                "subscriptions_created": 0,
+            }
+        else:
+            result = None
+
+    if result is not None:
+        if in_force != target_id:
+            try:
+                result["subscriptions_created"] = _replace_in_force(
+                    session_factory, workflow_id, target_id, in_force
+                )
+            except DomainConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return result
 
     repository = SqlAlchemyWorkflowRepository(session_factory)
     try:
@@ -1141,14 +1231,44 @@ async def activate_workflow(
     }
 
 
-#: Frequency → (trigger, reminder seconds). Mirrors the editor's three plain
-#: choices; "reminder" needs an interval because otherwise it means nothing.
+#: Frequency → (trigger, reminder seconds). Mirrors the editor's plain choices;
+#: "reminder" needs an interval because otherwise it means nothing. Only the
+#: engine's own ``reminder`` trigger repeats while a condition holds.
 FREQUENCY_TRIGGERS = {
     "once": ("once", None),
+    "daily": ("once_per_session", None),
     "repeated": ("on_transition", None),
-    "reminder": ("on_transition", None),
+    "reminder": ("reminder", None),
 }
 DEFAULT_REMINDER_INTERVAL_S = 900
+
+
+def _replace_in_force(
+    session_factory: Any, workflow_id: str, revision_id: str, expected_id: str
+) -> int:
+    """Put a revision in force WITHOUT changing whether the alert is paused.
+
+    One transaction: a paused alert is never observable as active in between.
+    Returns how many subscriptions were created.
+    """
+    from backend.workflows.service import EvaluationService
+
+    repository = SqlAlchemyWorkflowRepository(session_factory)
+    with session_factory() as session:
+        paused = pause_held(session, workflow_id, expected_id)
+        activated = repository.activate_revision(workflow_id, revision_id, db=session)
+        created = EvaluationService(repository, session_factory).ensure_subscriptions(
+            activated, db=session
+        )
+        session.flush()
+        # Returning to a definition that already fired must watch again, not
+        # come back finished. Nothing finished, or an end date passed: no change.
+        with contextlib.suppress(DomainConflict):
+            repository.watch_again(workflow_id, db=session)
+        if paused:
+            repository.set_workflow_paused(workflow_id, True, db=session)
+        session.commit()
+    return created
 
 
 @router.post("/workflows/{workflow_id}/notification-frequency")
@@ -1164,11 +1284,10 @@ async def set_notification_frequency(
     The operator's complaint that motivated this: "once" was only settable at
     creation, so an alert that fired once went quiet with no way to make it repeat
     without rebuilding it. This applies the change to the STORED document (merging
-    onto it, so nothing else is lost), and if the alert is currently active it
-    activates the new revision right away so the change takes effect now.
+    onto it, so nothing else is lost), and if the alert is in force the new
+    revision replaces it right away. A paused alert stays paused: Resume then
+    starts it with the new frequency.
     """
-    from backend.workflows.service import EvaluationService
-
     enforce_same_origin(request)
     frequency = str(payload.frequency or "").strip().lower()
     if frequency not in FREQUENCY_TRIGGERS:
@@ -1208,7 +1327,7 @@ async def set_notification_frequency(
             session.execute(
                 select(WorkflowRevision.id)
                 .where(WorkflowRevision.workflow_id == workflow_id)
-                .where(WorkflowRevision.status == "active")
+                .where(WorkflowRevision.status.in_(IN_FORCE_STATUSES))
             ).scalars().first()
         )
 
@@ -1253,10 +1372,7 @@ async def set_notification_frequency(
         reused_error: Optional[str] = None
         if active_revision_id is not None and active_revision_id != existing_row.id:
             try:
-                activated_revision = repository.activate_revision(workflow_id, existing_row.id)
-                EvaluationService(repository, session_factory).ensure_subscriptions(
-                    activated_revision
-                )
+                _replace_in_force(session_factory, workflow_id, existing_row.id, active_revision_id)
                 reused_activated = True
             except DomainConflict as exc:
                 reused_error = str(exc)
@@ -1303,13 +1419,12 @@ async def set_notification_frequency(
     activation_error: Optional[str] = None
     subscriptions_created = 0
     if active_revision_id is not None:
-        # The alert is switched on, so the change has to take effect now rather
+        # The alert is in force, so the change has to take effect now rather
         # than waiting for someone to activate the revision by hand.
         try:
-            activated_revision = repository.activate_revision(workflow_id, created_revision.id)
-            subscriptions_created = EvaluationService(
-                repository, session_factory
-            ).ensure_subscriptions(activated_revision)
+            subscriptions_created = _replace_in_force(
+                session_factory, workflow_id, created_revision.id, active_revision_id
+            )
             activated = True
         except DomainConflict as exc:
             activation_error = str(exc)

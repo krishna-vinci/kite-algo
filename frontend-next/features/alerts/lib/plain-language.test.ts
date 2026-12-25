@@ -68,7 +68,7 @@ describe("timeframes and evaluation", () => {
 });
 
 describe("notification frequency", () => {
-  it("maps the three choices onto the canonical trigger fields", () => {
+  it("maps the choices onto the canonical trigger fields", () => {
     const once = applyFrequency(trigger(), "once");
     expect(once.trigger).toBe("once");
     expect(once.reminder_interval_s).toBeNull();
@@ -77,22 +77,27 @@ describe("notification frequency", () => {
     expect(repeated.trigger).toBe("on_transition");
     expect(repeated.reminder_interval_s).toBeNull();
 
+    const daily = applyFrequency(trigger(), "daily");
+    expect(daily.trigger).toBe("once_per_session");
+
+    // Only the engine's own reminder trigger repeats while the condition holds.
     const reminder = applyFrequency(trigger(), "reminder");
-    expect(reminder.trigger).toBe("on_transition");
+    expect(reminder.trigger).toBe("reminder");
     expect(reminder.reminder_interval_s).toBe(900);
   });
 
   it("reads the stored trigger back into a choice", () => {
     expect(frequencyOf(trigger())).toBe("once");
     expect(frequencyOf(trigger({ trigger: "on_transition" }))).toBe("repeated");
-    expect(frequencyOf(trigger({ trigger: "on_transition", reminder_interval_s: 60 }))).toBe("reminder");
+    expect(frequencyOf(trigger({ trigger: "once_per_session" }))).toBe("daily");
+    expect(frequencyOf(trigger({ trigger: "reminder", reminder_interval_s: 60 }))).toBe("reminder");
   });
 
   it("explains the outcome, including the limits, in one sentence", () => {
     const sentence = describeFrequency(
       trigger({ cooldown_s: 300, max_per_session: 5, rearm_level: 125_000, rearm_direction: "below" }),
     );
-    expect(sentence).toContain("notified once");
+    expect(sentence).toContain("Tells you once");
     expect(sentence).toContain("every 5 minutes");
     expect(sentence).toContain("5 notifications a day");
     expect(sentence).toContain("becomes ready again");

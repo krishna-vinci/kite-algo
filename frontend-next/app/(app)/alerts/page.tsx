@@ -1,5 +1,5 @@
-import { AlertsListPage } from "@/features/alerts/components/alerts-list-page";
+import { AlertsPage } from "@/features/alerts/components/alerts-page";
 
-export default function AlertsPage() {
-  return <AlertsListPage />;
+export default function Page() {
+  return <AlertsPage />;
 }

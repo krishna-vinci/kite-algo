@@ -9,13 +9,10 @@
  * re-derives them inconsistently.
  */
 
-import type {
-  IssueSection,
-  ValidationState,
-} from "@/features/alerts/hooks/use-definition-validation";
+import type { IssueSection } from "@/features/alerts/hooks/use-definition-validation";
 import type { AlertsFreshness, AlertsWorkflowSummary } from "@/features/alerts/types";
 
-export type LifecycleState = "active" | "paused" | "draft" | "archived";
+export type LifecycleState = "active" | "paused" | "draft" | "archived" | "triggered" | "expired";
 
 export type StatusTone = "positive" | "warning" | "danger" | "neutral";
 
@@ -39,7 +36,8 @@ export function deriveLifecycle(workflow: AlertsWorkflowSummary): LifecycleState
   // The server reports the EFFECTIVE state; fall back to the revision status for
   // responses that predate it. Pausing keeps the revision active, so reading the
   // revision status alone showed "active" for a paused workflow.
-  const declared = (workflow as { lifecycle_state?: string | null }).lifecycle_state;
+  const declared = workflow.lifecycle_state;
+  if (declared === "triggered" || declared === "expired") return declared;
   if (declared === "archived" || declared === "draft" || declared === "paused" || declared === "active") {
     return declared;
   }
@@ -53,6 +51,8 @@ export const LIFECYCLE_TONE: Record<LifecycleState, StatusTone> = {
   paused: "warning",
   draft: "neutral",
   archived: "neutral",
+  expired: "neutral",
+  triggered: "positive",
 };
 
 /**

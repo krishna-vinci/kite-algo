@@ -49,6 +49,8 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
         ? selected.filter((key) => key !== publicKey)
         : [...selected, publicKey],
     );
+    // A choice closes the list, so the form below stays in view.
+    if (!selected.includes(publicKey)) setQuery("");
   };
 
   return (
@@ -76,7 +78,7 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
                     "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs",
                     compatible
                       ? "border-border/70 bg-background/60"
-                      : "border-rose-400/40 bg-rose-400/10 text-rose-300",
+                      : "border-destructive/40 text-destructive",
                   )}
                 >
                   <span className="font-mono">{key}</span>
@@ -84,7 +86,7 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
                     type="button"
                     aria-label={`Remove ${key}`}
                     onClick={() => toggle(key)}
-                    className="rounded-full p-0.5 hover:bg-white/10"
+                    className="rounded-full p-0.5 hover:bg-muted"
                   >
                     <XIcon className="size-3" />
                   </button>
@@ -95,12 +97,12 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
         </ul>
       ) : null}
 
-      {debounced.length >= 1 ? (
+      {query.trim() && debounced ? (
         <div className="max-h-64 overflow-auto rounded-lg border border-border/60">
           {searchQuery.isLoading ? (
             <p className="p-3 text-sm text-muted-foreground">Searching…</p>
           ) : searchQuery.error ? (
-            <p className="p-3 text-sm text-rose-300">
+            <p className="p-3 text-sm text-destructive">
               {searchQuery.error instanceof Error ? searchQuery.error.message : "Search failed"}
             </p>
           ) : results.length === 0 ? (
@@ -117,7 +119,7 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
                       type="button"
                       onClick={() => toggle(result.public_key)}
                       aria-pressed={isSelected}
-                      className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left hover:bg-white/5"
+                      className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left hover:bg-muted"
                     >
                       <span className="min-w-0">
                         <span className="block truncate font-mono text-sm">{result.public_key}</span>
@@ -127,7 +129,7 @@ export function InstrumentPicker({ selected, onChange, acceptedExchanges }: Inst
                         </span>
                       </span>
                       <span className="flex shrink-0 items-center gap-2">
-                        {!compatible ? <Badge variant="destructive">wrong session</Badge> : null}
+                        {!compatible ? <Badge variant="destructive">different market</Badge> : null}
                         {isSelected ? <Badge variant="secondary">selected</Badge> : null}
                       </span>
                     </button>

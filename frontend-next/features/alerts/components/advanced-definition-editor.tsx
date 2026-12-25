@@ -193,7 +193,7 @@ export function AdvancedDefinitionEditor({
           rows={24}
           spellCheck={false}
           aria-label={`Workflow definition as ${mode.toUpperCase()}`}
-          className={cn("font-mono text-xs", hasErrors && "border-rose-400/60")}
+          className={cn("font-mono text-xs", hasErrors && "border-loss/60")}
         />
       </div>
 
@@ -208,7 +208,7 @@ export function AdvancedDefinitionEditor({
       {issues ? (
         <div className="rounded-lg border border-border/60 p-3">
           {issues.length === 0 ? (
-            <p className="text-sm text-emerald-300">Valid, no issues.</p>
+            <p className="text-sm text-gain">Valid, no issues.</p>
           ) : (
             <OperatorIssueList issues={issues} bare />
           )}

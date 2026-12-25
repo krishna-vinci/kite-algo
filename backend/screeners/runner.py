@@ -38,7 +38,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo
 
-from backend.alerts.predicates import Observation, evaluate_stage
+from backend.alerts.predicates import (
+    Observation,
+    ScanPoint,
+    evaluate_scan_stage,
+    scan_depth,
+)
 from backend.screeners.candle_warming import (
     applies_daily_finality,
     bar_session_date,
@@ -60,7 +65,6 @@ __all__ = [
 
 DEFAULT_WINDOW_BARS = 120
 _DEFAULT_WINDOW_BARS = DEFAULT_WINDOW_BARS
-_SESSION_CLOSE = "15:30"
 
 
 @dataclass
@@ -89,48 +93,54 @@ def compute_screener_bucket(
     now: datetime,
     *,
     session_gate=None,
-    max_walkback: int = 40,
+    session_hours=None,
+    activated_at: Optional[datetime] = None,
 ) -> Optional[datetime]:
-    """The latest DUE schedule bucket at or before ``now`` (IST anchored).
-
-    Buckets align to UTC epoch multiples of ``every_s`` (intraday) or to the
-    configured IST wall-clock time (daily). With ``session_gate`` (a callable
-    returning (session_active, session_id) for the nse_equity calendar), a
-    bucket on a non-session day (holiday/weekend) is not due: walk back to
-    the most recent bucket that falls inside an active session, bounded by
-    ``max_walkback`` steps (coalescing — E-19: only the LATEST due bucket
-    is ever returned, so a backlog never replays).
-    """
+    """Return only today's latest due slot. Never catch up across IST dates."""
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    now_epoch = now.timestamp()
-    if at is None:
-        candidate_epoch = int(now_epoch // every_s) * every_s
+    local = now.astimezone(IST)
+    day = local.date()
+    intraday = every_s < 86400
+    if session_hours is not None:
+        hours = session_hours(day)
+        if hours is None:
+            return None
+        opened, closed = (datetime.combine(day, clock, IST) for clock in hours)
+        if local < opened or (intraday and local > closed):
+            return None
     else:
-        clock = at if at != "session_close" else _SESSION_CLOSE
-        hours, minutes = (int(part) for part in clock.split(":"))
-        ist_now = now.astimezone(IST)
-        candidate_day = ist_now.date()
-        while True:
-            candidate = datetime(
-                candidate_day.year, candidate_day.month, candidate_day.day,
-                hours, minutes, tzinfo=IST,
-            )
-            if candidate.timestamp() <= now_epoch:
-                candidate_epoch = int(candidate.timestamp())
-                break
-            candidate_day = candidate_day - timedelta(days=1)
-    steps = 0
-    while steps <= max_walkback:
-        candidate = datetime.fromtimestamp(candidate_epoch, tz=timezone.utc)
-        if session_gate is None:
-            return candidate
-        active, _session_id = session_gate(candidate)
-        if active:
-            return candidate
-        candidate_epoch -= every_s
-        steps += 1
-    return None
+        closed = local.replace(hour=15, minute=30, second=0, microsecond=0)
+
+    if intraday and (not at or at == "session_close"):
+        # Older editors emitted the default daily close even on interval scans.
+        epoch = int(now.timestamp()) // every_s * every_s
+        candidate = datetime.fromtimestamp(epoch, IST)
+    else:
+        candidate = closed
+        if at and at != "session_close":
+            hour, minute = map(int, at.split(":"))
+            candidate = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate > local:
+            return None
+        if intraday:
+            step = timedelta(seconds=every_s)
+            candidate += ((local - candidate) // step) * step
+        elif every_s > 86400 and activated_at is not None:
+            if activated_at.tzinfo is None:
+                activated_at = activated_at.replace(tzinfo=timezone.utc)
+            days = (day - activated_at.astimezone(IST).date()).days
+            if days < 0 or (days * 86400) % every_s:
+                return None
+
+    if candidate.date() != day:
+        return None
+    if session_hours is not None and not opened <= candidate <= closed:
+        return None
+    bucket = candidate.astimezone(timezone.utc)
+    if session_gate is not None and not session_gate(bucket)[0]:
+        return None
+    return bucket
 
 
 class ScreenerPipeline:
@@ -197,9 +207,13 @@ class ScreenerPipeline:
             for operand in (condition.left, condition.right)
         )
         forming_excluded = 0
+        # One calendar read for the whole scan. A missing close must not turn
+        # observations several sessions apart into a one-day move or cross.
+        calendar = getattr(self.candle_history, "completed_nse_days", None)
+        days = calendar(as_of, self.window_bars) if session == "nse_equity" and calendar else None
 
         for key in universe_members:
-            bars, dropped_forming = self._bars(key, as_of, session=session)
+            bars, dropped_forming = self._bars(key, as_of, session=session, days=days)
             forming_excluded += dropped_forming
             if bars:
                 latest_ts = bars[-1].ts
@@ -266,7 +280,7 @@ class ScreenerPipeline:
 
     # ------------------------------------------------------------------
     def _bars(
-        self, instrument_key: str, as_of: datetime, *, session: str = ""
+        self, instrument_key: str, as_of: datetime, *, session: str = "", days=None
     ) -> tuple[List[Observation], int]:
         """Bars a run may consume, and how many were dropped as still forming.
 
@@ -275,8 +289,8 @@ class ScreenerPipeline:
         sessions (MCX, currency) the schedule is anchored to the NSE calendar,
         so a bucket can fire mid-session; that session's daily bar is dropped
         until the exchange has closed and the provider row has settled
-        (``applies_daily_finality``). NSE equity buckets fire at its own close,
-        where the newest bar already is the session's close.
+        (``applies_daily_finality``). For NSE equities, use consecutive sessions
+        ending at the last verified close, including on manual intraday runs.
         """
         recent = self.candle_history.recent_bars(instrument_key, "day", self.window_bars)
         cutoff = applies_daily_finality(session)
@@ -293,6 +307,16 @@ class ScreenerPipeline:
                 forming += 1
                 continue
             consumed.append(bar)
+        if days is not None:
+            by_day = {bar_session_date(bar.ts): bar for bar in consumed}
+            if days:
+                forming += sum(day > days[0] for day in by_day)
+            consumed = []
+            for day in days:
+                if day not in by_day:
+                    break
+                consumed.append(by_day[day])
+            consumed.reverse()
         return consumed, forming
 
     @staticmethod
@@ -307,6 +331,68 @@ class ScreenerPipeline:
         return candidates[-1] if candidates else None
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _stored_fields(
+        bars: Sequence[Observation], index: int
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """``change_pct`` and ``turnover`` of one bar."""
+        close = _finite(getattr(bars[index], "close", None))
+        volume = _finite(getattr(bars[index], "volume", None))
+        before = _finite(getattr(bars[index - 1], "close", None)) if index else None
+        change_pct = None
+        if close is not None and before not in (None, 0):
+            change_pct = (close - before) / before * 100.0
+        turnover = close * volume if close is not None and volume is not None else None
+        return change_pct, turnover
+
+    @staticmethod
+    def _weekly_change(bars: Sequence[Observation], day) -> Optional[Tuple[List[str], float]]:
+        """Close dates and change between the two ISO weeks before ``day``.
+
+        Excludes the evaluation week even on Friday. Never bridges an absent week.
+        """
+        monday = day - timedelta(days=day.weekday())
+        closes: Dict[int, tuple] = {}
+        for bar in reversed(bars):
+            date = bar_session_date(bar.ts)
+            days_back = (monday - date).days
+            if days_back > 14:
+                break
+            if days_back > 0:
+                week = 1 if days_back <= 7 else 2
+                closes.setdefault(week, (date, _finite(bar.close)))
+        if len(closes) != 2:
+            return None
+        (start, first), (end, last) = closes[2], closes[1]
+        if not first or first <= 0 or last is None:
+            return None
+        return [start.isoformat(), end.isoformat()], 100 * (last / first - 1)
+
+    @staticmethod
+    def _previous_levels(bars: Sequence[Observation], index: int) -> dict:
+        """Previous completed daily bar's high/low (None when there is none)."""
+        before = bars[index - 1] if index else None
+        return {
+            "prev_day_high": _finite(getattr(before, "high", None)),
+            "prev_day_low": _finite(getattr(before, "low", None)),
+        }
+
+    def _prior_point(
+        self, bars: Sequence[Observation], index: int, computed: dict, uses_weekly: bool
+    ) -> ScanPoint:
+        """An earlier bar as it stood then, using no later data.
+
+        Fundamentals are left out: only the latest snapshot is stored, so its
+        value on an earlier bar is unknown.
+        """
+        features = dict(computed)
+        features["field:change_pct"], features["field:turnover"] = self._stored_fields(bars, index)
+        if uses_weekly:
+            weekly = self._weekly_change(bars[: index + 1], bar_session_date(bars[index].ts))
+            if weekly is not None:
+                features["field:weekly_change_pct"] = weekly[1]
+        return ScanPoint(bars[index], self._previous_levels(bars, index), features)
+
     def _evaluate_member(
         self,
         document: WorkflowDocument,
@@ -321,12 +407,15 @@ class ScreenerPipeline:
         engine = FeatureEngine()
         features: Dict[str, Any] = {}
         layers: List = []
+        bar_features: List[dict] = []
+        depth = 1
         if terminal is not None:
             plan = build_subscription_plan(document, terminal.id)
             for timeframe, spec in plan.specs:
                 engine.declare(instrument_key, timeframe, spec)
-            for bar in bars:
-                engine.on_bar(instrument_key, "day", bar)
+            # Each result only covers the bars fed so far, so it is also the
+            # point-in-time value the earlier bars are compared with.
+            bar_features = [engine.on_bar(instrument_key, "day", bar) for bar in bars]
             for timeframe in plan.feature_timeframes:
                 snapshot = engine.snapshot(instrument_key, timeframe)
                 for feature_id, value in snapshot.items():
@@ -335,6 +424,7 @@ class ScreenerPipeline:
                     features.setdefault(name, value)
             for ancestor, _tf in plan.layers:
                 layers.append((ancestor, None))
+            depth = max(scan_depth(stage) for stage in (terminal, *(a for a, _ in layers)))
 
         values = {
             "close": _finite(getattr(latest, "close", None)),
@@ -344,39 +434,16 @@ class ScreenerPipeline:
             "volume": _finite(getattr(latest, "volume", None)),
             "candle_ts": self._ts(latest).isoformat() if self._ts(latest) else None,
         }
-        prev = bars[-2] if len(bars) >= 2 else None
-        close_now = values["close"]
-        close_prev = _finite(getattr(prev, "close", None)) if prev is not None else None
-        change_pct = None
-        if close_now is not None and close_prev not in (None, 0):
-            change_pct = (close_now - close_prev) / close_prev * 100.0
-        turnover = None
-        if close_now is not None and values["volume"] is not None:
-            turnover = close_now * values["volume"]
+        change_pct, turnover = self._stored_fields(bars, len(bars) - 1)
         if change_pct is not None:
             features.setdefault("field:change_pct", change_pct)
         if turnover is not None:
             features.setdefault("field:turnover", turnover)
         if uses_weekly:
-            # Latest stored closes in the two prior ISO weeks, excluding the
-            # evaluation week even on Friday. Never bridge an absent week.
-            day = bar_session_date(as_of)
-            monday = day - timedelta(days=day.weekday())
-            closes = {}
-            for bar in reversed(bars):
-                date = bar_session_date(bar.ts)
-                days_back = (monday - date).days
-                if days_back > 14:
-                    break
-                if days_back > 0:
-                    week = 1 if days_back <= 7 else 2
-                    closes.setdefault(week, (date, _finite(bar.close)))
-            if len(closes) == 2:
-                (start, first), (end, last) = closes[2], closes[1]
-                if first and first > 0 and last is not None:
-                    values["weekly_close_dates"] = [start.isoformat(), end.isoformat()]
-                    values["weekly_change_pct"] = 100 * (last / first - 1)
-                    features["field:weekly_change_pct"] = values["weekly_change_pct"]
+            weekly = self._weekly_change(bars, bar_session_date(as_of))
+            if weekly is not None:
+                values["weekly_close_dates"], values["weekly_change_pct"] = weekly
+                features["field:weekly_change_pct"] = values["weekly_change_pct"]
         values["change_pct"] = change_pct
         values["turnover"] = turnover
         for meta_key in ("fundamentals.acquired_at", "fundamentals.as_of_date"):
@@ -386,22 +453,30 @@ class ScreenerPipeline:
         if terminal is None:
             return MemberResult(instrument_key, None, "no_pipeline_stage", values)
 
-        terminal_result = evaluate_stage(terminal, latest, {}, context, features)
-        matched = terminal_result.matched
+        last = len(bars) - 1
+        points = [
+            self._prior_point(bars, index, bar_features[index], uses_weekly)
+            for index in range(max(0, len(bars) - depth), last)
+        ]
+        points.append(
+            ScanPoint(latest, {**context, **self._previous_levels(bars, last)}, features)
+        )
+        matched = evaluate_scan_stage(terminal, points)
         for ancestor, _ancestor_features in layers:
-            ancestor_result = evaluate_stage(ancestor, latest, {}, context, features)
-            if matched is None or ancestor_result.matched is None:
+            ancestor_matched = evaluate_scan_stage(ancestor, points)
+            if matched is None or ancestor_matched is None:
                 matched = None  # unknown propagates through the layer AND
             else:
-                matched = bool(matched and ancestor_result.matched)
+                matched = bool(matched and ancestor_matched)
         if matched is None:
             if _uses_fundamentals(document, terminal) and not any(
                 str(k).startswith("fundamentals.") for k in context
             ):
                 reason = "fundamentals_unknown"
-            elif any(
+            elif len(bars) < depth or any(
                 value is None
-                for feature_id, value in features.items()
+                for point in points
+                for feature_id, value in point.features.items()
                 if not str(feature_id).startswith("field:")
             ):
                 reason = "insufficient_history"

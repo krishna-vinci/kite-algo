@@ -15,6 +15,9 @@ export const alertsKeys = {
   workflows: (scope: string | null, includeArchived: boolean) =>
     [...alertsKeys.all, "workflows", scope, includeArchived] as const,
 
+  triggers: (scope: string | null, workflowId?: string) =>
+    [...alertsKeys.all, "triggers", scope, workflowId ?? null] as const,
+
   workflow: (workflowId: string, scope: string | null) =>
     [...alertsKeys.all, "workflow", workflowId, scope] as const,
 

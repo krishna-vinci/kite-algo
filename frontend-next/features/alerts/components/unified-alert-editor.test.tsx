@@ -1,16 +1,11 @@
 /**
- * The unified authoring page: one editor for create and edit.
- *
- * These are component tests (jsdom + Testing Library), so what they prove is the
- * contract the operator sees: the common path is on one page, the session is
- * inferred rather than asked for, the timeframe only appears when it matters, the
- * target is explained against the live price, a partial save is reported
- * honestly, and a definition the form cannot represent lands in Code view on the
- * same page instead of a second product.
+ * The alert form: the common rule on one short page, nothing guessed, nothing
+ * sent anywhere unless it was ticked, and an edit that never changes whether the
+ * alert is running.
  */
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -27,6 +22,7 @@ vi.mock("@/features/alerts/api", () => ({
   validateAlertsWorkflow: vi.fn(),
   previewAlertsWorkflow: vi.fn(),
   fetchAlertsWorkflow: vi.fn(),
+  watchAlertsWorkflowAgain: vi.fn(),
 }));
 
 vi.mock("@/features/alerts/components/advanced-definition-editor", () => ({
@@ -98,6 +94,7 @@ import {
   patchAlertsWorkflow,
   previewAlertsWorkflow,
   validateAlertsWorkflow,
+  watchAlertsWorkflowAgain,
 } from "@/features/alerts/api";
 import { AlertsMarketStreamProvider } from "@/features/alerts/hooks/use-market-stream";
 import { UnifiedAlertEditor, type UnifiedEditorMode } from "./unified-alert-editor";
@@ -115,7 +112,7 @@ function capabilities() {
   return {
     ok: true,
     capabilities: {
-      operators: { crosses_above: "crosses above", crosses_below: "crosses below", gt: "is above", lt: "is below", rises_pct: "rises by", falls_pct: "falls by" },
+      operators: { crosses_above: "crossing", crosses_below: "crossing", gt: "level", lt: "level", rises_pct: "pct", falls_pct: "pct" },
       fields: ["ltp", "close", "change_pct"],
       fundamentals_fields: [],
       fundamentals_source: { table: "t", description: "", freshness_keys: [], columns: {} },
@@ -126,6 +123,7 @@ function capabilities() {
       sessions: ["nse_equity", "mcx_commodity"],
       session_exchanges: { nse_equity: ["NSE"], mcx_commodity: ["MCX"] },
       features: {
+        rsi: { params: { period: { min: 2, max: 500 } }, inputs: ["close"], outputs: ["rsi"] },
         ema: {
           params: { period: { min: 1, max: 500 } },
           defaults: { period: 9 },
@@ -134,7 +132,8 @@ function capabilities() {
         },
       },
       arithmetic: [],
-      limits: { max_instruments: 100 },
+      limits: { max_instruments: 100, max_conditions_per_group: 10 },
+      hysteresis: { threshold: "constant" },
       stage_types: ["signal", "filter"],
       pairs: {},
       pair_lookback_bounds: [1, 100],
@@ -171,18 +170,6 @@ function draftWithInstrument(overrides: Partial<AlertDraft> = {}): AlertDraft {
   };
 }
 
-function indicatorRuleDraft(): AlertDraft {
-  return draftWithInstrument({
-    conditions: [
-      {
-        left: { kind: "indicator", name: "ema", period: 9 },
-        op: "crosses_above",
-        right: { kind: "indicator", name: "ema", period: 19 },
-      },
-    ],
-  });
-}
-
 beforeAll(() => {
   // Radix Select scrolls its highlighted option into view; jsdom has no layout.
   Element.prototype.scrollIntoView = Element.prototype.scrollIntoView ?? (() => undefined);
@@ -203,388 +190,243 @@ beforeEach(() => {
   } as never);
 });
 
-describe("UnifiedAlertEditor", () => {
-  it("renders the create page with the rule, frequency and destination on one page", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
+const create = (initialDraft: AlertDraft = draftWithInstrument()) =>
+  renderWithQuery(<UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={initialDraft} />);
+const edit = (state: "active" | "paused" | "triggered" | "draft", extra: Partial<Extract<UnifiedEditorMode, { kind: "edit" }>> = {}) =>
+  renderWithQuery(
+    <UnifiedAlertEditor
+      scope="app:admin" initialDraft={draftWithInstrument()}
+      mode={{ kind: "edit", workflowId: "wf-1", expectedRevision: 3, baseDocument: { version: 1 }, workflowName: "GOLD breakout", yaml: null, state, ...extra }}
+    />,
+  );
+const button = (name: string) => screen.getByRole("button", { name });
+const savedDocument = () =>
+  (vi.mocked(createAlertsWorkflow).mock.calls[0][0] as unknown as {
+    document: { stages: Array<Record<string, never>>; alerts: Array<Record<string, unknown>> };
+  }).document;
 
-    expect(await screen.findByText("New alert")).toBeTruthy();
-    // The rule is one editor: row 1 carries the operator and the level.
-    expect(screen.getByLabelText("Operator")).toBeTruthy();
-    expect(screen.getByLabelText("condition 1 right value")).toBeTruthy();
-    expect(screen.getByLabelText("Evaluation")).toBeTruthy();
-    expect(screen.getByText("When should we notify you?")).toBeTruthy();
-    expect(screen.getByText("Notify via")).toBeTruthy();
-    expect(screen.getByText("Create and activate")).toBeTruthy();
-    expect(screen.getByText("Save draft")).toBeTruthy();
-    // no session dropdown, no separate validation step
-    expect(screen.queryByLabelText(/session/i)).toBeNull();
-    expect(screen.queryByText(/^Validate$/)).toBeNull();
+describe("the alert form", () => {
+  it("asks for the four things in order and says in one sentence what will be saved", async () => {
+    create();
+    for (const title of ["What to watch", "Tell me when", "How often", "Send to"]) {
+      expect(await screen.findByRole("heading", { name: title })).toBeInTheDocument();
+    }
+    expect(screen.getByText("₹1,24,860.00")).toBeInTheDocument();
+    expect(screen.getByText(/₹140\.00 above the current price/)).toBeInTheDocument();
+    const summary = screen.getByTestId("alert-summary");
+    expect(summary).toHaveTextContent("GOLD26DECFUT crosses above ₹1,25,000.00");
+    expect(summary).toHaveTextContent("Shown in the app only.");
+    fireEvent.click(screen.getByRole("radio", { name: "Once a day" }));
+    expect(summary).toHaveTextContent("at most once a day");
+    expect(screen.getByText(/never place orders/)).toBeInTheDocument();
   });
 
-  it("shows the live price with freshness and exchange/receipt timestamps", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    // The price card exists twice on purpose: the inline strip (small screens)
-    // and the rail's Live market card both render it.
-    expect((await screen.findAllByText("₹1,24,860.00")).length).toBe(2);
-    expect(screen.getAllByText("Live").length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/updated 1s ago/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/exchange .*received/).length).toBe(2);
+  it("asks for the missing side instead of guessing, and cannot be saved without it", async () => {
+    create(draftWithInstrument({
+      conditions: [{ left: { kind: "field", name: "ltp" }, op: "", right: { kind: "constant", value: Number.NaN } }],
+    }));
+    expect(await screen.findByText("Choose the direction: up or down.")).toBeInTheDocument();
+    expect(button("Create alert")).toBeDisabled();
+    expect(button("Save as draft")).toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: "Crosses below" }));
+    expect(screen.getByText("Enter the price.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Price level"), { target: { value: "120000" } });
+    expect(button("Create alert")).toBeEnabled();
   });
 
-  it("explains the distance to the target and offers shortcuts from the live price", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    // 124,860 → 125,000 is ₹140 above, rendered by the rule row and by the
-    // rail's price ladder.
-    expect((await screen.findAllByText(/₹140\.00 above the current price/)).length).toBeGreaterThan(0);
-    expect(screen.getByText("Use current price")).toBeTruthy();
-    fireEvent.click(screen.getByText("+1%"));
-    await waitFor(() =>
-      expect((screen.getByLabelText("condition 1 right value") as HTMLInputElement).value).toBe(
-        "126108.6",
-      ),
-    );
+  it("sends nowhere unless a destination is ticked, and then saves exactly that", async () => {
+    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
+    create();
+    const box = await screen.findByRole("checkbox", { name: /telegram_ops/ });
+    expect(box).not.toBeChecked();
+    expect(screen.getByText(/No message will reach your phone/)).toBeInTheDocument();
+    fireEvent.click(button("Save as draft"));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalledTimes(1));
+    expect(savedDocument().alerts[0].channels).toEqual([]);
+
+    vi.mocked(createAlertsWorkflow).mockClear();
+    fireEvent.click(box);
+    fireEvent.click(button("Save as draft"));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalledTimes(1));
+    expect(savedDocument().alerts[0].channels).toEqual(["telegram_ops"]);
   });
 
-  it("says plainly when the price is already past a crossing level", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor
-        scope="app:admin"
-        mode={{ kind: "create" }}
-        initialDraft={draftWithInstrument({
-          conditions: [
-            { left: { kind: "field", name: "ltp" }, op: "crosses_above", right: { kind: "constant", value: 124_000 } },
-          ],
-        })}
-      />,
-    );
-    // The preview sentence surfaces in the rail's insight card and (prefixed by
-    // the evaluation label) in the save bar.
-    expect((await screen.findAllByText(/Price is already above/)).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/wait for the price to move below the target/).length).toBeGreaterThan(0);
+  it("keeps a stored destination visible after it was turned off", async () => {
+    const draft = draftWithInstrument();
+    create({ ...draft, alert: { ...draft.alert, channels: ["old_phone"] } });
+    await screen.findByText("turned off");
+    expect(screen.getByRole("checkbox", { name: /old_phone/ })).toBeChecked();
   });
 
-  it("shows the timeframe only when the evaluation needs one", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    await screen.findByText("New alert");
-    expect(screen.queryByLabelText("Measured over")).toBeNull();
-
-    fireEvent.click(screen.getByLabelText("Evaluation"));
-    fireEvent.click(await screen.findByText("Completed candle"));
-    await waitFor(() => expect(screen.getByLabelText("Measured over")).toBeTruthy());
-    // human labels, not backend codes
-    expect(screen.getByText("15 minutes")).toBeTruthy();
-    expect(screen.queryByText("15minute")).toBeNull();
+  it("measures a percentage move between completed candles and says so", async () => {
+    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "% move" }));
+    // The typed price never becomes a percentage.
+    expect(screen.getByLabelText("Percent")).toHaveValue(null);
+    fireEvent.click(screen.getByRole("radio", { name: "Falls by" }));
+    fireEvent.change(screen.getByLabelText("Percent"), { target: { value: "2" } });
+    expect(screen.getByText(/with the close of the candle before it/)).toBeInTheDocument();
+    fireEvent.click(button("Save as draft"));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalled());
+    expect(savedDocument().stages[0]).toMatchObject({
+      clock: "candle_close", timeframe: "15minute",
+      conditions: { all: [{ left: { field: "close" }, op: "falls_pct", right: 2 }] },
+    });
   });
 
-  it("does not offer percentage-offset shortcuts without a live price for the instrument", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor
-        scope="app:admin"
-        mode={{ kind: "create" }}
-        initialDraft={draftWithInstrument({ instruments: [] })}
-      />,
-    );
-    await screen.findByText("New alert");
-    expect(screen.queryByText("+1%")).toBeNull();
+  it("compares one indicator with another and keeps levels free of rupee signs", async () => {
+    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
+    create();
+    fireEvent.click(await screen.findByRole("radio", { name: "Indicator" }));
+    expect(screen.getByLabelText("Watch")).toHaveValue("i:rsi");
+    fireEvent.change(screen.getByLabelText("Compare with number"), { target: { value: "30" } });
+    expect(screen.getByTestId("alert-summary")).toHaveTextContent("RSI 14 crosses above 30, on 15-minute candles");
+    fireEvent.change(screen.getByLabelText("Watch"), { target: { value: "i:ema" } });
+    fireEvent.change(screen.getByLabelText("Compare with"), { target: { value: "i:ema" } });
+    fireEvent.change(screen.getByLabelText("Compare with period"), { target: { value: "19" } });
+    expect(screen.getByText(/Touching does not count/)).toBeInTheDocument();
+    fireEvent.click(button("Save as draft"));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalled());
+    expect(savedDocument().stages[0]).toMatchObject({
+      conditions: { all: [{ left: { indicator: "ema", period: 9 }, op: "crosses_above", right: { indicator: "ema", period: 19 } }] },
+    });
   });
 
-  it("creates an indicator-versus-indicator rule instead of demanding a value", async () => {
-    // Regression: the top row owned conditions[0] and could only express a
-    // level, so a rule comparing two indicators could never satisfy "enter the
-    // value this alert compares against" and the alert could not be created at
-    // all.
-    vi.mocked(validateAlertsWorkflow).mockResolvedValue({ ok: true, issues: [] } as never);
+  it("offers a level from the live price and warns when the price is already past it", async () => {
+    create();
+    fireEvent.click(await screen.findByRole("button", { name: "+1%" }));
+    expect(screen.getByLabelText("Price level")).toHaveValue(126108.6);
+    fireEvent.change(screen.getByLabelText("Price level"), { target: { value: "124000" } });
+    expect(screen.getByText(/wait for the price to move below the target/)).toBeInTheDocument();
+  });
+
+  it("warns that a rule about being above a level will not fire once", async () => {
+    create(draftWithInstrument({
+      conditions: [{ left: { kind: "field", name: "ltp" }, op: "gt", right: { kind: "constant", value: 125_000 } }],
+    }));
+    expect(await screen.findByText(/it will not fire with/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "Keep reminding" }));
+    expect(screen.queryByText(/it will not fire with/)).not.toBeInTheDocument();
+  });
+
+  it("opens Advanced for a stored alert that uses it, and saves every part", async () => {
+    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
+    const base = draftWithInstrument();
+    create({
+      ...base,
+      conditions: [...base.conditions, { left: { kind: "indicator", name: "rsi", period: 14 }, op: "lt", right: { kind: "constant", value: 70 } }],
+    });
+    expect((await screen.findByText("Advanced")).closest("details")).toHaveAttribute("open");
+    expect(screen.getByLabelText("condition 2 right value")).toHaveValue(70);
+    expect(screen.getByTestId("alert-summary")).toHaveTextContent("with 1 more condition");
+    fireEvent.click(button("Save as draft"));
+    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalled());
+    expect((savedDocument().stages[0] as never as { conditions: { all: unknown[] } }).conditions.all).toHaveLength(2);
+  });
+
+  it("checks the definition with the server before it is saved", async () => {
+    vi.mocked(validateAlertsWorkflow).mockResolvedValue({
+      ok: false, issues: [{ where: "stages[0].conditions", code: "bad_value", message: "The period is too long.", severity: "error" }],
+    } as never);
     vi.mocked(previewAlertsWorkflow).mockResolvedValue({ ok: true } as never);
-
-    renderWithQuery(
-      <UnifiedAlertEditor
-        scope="app:admin"
-        mode={{ kind: "create" }}
-        initialDraft={indicatorRuleDraft()}
-      />,
-    );
-
-    expect(await screen.findByText("New alert")).toBeTruthy();
-    expect(screen.queryByText(/Enter the value/)).toBeNull();
-    expect(screen.queryByText(/choose what it compares against/)).toBeNull();
-    expect((screen.getByText("Save draft").closest("button") as HTMLButtonElement).disabled).toBe(
-      false,
-    );
-    expect(
-      (screen.getByText("Create and activate").closest("button") as HTMLButtonElement).disabled,
-    ).toBe(false);
-
-    // The definition the server is asked about carries the indicator operand.
-    await waitFor(() => expect(validateAlertsWorkflow).toHaveBeenCalled(), { timeout: 3000 });
-    const payload = vi.mocked(validateAlertsWorkflow).mock.calls[0][0] as {
-      document: { stages: Array<{ conditions: { all: Array<{ right: unknown; op: string }> } }> };
-    };
-    expect(payload.document.stages[0].conditions.all[0]).toMatchObject({
-      op: "crosses_above",
-      right: { indicator: "ema", period: 19 },
-    });
+    create();
+    expect(await screen.findByText("The period is too long.", undefined, { timeout: 3000 })).toBeInTheDocument();
+    expect(button("Create alert")).toBeDisabled();
   });
 
-  it("keeps a brand-new alert unready while the level is the untouched placeholder", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor
-        scope="app:admin"
-        mode={{ kind: "create" }}
-        initialDraft={draftWithInstrument({
-          conditions: [
-            {
-              left: { kind: "field", name: "ltp" },
-              op: "crosses_above",
-              right: { kind: "constant", value: 0 },
-            },
-          ],
-        })}
-      />,
-    );
-
-    expect(await screen.findByText("New alert")).toBeTruthy();
-    expect(screen.getByText(/Condition 1: choose what it compares against/)).toBeTruthy();
-    expect((screen.getByText("Save draft").closest("button") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-    expect(
-      (screen.getByText("Create and activate").closest("button") as HTMLButtonElement).disabled,
-    ).toBe(true);
-  });
-
-  it("moves the clock and the left side when the operator becomes a percentage move", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    await screen.findByText("New alert");
-    expect(screen.queryByLabelText("Measured over")).toBeNull();
-
-    fireEvent.click(screen.getByLabelText("Operator"));
-    fireEvent.click(await screen.findByText("rises by %"));
-
-    // A percentage move is measured between completed candles and compares the
-    // close, so both have to follow the operator.
-    await waitFor(() =>
-      expect(screen.getByLabelText("condition 1 left field").textContent).toContain("close"),
-    );
-    expect(screen.getByLabelText("Evaluation").textContent).toContain("Completed candle");
-    expect(screen.getByLabelText("Measured over")).toBeTruthy();
-  });
-
-  it("reads the rule and the generated name in the operands' own words", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor
-        scope="app:admin"
-        mode={{ kind: "create" }}
-        initialDraft={indicatorRuleDraft()}
-      />,
-    );
-
-    const rail = (await screen.findByText("You are creating")).closest("section") as HTMLElement;
-    expect(within(rail).getAllByText("EMA 9 crosses above EMA 19").length).toBeGreaterThan(0);
-    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe(
-      "EMA 9 crosses above EMA 19",
-    );
-  });
-
-  it("reports a saved draft when activation fails, and links to it", async () => {
+  it("reports a saved draft when switching on fails, and reuses one key on retry", async () => {
     vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
     vi.mocked(activateAlertsWorkflow).mockRejectedValue(new Error("nope"));
-
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    fireEvent.click(await screen.findByText("Create and activate"));
-
-    expect(await screen.findByText(/Saved as a draft. Turning it on failed/)).toBeTruthy();
-    expect(screen.getByText(/Open the draft to retry activation/)).toBeTruthy();
-  });
-
-  it("saves the destination that is shown, including a preselected one", async () => {
-    // Regression: the single enabled channel was rendered checked but never
-    // written into the draft, so the created alert had NO destination while the
-    // form looked complete.
-    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
-
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    fireEvent.click(await screen.findByText("Save draft"));
-
-    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalledTimes(1));
-    const payload = vi.mocked(createAlertsWorkflow).mock.calls[0][0] as {
-      document: { alerts: Array<{ channels: string[] }> };
-    };
-    expect(payload.document.alerts[0].channels).toEqual(["telegram_ops"]);
-  });
-
-  it("saves no destination when the operator clears the only one", async () => {
-    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    const checkbox = (await screen.findByLabelText(/telegram_ops/)) as HTMLInputElement;
-    fireEvent.click(checkbox);
-    // an explicit "none" is a real choice, not a reason to re-derive the default
-    await waitFor(() => expect(screen.getByText(/Choose at least one destination/)).toBeTruthy());
-    expect((screen.getByText("Save draft").closest("button") as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("reuses one idempotency key when a save is retried", async () => {
-    vi.mocked(createAlertsWorkflow).mockResolvedValue({ workflow_id: "wf-1", ok: true } as never);
-    vi.mocked(activateAlertsWorkflow).mockRejectedValue(new Error("nope"));
-
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    fireEvent.click(await screen.findByText("Save draft"));
-    await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalledTimes(1));
-
-    fireEvent.click(screen.getByText("Save draft"));
+    create();
+    await screen.findByText("What to watch");
+    fireEvent.click(button("Create alert"));
+    expect(await screen.findByText(/Saved as a draft. Turning it on failed/)).toBeInTheDocument();
+    fireEvent.click(button("Create alert"));
     await waitFor(() => expect(createAlertsWorkflow).toHaveBeenCalledTimes(2));
-
-    const first = vi.mocked(createAlertsWorkflow).mock.calls[0][0] as { idempotency_key?: string };
-    const second = vi.mocked(createAlertsWorkflow).mock.calls[1][0] as { idempotency_key?: string };
-    expect(first.idempotency_key).toBeTruthy();
-    expect(first.idempotency_key).toBe(second.idempotency_key);
+    const [first, second] = vi.mocked(createAlertsWorkflow).mock.calls.map(([payload]) => (payload as { idempotency_key?: string }).idempotency_key);
+    expect(first).toBeTruthy();
+    expect(second).toBe(first);
   });
 
-  it("keeps the entered values when the server rejects a save", async () => {
+  it("keeps what was entered when the server refuses", async () => {
     vi.mocked(createAlertsWorkflow).mockRejectedValue(new Error("boom"));
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
-    );
-    fireEvent.change(await screen.findByLabelText("condition 1 right value"), {
-      target: { value: "9999" },
-    });
-    fireEvent.click(screen.getByText("Create and activate"));
-
-    expect(await screen.findByText("Could not save")).toBeTruthy();
-    expect((screen.getByLabelText("condition 1 right value") as HTMLInputElement).value).toBe("9999");
+    create();
+    fireEvent.change(await screen.findByLabelText("Price level"), { target: { value: "130000" } });
+    fireEvent.click(button("Create alert"));
+    expect(await screen.findByText("Could not save.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Price level")).toHaveValue(130000);
   });
+});
 
-  it("renders the edit page with the stored definition and the edit actions", async () => {
-    const mode: UnifiedEditorMode = {
-      kind: "edit",
-      workflowId: "wf-1",
-      expectedRevision: 3,
-      baseDocument: { version: 1 },
-      workflowName: "GOLD breakout",
-      yaml: null,
-    };
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={mode} initialDraft={draftWithInstrument()} />,
-    );
-    // The header trail names where you are: Alerts / {name} / Edit.
-    expect(await screen.findByText("GOLD breakout")).toBeTruthy();
-    expect(screen.getByText("Edit")).toBeTruthy();
-    expect(screen.getByText("Save changes")).toBeTruthy();
-    expect(screen.getByText("Save and activate latest")).toBeTruthy();
-
+describe("editing an alert", () => {
+  beforeEach(() => {
     vi.mocked(patchAlertsWorkflow).mockResolvedValue({ ok: true, revision: 4 } as never);
     vi.mocked(activateAlertsWorkflow).mockResolvedValue({ ok: true } as never);
-    fireEvent.click(screen.getByText("Save and activate latest"));
-    await waitFor(() => expect(activateAlertsWorkflow).toHaveBeenCalledWith("wf-1", { revision: 4, scope: "app:admin" }));
   });
 
-  it("opens Code view on the same page when the definition cannot be represented", async () => {
-    const mode: UnifiedEditorMode = {
-      kind: "edit",
-      workflowId: "wf-1",
-      expectedRevision: 2,
-      baseDocument: { version: 1, stages: [{ id: "px", sequence: { within_bars: 5 } }] },
-      workflowName: "Sequence alert",
-      yaml: null,
-    };
-    renderWithQuery(
-      <UnifiedAlertEditor
-        scope="app:admin"
-        mode={mode}
-        initialDraft={draftWithInstrument()}
-        conversionError="this definition uses a sequence"
-      />,
-    );
-    await screen.findByTestId("code-view");
-    expect(screen.getAllByTestId("code-view")).toHaveLength(1);
-    expect(screen.getByText(/Editing as text/)).toBeTruthy();
-    // the reason is explained on the page (alert + the editor's own props)
-    expect(screen.getAllByText(/this definition uses a sequence/).length).toBeGreaterThan(0);
+  it("keeps a paused alert paused when it is saved", async () => {
+    edit("paused");
+    expect(await screen.findByText(/paused and stays paused/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /switch/i })).not.toBeInTheDocument();
+    fireEvent.click(button("Save changes"));
+    await waitFor(() =>
+      expect(activateAlertsWorkflow).toHaveBeenCalledWith("wf-1", { revision: 4, scope: "app:admin", keepState: true }));
+    expect(watchAlertsWorkflowAgain).not.toHaveBeenCalled();
   });
 
-  it("offers a lossless text view while creating", async () => {
-    renderWithQuery(
-      <UnifiedAlertEditor
-        scope="app:admin"
-        mode={{ kind: "create" }}
-        initialDraft={draftWithInstrument()}
-        conversionError="this definition uses a sequence"
-      />,
-    );
-    await screen.findByText("New alert");
-    const editor = screen.getByLabelText("Alert definition") as HTMLTextAreaElement;
-    expect(editor.value).toContain('"version": 1');
-    expect(editor.value).toContain("MCX:GOLD26DECFUT");
+  it("restarts a finished alert, even when nothing was changed", async () => {
+    vi.mocked(patchAlertsWorkflow).mockResolvedValue({ ok: true, revision: 3 } as never);
+    edit("triggered");
+    fireEvent.click(await screen.findByRole("button", { name: "Save and watch again" }));
+    await waitFor(() => expect(watchAlertsWorkflowAgain).toHaveBeenCalledWith("wf-1", "app:admin"));
   });
 
-  it("surfaces a conflict without dropping the operator's work", async () => {
-    vi.mocked(patchAlertsWorkflow).mockRejectedValue(
-      Object.assign(new Error("conflict"), { status: 409, body: { detail: "revision moved" } }),
-    );
+  it("does not switch a draft on unless asked", async () => {
+    edit("draft");
+    fireEvent.click(await screen.findByRole("button", { name: "Save without switching on" }));
+    await waitFor(() => expect(patchAlertsWorkflow).toHaveBeenCalled());
+    expect(activateAlertsWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("surfaces a conflict without dropping the changes", async () => {
+    vi.mocked(patchAlertsWorkflow).mockRejectedValue(Object.assign(new Error("conflict"), { status: 409 }));
     vi.mocked(fetchAlertsWorkflow).mockResolvedValue({ ok: true, latest_revision: { revision: 9 } } as never);
-
-    const mode: UnifiedEditorMode = {
-      kind: "edit",
-      workflowId: "wf-1",
-      expectedRevision: 3,
-      baseDocument: { version: 1 },
-      workflowName: "GOLD breakout",
-      yaml: null,
-    };
-    renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={mode} initialDraft={draftWithInstrument()} />,
-    );
-    fireEvent.change(await screen.findByLabelText("condition 1 right value"), {
-      target: { value: "130000" },
-    });
-    fireEvent.click(screen.getByText("Save changes"));
-
-    expect(await screen.findByText(/changed while you were editing/)).toBeTruthy();
-    expect((screen.getByLabelText("condition 1 right value") as HTMLInputElement).value).toBe(
-      "130000",
-    );
-    expect(screen.getByText("Load the newer revision")).toBeTruthy();
+    edit("active");
+    fireEvent.change(await screen.findByLabelText("Price level"), { target: { value: "130000" } });
+    fireEvent.click(button("Save changes"));
+    expect(await screen.findByText(/changed while you were editing/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Price level")).toHaveValue(130000);
+    expect(button("Load the newer version")).toBeInTheDocument();
   });
 
-  it("renders the workspace: sticky rail with summary, and a compact frequency segmented control", async () => {
+  it("edits as text, with the reason, when the form cannot show the rule", async () => {
     renderWithQuery(
-      <UnifiedAlertEditor scope="app:admin" mode={{ kind: "create" }} initialDraft={draftWithInstrument()} />,
+      <UnifiedAlertEditor
+        scope="app:admin" initialDraft={draftWithInstrument()} conversionError="This step uses a sequence."
+        mode={{ kind: "edit", workflowId: "wf-1", expectedRevision: 2, baseDocument: { version: 1 }, workflowName: "Sequence alert", yaml: null }}
+      />,
     );
-    expect(await screen.findByText("New alert")).toBeTruthy();
-    // The rail exists with its three cards:
-    expect(screen.getByText("Live market")).toBeTruthy();
-    expect(screen.getByText("What this alert will do")).toBeTruthy();
-    expect(screen.getByText("You are creating")).toBeTruthy();
-    // Frequency is a segmented radiogroup, one row, hints collapsed to the selected one:
-    const group = screen.getByRole("radiogroup", { name: "Notification frequency" });
-    expect(group.querySelectorAll("input[type=radio]").length).toBe(3);
-    expect(screen.getAllByRole("radio", { name: "Once when it happens" }).length).toBeGreaterThan(0);
+    expect(await screen.findByTestId("code-view")).toBeInTheDocument();
+    expect(screen.getByText("Editing as text")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back to the form" })).not.toBeInTheDocument();
+  });
+
+  it("offers the same definition as text while creating, and comes back to the form", async () => {
+    create();
+    fireEvent.click(await screen.findByRole("button", { name: "Edit as text", hidden: true }));
+    expect((screen.getByLabelText("Alert definition") as HTMLTextAreaElement).value).toContain("MCX:GOLD26DECFUT");
+    fireEvent.click(button("Back to the form"));
+    expect(screen.getByLabelText("Price level")).toHaveValue(125000);
   });
 });
 
 describe("existing-alert actions", () => {
   it("reads the stored frequency back into a choice", async () => {
     const { frequencyOf } = await import("@/features/alerts/lib/plain-language");
-    expect(frequencyOf({ trigger: "once", reminder_interval_s: null })).toBe("once");
-    expect(frequencyOf({ trigger: "on_transition", reminder_interval_s: null })).toBe("repeated");
-    expect(frequencyOf({ trigger: "on_transition", reminder_interval_s: 600 })).toBe("reminder");
+    expect(frequencyOf({ trigger: "once" })).toBe("once");
+    expect(frequencyOf({ trigger: "on_transition" })).toBe("repeated");
+    expect(frequencyOf({ trigger: "reminder" })).toBe("reminder");
   });
 
   it("reports what a frequency change actually did", async () => {

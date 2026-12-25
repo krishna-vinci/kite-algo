@@ -25,7 +25,7 @@ export function OperatorIssueList({ issues, bare = false }: OperatorIssueListPro
   const body = (
     <div className="flex flex-col gap-3">
       {errors.length > 0 ? (
-        <ul className="flex flex-col gap-1 text-sm text-rose-300">
+        <ul className="flex flex-col gap-1 text-sm text-loss">
           {errors.map((issue, index) => (
             <li key={`error-${issue.where}-${issue.code}-${index}`} className="flex items-start gap-2">
               <AlertCircleIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
@@ -38,7 +38,7 @@ export function OperatorIssueList({ issues, bare = false }: OperatorIssueListPro
       ) : null}
 
       {warnings.length > 0 ? (
-        <ul className="flex flex-col gap-1 text-sm text-amber-300">
+        <ul className="flex flex-col gap-1 text-sm text-warn">
           {warnings.map((issue, index) => (
             <li key={`warning-${issue.where}-${issue.code}-${index}`} className="flex items-start gap-2">
               <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden />

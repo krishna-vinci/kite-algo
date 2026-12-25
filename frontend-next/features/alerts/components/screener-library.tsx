@@ -2,14 +2,13 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
-import { ClassicScreeners } from "@/features/alerts/components/alerts-list-page";
+import { MarketScans } from "@/features/alerts/components/market-scans";
 import { AnalysisLibrary, type LibrarySection } from "@/features/assistant/components/analysis-library";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { AssistantWorkflows } from "@/features/assistant/components/workflows";
 
 /**
- * The one Screeners page. Classic screeners belong to an account and work without
+ * The one Screeners page. Market scans belong to an account and work without
  * the assistant. The other parts need it. Changing views only changes the address.
  */
 export function ScreenerLibrary() {
@@ -32,15 +31,14 @@ export function ScreenerLibrary() {
     const asked = view === "rankings" || params.has("draft") || params.has("workflow");
     return (
       <div className="flex min-w-0 flex-col gap-3 pb-8">
-        <AlertsPageHeader backHref="/alerts" trail={[{ label: "Alerts", href: "/alerts" }, { label: "Screeners" }]} />
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Screeners</h1>
           <p className="text-[13px] text-muted-foreground">Screeners never place orders.</p>
         </div>
         {asked || assistant?.phase === "offline" ? (
-          <p role="status" className="text-[13px] text-muted-foreground">Assistant screeners are unavailable. Classic screeners are below.</p>
+          <p role="status" className="text-[13px] text-muted-foreground">Screeners that use the assistant are unavailable now. Market scans still work.</p>
         ) : null}
-        <ClassicScreeners />
+        <MarketScans />
       </div>
     );
   }
@@ -53,7 +51,7 @@ export function ScreenerLibrary() {
       section={section}
       onSection={(next) => replace("view", next)}
     >
-      {section === "classic" ? <ClassicScreeners /> : null}
+      {section === "classic" ? <MarketScans /> : null}
       {section === "rankings" ? <AssistantWorkflows section="rankings" /> : null}
     </AnalysisLibrary>
   );

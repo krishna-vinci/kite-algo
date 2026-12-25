@@ -75,7 +75,7 @@ import os
 import uuid
 from collections import Counter, OrderedDict
 from contextlib import nullcontext
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import (
     Any,
     Callable,
@@ -813,6 +813,37 @@ class PgCandleHistory:
         if self._instrument_tokens is not None:
             return self._instrument_tokens.get(instrument_key)
         return self._bindings.get(instrument_key)
+
+    def completed_nse_days(self, as_of: datetime, limit: int) -> List[date]:
+        """Newest first. Stop at the first gap in the verified exchange calendar."""
+        from sqlalchemy import text
+
+        local = as_of.astimezone(ZoneInfo("Asia/Kolkata"))
+        expected = local.date()
+        with self._engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT session_date, session_type, closes_at, verified
+                  FROM public.exchange_calendar_sessions
+                 WHERE exchange='NSE' AND segment='CM' AND session_date <= :today
+                   AND calendar_version=(
+                       SELECT max(calendar_version) FROM public.exchange_calendar_source_documents
+                        WHERE exchange='NSE' AND segment='CM')
+                 ORDER BY session_date DESC LIMIT :days
+            """), {"today": expected, "days": 2 * limit + 10}).all()
+        days = []
+        for day, kind, close, verified in rows:
+            if day != expected or not verified:
+                break
+            expected -= timedelta(days=1)
+            if kind == "HOLIDAY":
+                continue
+            if kind not in ("REGULAR", "SPECIAL") or close is None:
+                break
+            if day < local.date() or close <= local.time():
+                days.append(day)
+                if len(days) == limit:
+                    break
+        return days
 
     def recent_bars(self, instrument_key: str, timeframe: str, limit: int) -> List[Observation]:
         token = self._token_for(instrument_key)
@@ -1688,10 +1719,11 @@ class EvaluationWorker:
             from sqlalchemy import select as _select
 
             with self.session_factory() as session:
-                from backend.workflows.repository import WorkflowRevision
+                from backend.workflows.repository import IN_FORCE_STATUSES, WorkflowRevision
 
+                # Refresh membership during a pause, without evaluating it.
                 revisions = session.execute(
-                    _select(WorkflowRevision).where(WorkflowRevision.status == "active")
+                    _select(WorkflowRevision).where(WorkflowRevision.status.in_(IN_FORCE_STATUSES))
                 ).scalars().all()
                 revision_rows = [
                     (r, self.workflow_repo.get_workflow(r.workflow_id, db=session))

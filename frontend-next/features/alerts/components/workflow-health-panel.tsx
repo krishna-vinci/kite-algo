@@ -159,7 +159,7 @@ export function WorkflowHealthPanel({
                           so it renders muted rather than as an error. */}
                       {isStale ? (
                         <span
-                          className="text-rose-300"
+                          className="text-loss"
                           title={reason ? `${reason.detail} ${reason.action}` : undefined}
                         >
                           {reason?.label ?? "no fresh data"}
@@ -169,7 +169,7 @@ export function WorkflowHealthPanel({
                           {reason.label}
                         </span>
                       ) : (
-                        <span className="text-emerald-300">
+                        <span className="text-gain">
                           flowing
                           {subscription.tick_age_s !== null
                             ? ` · ${formatAgeAgo(subscription.tick_age_s)}`
@@ -179,7 +179,7 @@ export function WorkflowHealthPanel({
                     </TableCell>
                     <TableCell className="text-sm">
                       {subscription.failures > 0 ? (
-                        <span className="text-rose-300" title={subscription.last_error ?? undefined}>
+                        <span className="text-loss" title={subscription.last_error ?? undefined}>
                           {subscription.failures}
                         </span>
                       ) : (

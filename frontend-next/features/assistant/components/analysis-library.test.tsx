@@ -283,8 +283,7 @@ describe("AnalysisLibrary", () => {
     render(<AnalysisLibrary />);
 
     expect(await screen.findByRole("article", { name: "Idea" })).toHaveTextContent(/Last scheduled check .* 4 movers/);
-    expect(screen.queryByRole("link", { name: "Screeners" })).not.toBeInTheDocument(); // the way back is named Alerts
-    for (const link of screen.getAllByRole("link", { name: "Alerts" })) expect(link).toHaveAttribute("href", "/alerts");
+    expect(screen.queryByRole("link", { name: "Alerts" })).not.toBeInTheDocument(); // Screeners has its own place in the menu
     expect(screen.getByRole("tab", { name: "Drafts" })).toHaveAttribute("aria-selected", "true");
     expect(workflowAction).not.toHaveBeenCalled();
   });

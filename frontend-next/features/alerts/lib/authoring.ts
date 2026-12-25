@@ -30,6 +30,17 @@ export type Condition = {
   hysteresis?: { release: number } | null;
 };
 
+/** The periods traders expect. The server requires one but does not suggest any. */
+const COMMON_PERIODS: Record<string, number> = { rsi: 14, atr: 14, adx: 14, ema: 20, sma: 20 };
+
+/** An indicator operand with its period always set, so what is shown is what is saved. */
+export function indicatorOperand(name: string, features: AlertsCapabilities["features"]): Operand {
+  const bounds = features[name]?.params?.period;
+  if (!bounds) return { kind: "indicator", name };
+  const period = features[name]?.defaults?.period ?? COMMON_PERIODS[name] ?? 20;
+  return { kind: "indicator", name, period: Math.min(Math.max(period, bounds.min), bounds.max) };
+}
+
 /** The document's shorthand operand form (handoff §11). */
 export function operandToDocument(operand: Operand): unknown {
   switch (operand.kind) {
@@ -316,10 +327,9 @@ export function universeDraftIssues(universe: UniverseDraft): string[] {
   const issues: string[] = [];
   const named = universe.union.filter((ref) => ref.name.trim() !== "");
   if (named.length === 0) {
-    issues.push("A universe expression needs at least one reference.");
-  }
-  if (universe.union.some((ref) => ref.name.trim() === "")) {
-    issues.push("Every list reference needs a name. An empty one is not a wildcard.");
+    issues.push("Choose a stock list.");
+  } else if (universe.union.some((ref) => ref.name.trim() === "")) {
+    issues.push("Choose a stock list for every row, or remove the empty one.");
   }
   return issues;
 }
@@ -388,6 +398,97 @@ export function emptyDraft(): AlertDraft {
       notify_if_already_true: false,
       max_per_session: null,
     },
+  };
+}
+
+/**
+ * A rule handed to the new-alert form by a link. It only fills in the form.
+ *
+ * What the sender does not know is left out, and the form asks for it: the
+ * instrument, the side of a crossing (`op`), or the whole rule.
+ */
+export type AlertSeed = {
+  instrument?: string;
+  metric?: "price" | "rsi" | "ema" | "sma" | "change";
+  op?: "crosses_above" | "crosses_below" | "rises_pct" | "falls_pct";
+  /** A price, an RSI level or a percentage, by metric. */
+  value?: number;
+  period?: number;
+  /** A moving average is compared with the price, or with a second period of its own kind. */
+  than?: number;
+  timeframe?: string;
+};
+
+const SEED_TIMEFRAMES = new Set(["minute", "3minute", "5minute", "10minute", "15minute", "30minute", "60minute", "day"]);
+const seedPeriod = (value: unknown) =>
+  typeof value === "number" && Number.isInteger(value) && value >= 2 && value <= 500;
+
+/** Null for anything not fully understood, so no part of a rule is dropped. */
+export function parseAlertSeed(raw: unknown): AlertSeed | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { instrument, metric, op, value, period, than, timeframe, ...extra } = raw as Record<string, unknown>;
+  if (Object.keys(extra).length > 0) return null;
+  if (
+    instrument !== undefined &&
+    (typeof instrument !== "string" || !/^[A-Z]{3}:[A-Z0-9& -]{1,40}$/.test(instrument))
+  ) {
+    return null;
+  }
+  const seed = { ...(raw as AlertSeed) };
+  if (metric === undefined) {
+    return instrument !== undefined && [op, value, period, than, timeframe].every((item) => item === undefined)
+      ? seed : null;
+  }
+  const allowed = metric === "change" ? ["rises_pct", "falls_pct"] : ["crosses_above", "crosses_below"];
+  if (op !== undefined && !allowed.includes(op as string)) return null;
+  if (timeframe !== undefined && !SEED_TIMEFRAMES.has(timeframe as string)) return null;
+  const level = typeof value === "number" && Number.isFinite(value) && value > 0;
+  if (metric === "price") {
+    return level && period === undefined && than === undefined && timeframe === undefined ? seed : null;
+  }
+  // Everything else is read on completed candles, so the candle must be named.
+  if (timeframe === undefined) return null;
+  if (metric === "change") return level && period === undefined && than === undefined ? seed : null;
+  if (metric === "rsi") return level && value < 100 && seedPeriod(period) && than === undefined ? seed : null;
+  if (metric !== "ema" && metric !== "sma") return null;
+  return value === undefined && seedPeriod(period) && (than === undefined || seedPeriod(than)) ? seed : null;
+}
+
+export function alertSeedHref(seed: AlertSeed): string {
+  return `/alerts/new?draft=${encodeURIComponent(JSON.stringify(seed))}`;
+}
+
+/** The seed in a `?draft=` value, or null when it cannot be read. */
+export function alertSeedFromParam(param: string | null): AlertSeed | null {
+  if (!param) return null;
+  try {
+    return parseAlertSeed(JSON.parse(param));
+  } catch {
+    return null;
+  }
+}
+
+export function applyAlertSeed(draft: AlertDraft, seed: AlertSeed): AlertDraft {
+  const { metric, period } = seed;
+  const instruments = seed.instrument ? [seed.instrument] : [];
+  if (metric === undefined) return { ...draft, instruments };
+  const symbol = seed.instrument?.split(":")[1] ?? "";
+  // The price is what crosses its average. Two averages are compared fast to slow.
+  const average = metric === "ema" || metric === "sma";
+  const left: Operand = metric === "price" ? { kind: "field", name: "ltp" }
+    : metric === "rsi" || (average && seed.than !== undefined) ? { kind: "indicator", name: metric, period }
+    : { kind: "field", name: "close" };
+  const right: Operand = average ? { kind: "indicator", name: metric, period: seed.than ?? period }
+    : { kind: "constant", value: seed.value ?? Number.NaN };
+  return {
+    ...draft,
+    // The generated name reads the level as a price, so an RSI rule starts with its own.
+    name: metric === "rsi" ? `${symbol} RSI alert`.trim() : draft.name,
+    instruments,
+    clock: metric === "price" ? "ltp" : "candle_close",
+    timeframe: seed.timeframe ?? draft.timeframe,
+    // Without a side the form asks for it, and nothing can be saved until then.
+    conditions: [{ left, op: seed.op ?? "", right }],
   };
 }
 

@@ -7,14 +7,18 @@ Semantics (spec v2 §4 F3, §5; plan "Shared contract"):
 - ``crosses_above`` / ``crosses_below``: ``fired`` iff a previous value exists
   in the same epoch and ``prev < level and cur >= level`` (mirrored below).
   First observation of an epoch initializes without firing. After evaluation,
-  the condition's ``prev`` holds the current value.
+  the condition's ``prev`` holds the current value. A right operand that is not
+  a literal moves between observations, so its previous value is kept as
+  ``prev_level`` and each side is compared with its own time:
+  ``prev <= prev_level and cur > level``.
 - ``within``: level between ``lo`` and ``hi`` inclusive; ``fired`` on the
   outside->inside transition. Range bounds come from the right operand:
   ``value`` is ``lo`` and ``params["hi"]`` is ``hi``.
 - ``rises_pct`` / ``falls_pct``: compared against the condition's stored
   ``baseline``, captured on the first observation of an epoch (with
   ``baseline_ts``) and never re-derived while present. ``fired`` on the
-  below->at-or-above threshold transition.
+  below->at-or-above threshold transition. Completed candles (``final``)
+  compare with the previous completed bar instead.
 - ``breaks_prev_high`` / ``breaks_prev_low``: the level comes from the right
   operand — either a ``value`` literal or a context-resolved previous-day
   field (``{kind: "field", name: "prev_day_high"|"prev_day_low"}``, resolved
@@ -24,8 +28,8 @@ Semantics (spec v2 §4 F3, §5; plan "Shared contract"):
   the other side.
 - Unknown operand value (missing field / absent literal / unsupported
   ``indicator`` kind / missing ``context`` entry) => ``matched=None``
-  (unknown propagates), ``fired=False`` and the state is left completely
-  unchanged.
+  (unknown propagates), ``fired=False``. An incomplete final candle breaks
+  the chain for a cross or candle percentage. Other state is preserved.
 - An observation whose ``epoch_id`` differs from the one recorded in state
   re-initializes epoch-scoped keys and never fires on that observation. The
   runtime normally passes a fresh state per epoch; this is a second line of
@@ -52,9 +56,10 @@ can be persisted in evaluation checkpoints.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Sequence
 
 from backend.alerts.types import Condition, Operand, Stage
 from backend.workflows import registry
@@ -74,6 +79,8 @@ _CONTEXT_FIELDS = ("prev_day_high", "prev_day_low")
 # These live inside each condition's own sub-dict.
 _EPOCH_KEYS = (
     "prev",
+    "prev_level",
+    "prev_ts",
     "baseline",
     "baseline_ts",
     "within",
@@ -405,22 +412,49 @@ def _apply_hysteresis(cond, sub, cur: float, level: float, matched: bool) -> boo
     return now_matched
 
 
+def _crossed(
+    is_above: bool, prev: float, prev_level: float, cur: float, level: float, *, touch: bool
+) -> bool:
+    """Whether the value moved across the level between two observations.
+
+    ``touch`` is the literal-level rule (E-11): reaching the level counts.
+    """
+    if not is_above:
+        prev, prev_level, cur, level = -prev, -prev_level, -cur, -level
+    if touch:
+        return prev < prev_level and cur >= level
+    return prev <= prev_level and cur > level
+
+
+def _pct_change(prev: float, cur: float) -> Optional[float]:
+    """Signed percentage move between two bars; unknown from a zero base."""
+    if prev == 0:
+        return None
+    return (cur - prev) / abs(prev) * 100.0
+
+
 def _evaluate_cross_op(cond, obs, sub, context, features):
     level = _resolve_operand(cond.right, obs, context, features)
     if level is None:
         return None
     cur = _resolve_operand(cond.left, obs, context, features)
     is_above = cond.op == "crosses_above"
+    fixed = cond.right.kind == "value"
     prev = sub.get("prev")
-    matched = cur >= level if is_above else cur <= level
-    if prev is None:
-        # First observation of the epoch: initialize without firing.
-        sub["prev"] = cur
-        evidence = {_left_key(cond.left): cur, "level": level, "prev_ltp": None}
-        return matched, False, evidence, sub
-    fired = (prev < level and cur >= level) if is_above else (prev > level and cur <= level)
-    sub["prev"] = cur
+    prev_level = level if fixed else sub.get("prev_level")
     evidence = {_left_key(cond.left): cur, "level": level, "prev_ltp": prev}
+    sub["prev"] = cur
+    if fixed:
+        matched = cur >= level if is_above else cur <= level
+    else:
+        matched = cur > level if is_above else cur < level
+        sub["prev_level"] = level
+        evidence["prev_level"] = prev_level
+    if prev is None or prev_level is None:
+        # First observation of the epoch (or state saved before prev_level
+        # existed): initialize without firing.
+        return matched, False, evidence, sub
+    fired = _crossed(is_above, prev, prev_level, cur, level, touch=fixed)
     return matched, fired, evidence, sub
 
 
@@ -444,22 +478,29 @@ def _evaluate_pct_op(cond, obs, sub, context, features):
     if threshold is None:
         return None
     cur = _resolve_operand(cond.left, obs, context, features)
-    baseline = sub.get("baseline")
-    if baseline is None:
-        if cur == 0:
-            return None  # cannot anchor a percentage at zero
-        sub["baseline"] = cur
-        sub["baseline_ts"] = _iso_ts(obs.ts)
-        baseline = cur
-    pct = (cur - baseline) / baseline * 100.0
+    if obs.final:
+        # Candle rule: measured against the previous completed bar.
+        baseline, baseline_ts = sub.get("prev"), sub.get("prev_ts")
+        sub["prev"], sub["prev_ts"] = cur, _iso_ts(obs.ts)
+        pct = None if baseline is None else _pct_change(baseline, cur)
+    else:
+        baseline = sub.get("baseline")
+        if baseline is None:
+            if cur == 0:
+                return None  # cannot anchor a percentage at zero
+            sub["baseline"] = cur
+            sub["baseline_ts"] = _iso_ts(obs.ts)
+            baseline = cur
+        baseline_ts = sub.get("baseline_ts")
+        pct = (cur - baseline) / baseline * 100.0
     is_rise = cond.op == "rises_pct"
-    matched = pct >= threshold if is_rise else pct <= -threshold
+    matched = pct is not None and (pct >= threshold if is_rise else pct <= -threshold)
     fired = sub.get("pct_matched") is False and matched
     sub["pct_matched"] = matched
     evidence = {
         _left_key(cond.left): cur,
         "baseline": baseline,
-        "baseline_ts": sub.get("baseline_ts"),
+        "baseline_ts": baseline_ts,
         "pct": pct,
         "threshold": threshold,
     }
@@ -522,17 +563,22 @@ def evaluate_condition(
     The condition reads and writes ONLY ``state["conds"][cond_key]``; the
     rest of the state is passed through untouched.
     """
-    if _resolve_operand(cond.left, obs, context, features) is None:
-        return _unknown(state)
     key = cond_key(cond)
     family = _op_family(cond.op)
     evaluator = _OP_EVALUATORS.get(family) if family else None
     if evaluator is None:
         return _unknown(state)  # unknown operator -> unknown (compiler rejects earlier)
     sub = _begin_observation(state, key, obs)
-    outcome = evaluator(cond, obs, sub, context, features)
+    outcome = None
+    if _resolve_operand(cond.left, obs, context, features) is not None:
+        outcome = evaluator(cond, obs, sub, context, features)
     if outcome is None:
-        return _unknown(state)  # unknown operand: state completely unchanged
+        if obs.final and family in ("cross", "pct") and "prev" in sub:
+            # Do not bridge a missing close or indicator with an older value.
+            for field in ("prev", "prev_level", "prev_ts", "pct_matched"):
+                sub.pop(field, None)
+            return _unknown(_commit_substate(state, key, sub, obs))
+        return _unknown(state)
     matched, fired, cond_evidence, new_sub = outcome
     return PredicateResult(
         matched,
@@ -606,6 +652,97 @@ def _evaluate_groups(
     return _combine_all(matched_list), any_fired, evidence, working
 
 
+
+
+# ---------------------------------------------------------------------------
+# stored-data scans
+# ---------------------------------------------------------------------------
+
+# Ops that describe an event between two bars rather than a held level.
+_EVENT_FAMILIES = ("cross", "pct", "break")
+
+
+@dataclass(frozen=True)
+class ScanPoint:
+    """One completed bar with only the values that were known at that bar."""
+
+    obs: Observation
+    context: dict
+    features: dict
+
+
+def scan_depth(stage: Stage) -> int:
+    """How many trailing bars a scan needs to decide this stage."""
+    conditions = (*stage.conditions, *stage.any_conditions, *stage.not_conditions)
+    needs_previous = any(_op_family(cond.op) in _EVENT_FAMILIES for cond in conditions)
+    return (stage.consecutive_bars or 1) + int(needs_previous)
+
+
+def _scan_value(operand: Operand, point: Optional[ScanPoint]) -> Optional[float]:
+    if point is None:
+        return None
+    value = _resolve_operand(operand, point.obs, point.context, point.features)
+    return value if value is not None and math.isfinite(value) else None
+
+
+def _scan_condition(
+    cond: Condition, point: ScanPoint, previous: Optional[ScanPoint]
+) -> Optional[bool]:
+    """Match one condition on ``point``; event ops must happen on that bar."""
+    family = _op_family(cond.op)
+    if family not in _EVENT_FAMILIES:
+        return evaluate_condition(cond, point.obs, {}, point.context, point.features).matched
+    cur = _scan_value(cond.left, point)
+    level = _scan_value(cond.right, point)
+    prev = _scan_value(cond.left, previous)
+    if cur is None or level is None or prev is None:
+        return None
+    if family == "pct":
+        pct = _pct_change(prev, cur)
+        if pct is None:
+            return None
+        return pct >= level if cond.op == "rises_pct" else pct <= -level
+    fixed = cond.right.kind == "value"
+    prev_level: Optional[float] = level
+    # A previous-day level is one level for the whole current bar; any other
+    # non-literal operand has its own value on the previous bar.
+    if not fixed and not (family == "break" and cond.right.name in _CONTEXT_FIELDS):
+        prev_level = _scan_value(cond.right, previous)
+        if prev_level is None:
+            return None
+    return _crossed(
+        cond.op in ("crosses_above", "breaks_prev_high"),
+        prev, prev_level, cur, level,
+        touch=fixed and family == "cross",
+    )
+
+
+def evaluate_scan_stage(stage: Stage, points: Sequence[ScanPoint]) -> Optional[bool]:
+    """Whether the stage matches on the newest of ``points`` (oldest first).
+
+    A scan has no checkpoint, so events are derived from the bars themselves.
+    ``consecutive_bars`` requires every one of the last N bars to match. Bars
+    that are not available are unknown, never a match.
+    """
+    if not points or stage.sequence is not None:
+        return None  # sequences need replayed state, which a scan does not have
+    flags = []
+    for index in range(len(points) - 1, len(points) - 1 - (stage.consecutive_bars or 1), -1):
+        if index < 0:
+            flags.append(None)
+            break
+        previous = points[index - 1] if index else None
+
+        def _flags(conditions):
+            return [_scan_condition(cond, points[index], previous) for cond in conditions]
+
+        groups = [_combine_all(_flags(stage.conditions))]
+        if stage.any_conditions:
+            groups.append(_combine_any(_flags(stage.any_conditions)))
+        if stage.not_conditions:
+            groups.append(_combine_not(_flags(stage.not_conditions)))
+        flags.append(_combine_all(groups))
+    return _combine_all(flags)
 
 
 def _spec_group_pairs(groups) -> list:

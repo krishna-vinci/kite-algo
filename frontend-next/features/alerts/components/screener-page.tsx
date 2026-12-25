@@ -24,6 +24,7 @@ import { screenerLinks } from "@/features/alerts/lib/screener-links";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import {
   useAlertsCapabilities,
+  useAlertsLifecycle,
   useAlertsScreenerAttachments,
   useAlertsScreenerDataStatus,
   useAlertsScreenerMutations,
@@ -34,6 +35,8 @@ import {
 } from "@/features/alerts/hooks/use-alerts-queries";
 import { alertsErrorMessage, isNotFound } from "@/features/alerts/lib/errors";
 import { formatTimestamp } from "@/features/alerts/lib/format";
+import { describeSchedule } from "@/features/alerts/components/watching-list";
+import { deriveLifecycle } from "@/features/alerts/lib/status";
 import { readScreenerRun } from "@/features/alerts/lib/run-summary";
 import type { AlertsScreenerRun, AlertsScreenerRunMember } from "@/features/alerts/types";
 import { newIdempotencyKey } from "@/lib/ids";
@@ -335,7 +338,7 @@ function AttachmentBaselines({
     return (
       <Alert variant="destructive">
         <AlertCircleIcon />
-        <AlertTitle>Attachment baselines unavailable</AlertTitle>
+        <AlertTitle>Alerts could not be loaded</AlertTitle>
         <AlertDescription>
           {alertsErrorMessage(attachmentsQuery.error, "No data.")}
         </AlertDescription>
@@ -346,7 +349,7 @@ function AttachmentBaselines({
   const { attachments, note, revision } = attachmentsQuery.data;
 
   if (attachments.length === 0) {
-    return <p className="text-sm text-muted-foreground">This screener has no attachments.</p>;
+    return <p className="text-sm text-muted-foreground">Nothing is sent when this list changes. Use Change rules to add that.</p>;
   }
 
   return (
@@ -383,7 +386,7 @@ function AttachmentBaselines({
 
           {attachment.members.length === 0 ? (
             <p className="mt-3 text-sm text-muted-foreground">
-              No earlier results yet. This attachment has never seen a complete run and will start on the next one.
+              No earlier results yet. It starts from the next complete run.
             </p>
           ) : (
             <Table className="mt-3">
@@ -448,20 +451,20 @@ function CandleData({
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <span className="text-sm font-medium">Candle data</span>
         <StatusBadge tone={data.status === "complete" ? "positive" : data.status === "warming" ? "warning" : "neutral"}>
-          {data.status === "complete" ? "ready" : data.status === "warming" ? "warming" : "unavailable"}
+          {data.status === "complete" ? "ready" : data.status === "warming" ? "incomplete" : "unavailable"}
         </StatusBadge>
         {/* Zero members is NOT "ready": the universe has not been resolved
             (or resolved to nothing), and a scan over it cannot rank. */}
         <span className="text-xs text-muted-foreground">
           {!data.member_count
-            ? "This universe has no resolved members yet"
+            ? "The stock list has no stocks loaded yet"
             : missing > 0
-              ? `${missing} of ${data.member_count} symbols still need ${data.required_bars} final daily candles`
-              : `All ${data.member_count} symbols have the history this scan needs`}
+              ? `${missing} of ${data.member_count} stocks need more history (${data.required_bars} completed daily candles)`
+              : `All ${data.member_count} stocks have the history this scan needs`}
         </span>
         {data.status === "unavailable" ? (
           <Button asChild size="xs" variant="outline">
-            <Link href="/alerts/universes">Open universes</Link>
+            <Link href="/alerts/universes">Open stock lists</Link>
           </Button>
         ) : null}
         {missing > 0 ? (
@@ -489,7 +492,6 @@ function CandleData({
         <p role="alert" className="mt-2 text-xs text-loss">{alertsErrorMessage(warm.error, "Candle fetching failed")}</p>
       ) : null}
       {notice ? <p role="status" className="mt-2 text-xs text-muted-foreground">{notice}</p> : null}
-      {data.note ? <p className="mt-1 text-xs text-muted-foreground">{data.note}</p> : null}
     </section>
   );
 }
@@ -501,9 +503,9 @@ export function ScreenerPage({
 }: Readonly<{ workflowId: string; scope: string | null }>) {
   const { classic, scopeQuery } = screenerLinks(scope);
   const workflowQuery = useAlertsWorkflow(workflowId, scope);
-  const capabilitiesQuery = useAlertsCapabilities(scope);
   const runsQuery = useAlertsScreenerRuns(workflowId, scope);
   const { trigger } = useAlertsScreenerMutations(workflowId, scope);
+  const { pause, resume } = useAlertsLifecycle(workflowId, scope);
   const dataStatus = useAlertsScreenerDataStatus(workflowId, scope);
   const warm = useAlertsScreenerWarm(workflowId, scope);
   // One key per run intent: a double click or a retry reuses it (the server
@@ -550,8 +552,9 @@ export function ScreenerPage({
   }
 
   const workflow = workflowQuery.data;
+  const lifecycle = deriveLifecycle(workflow);
+  const toggle = lifecycle === "paused" ? resume : pause;
   const runs = newestFirst(runsQuery.data?.runs ?? []);
-  const runsNote = runsQuery.data?.note;
   const latest = runs[0];
   // The list holds recent runs only, so a run being looked at stays open even after it drops off.
   const shown = earlier ? (runs.find((run) => run.run_id === earlier.run_id) ?? earlier) : latest;
@@ -578,28 +581,40 @@ export function ScreenerPage({
         <AlertsPageHeader
           backHref={classic}
           trail={[
-            { label: "Classic screeners", href: classic },
+            { label: "Screeners", href: classic },
             { label: workflow.name },
           ]}
         />
         <div className="mt-3 flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <h1 className="text-xl font-semibold tracking-tight break-words">{workflow.name}</h1>
-            <p className="mt-0.5 text-xs text-muted-foreground">{workflow.instrument_summary ?? "no coverage"}</p>
+            {workflow.rule_text ? <p className="mt-0.5 text-sm break-words">{workflow.rule_text}</p> : null}
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {[workflow.instrument_summary ?? "No stock list", lifecycle === "paused" ? "Paused" : describeSchedule(workflow.schedule)]
+                .filter(Boolean).join(" · ")}
+            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" disabled={trigger.isPending} onClick={startRun}>
               <PlayIcon className="size-4" aria-hidden />
               {trigger.isPending ? "Starting…" : "Run now"}
             </Button>
+            {lifecycle === "active" || lifecycle === "paused" ? (
+              <Button size="sm" variant="outline" disabled={toggle.isPending} onClick={() => toggle.mutate()}>
+                {lifecycle === "active" ? "Pause" : "Resume"}
+              </Button>
+            ) : null}
             <Button asChild size="sm" variant="outline">
-              <Link href={`/alerts/screeners/${workflowId}/edit${scopeQuery}`}>Edit screener</Link>
+              <Link href={`/alerts/screeners/${workflowId}/edit${scopeQuery}`}>Change rules</Link>
             </Button>
             <Button asChild size="sm" variant="outline">
-              <Link href={`/alerts/${workflowId}${scopeQuery}`}>Open definition</Link>
+              <Link href={`/alerts/${workflowId}${scopeQuery}`}>Details and history</Link>
             </Button>
           </div>
         </div>
+        {toggle.error ? (
+          <p role="alert" className="mt-2 text-sm text-loss">{alertsErrorMessage(toggle.error, "The change was refused.")}</p>
+        ) : null}
         {trigger.error ? (
           <p role="alert" className="mt-2 text-sm text-loss">{alertsErrorMessage(trigger.error, "Manual run failed")}</p>
         ) : null}
@@ -661,7 +676,7 @@ export function ScreenerPage({
       <div role="tablist" aria-label="Screener sections" className="flex flex-wrap gap-2">
         {([
           ["runs", "Run history"],
-          ["baselines", "Attachment baselines"],
+          ["baselines", "Alerts from this scan"],
         ] as const).map(([value, label]) => (
           <button
             key={value}
@@ -687,12 +702,8 @@ export function ScreenerPage({
           ) : runsQuery.data ? (
             <p className="text-sm text-muted-foreground">No runs recorded yet.</p>
           ) : null}
-          {/* The runs-level caveat the server sends. */}
-          {runsNote ? <p className="text-xs text-muted-foreground">{runsNote}</p> : null}
-          {/* Read from capabilities, not hard-coded: ties are broken by the
-              server's ranker, so the UI must report what it actually does. */}
           <p className="text-xs text-muted-foreground">
-            Tie-break: {capabilitiesQuery.data?.capabilities.screener.tie_break ?? "…"} Equal scores keep a steady order.
+            A partial run does not replace the last complete result. Stocks with equal scores are listed by name.
           </p>
         </div>
       ) : (

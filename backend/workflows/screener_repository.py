@@ -64,7 +64,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend.workflows.repository import Base
+from backend.workflows.repository import Base, Workflow, WorkflowRevision
 from backend.workflows.universes import GUID
 
 __all__ = [
@@ -317,6 +317,9 @@ class ScreenerRunRepository:
                             ScreenerRun.lease_expires_at == existing.lease_expires_at,
                         )
                         .values(
+                            # The new owner evaluates ITS revision, which may
+                            # have replaced the crashed owner's one.
+                            workflow_revision_id=revision_id,
                             lease_owner=lease_owner,
                             lease_expires_at=lease_expires,
                             updated_at=timestamp,
@@ -373,6 +376,11 @@ class ScreenerRunRepository:
         baseline-dependent reasoning happens here, under the lock, so no
         baseline snapshot can go stale between preparation and publication.
 
+        A SCHEDULED run whose revision was paused/archived (or whose workflow
+        was archived) since the claim publishes nothing: the owner closes it
+        as ``failed`` / ``revision_not_active`` and this returns False. Manual
+        runs are explicit operator requests and are not gated.
+
         Fence semantics vs lease expiry: the fence is OWNERSHIP, not time.
         A lease that expired but was never taken over still finalizes (the
         worker is still the sole owner; blocking it would lose a completed
@@ -402,6 +410,18 @@ class ScreenerRunRepository:
             )
             if claimed.rowcount != 1:
                 session.rollback()
+                return False
+            if _scheduled_revision_withdrawn(session, run_id):
+                session.execute(
+                    update(ScreenerRun)
+                    .where(ScreenerRun.id == run_id)
+                    .values(
+                        status="failed",
+                        failure_reason="revision_not_active",
+                        coverage={"error": "revision_not_active"},
+                    )
+                )
+                session.commit()
                 return False
             session.execute(
                 delete(ScreenerRunMember).where(ScreenerRunMember.run_id == run_id)
@@ -490,7 +510,7 @@ class ScreenerRunRepository:
                 applied.get("attachment_events_suppressed", 0) + suppressed
             )
             applied["attachment_events_published"] += _insert_attachment_events(
-                session, plan, events, timestamp
+                session, plan, events, timestamp, suppressed=suppressed
             )
             for update in state_updates:
                 _upsert_attachment_state_row(
@@ -590,6 +610,35 @@ class ScreenerRunRepository:
             session.close()
 
 
+def _scheduled_revision_withdrawn(session: Session, run_id: str) -> bool:
+    """True when a scheduled run's revision was paused/archived since the claim.
+
+    The rows are share-locked until the publication commits, so a concurrent
+    pause/archive either is seen here or takes effect after the publication.
+    Lock order (workflow, then revision) matches ``activate_revision``.
+    """
+    workflow_id, revision_id, triggered_by = session.execute(
+        select(
+            ScreenerRun.workflow_id,
+            ScreenerRun.workflow_revision_id,
+            ScreenerRun.triggered_by,
+        ).where(ScreenerRun.id == run_id)
+    ).one()
+    if triggered_by != "schedule":
+        return False
+    archived_at = session.execute(
+        select(Workflow.archived_at)
+        .where(Workflow.id == str(workflow_id))
+        .with_for_update(read=True)
+    ).scalar_one_or_none()
+    status = session.execute(
+        select(WorkflowRevision.status)
+        .where(WorkflowRevision.id == str(revision_id))
+        .with_for_update(read=True)
+    ).scalar_one_or_none()
+    return archived_at is not None or status in ("paused", "archived")
+
+
 def _read_attachment_states(
     session: Session,
     *,
@@ -670,8 +719,62 @@ def _insert_attachment_events(
     plan: AttachmentPlan,
     events: Sequence[AttachmentEvent],
     timestamp: datetime,
+    *,
+    suppressed: int = 0,
 ) -> int:
-    """Insert signal events + their pending deliveries; returns how many fired.
+    """Insert one attachment's events for one run; returns how many fired.
+
+    Every member keeps its own signal event (history), but a run notifies each
+    channel at most once per attachment: a single change is delivered from its
+    member event, several changes from one extra group event listing them.
+    """
+    grouped = len(events) + suppressed > 1
+    published = 0
+    for event in events:
+        published += _insert_signal(
+            session, plan, event, () if grouped else event.channel_ids, timestamp
+        )
+    if grouped and published and events[0].channel_ids:
+        first = events[0]
+        group = AttachmentEvent(
+            attachment_id=first.attachment_id,
+            occurrence_key=(
+                f"{plan.workflow_id}:{plan.revision_id}:{first.attachment_id}"
+                f":{plan.run_id}:__group__"
+            ),
+            fired_at=first.fired_at,
+            evidence=_group_evidence(events, suppressed),
+        )
+        _insert_signal(session, plan, group, first.channel_ids, timestamp)
+    return published
+
+
+def _group_evidence(events: Sequence[AttachmentEvent], suppressed: int) -> dict:
+    """Group event evidence; ``members`` marks it as a group event."""
+    shared = (
+        "screener", "attachment_id", "trigger", "run_id", "scheduled_for",
+        "message", "message_kind",
+    )
+    per_member = (
+        "instrument_key", "action", "rank", "prev_rank", "rank_delta",
+        "direction", "values",
+    )
+    evidence = {key: events[0].evidence.get(key) for key in shared}
+    evidence["members"] = [
+        {key: event.evidence.get(key) for key in per_member} for event in events
+    ]
+    evidence["member_count"] = len(events) + suppressed
+    return evidence
+
+
+def _insert_signal(
+    session: Session,
+    plan: AttachmentPlan,
+    event: AttachmentEvent,
+    channel_ids: Sequence[str],
+    timestamp: datetime,
+) -> bool:
+    """Insert one signal event + a pending delivery per channel.
 
     The occurrence key makes a replay a no-op: the same logical event can
     never produce a second notification.
@@ -680,41 +783,38 @@ def _insert_attachment_events(
 
     from backend.workflows.repository import SignalEvent
 
-    published = 0
-    for event in events:
-        duplicate = session.execute(
-            select(SignalEvent.id).where(
-                SignalEvent.occurrence_key == event.occurrence_key
-            )
-        ).scalar_one_or_none()
-        if duplicate is not None:
-            continue  # replay: this logical event already exists
-        signal = SignalEvent(
-            id=_uuid(),
-            subscription_id=None,
-            workflow_id=str(plan.workflow_id),
-            occurrence_key=event.occurrence_key,
-            fired_at=event.fired_at,
-            evidence=dict(event.evidence or {}),
-            created_at=timestamp,
+    duplicate = session.execute(
+        select(SignalEvent.id).where(
+            SignalEvent.occurrence_key == event.occurrence_key
         )
-        session.add(signal)
-        session.flush()
-        for channel_id in dict.fromkeys(event.channel_ids or ()):
-            session.add(
-                Delivery(
-                    id=_uuid(),
-                    event_id=signal.id,
-                    channel_id=channel_id,
-                    status="pending",
-                    attempts=0,
-                    next_attempt_at=timestamp,
-                    created_at=timestamp,
-                    updated_at=timestamp,
-                )
+    ).scalar_one_or_none()
+    if duplicate is not None:
+        return False  # replay: this logical event already exists
+    signal = SignalEvent(
+        id=_uuid(),
+        subscription_id=None,
+        workflow_id=str(plan.workflow_id),
+        occurrence_key=event.occurrence_key,
+        fired_at=event.fired_at,
+        evidence=dict(event.evidence or {}),
+        created_at=timestamp,
+    )
+    session.add(signal)
+    session.flush()
+    for channel_id in dict.fromkeys(channel_ids or ()):
+        session.add(
+            Delivery(
+                id=_uuid(),
+                event_id=signal.id,
+                channel_id=channel_id,
+                status="pending",
+                attempts=0,
+                next_attempt_at=timestamp,
+                created_at=timestamp,
+                updated_at=timestamp,
             )
-        published += 1
-    return published
+        )
+    return True
 
 
 def _compute_attachment_transitions(
@@ -734,6 +834,9 @@ def _compute_attachment_transitions(
     initializes state silently unless ``initial_match`` is set. Partial runs
     never reach this function (no exits, no baseline advance — E-18).
 
+    Direction: ``entry`` notifies entries only and ``exit`` exits only (both
+    track the same presence state); ``top_n`` notifies both directions.
+
     Hysteresis: ``top_n`` enters at rank <= entry_rank and only exits when
     rank > exit_rank (entry_rank < exit_rank by validation, E-17);
     ``entry``/``exit`` triggers use ``exit_after`` consecutive absences
@@ -748,6 +851,21 @@ def _compute_attachment_transitions(
     current = {m.instrument_key: m for m in results}
     raw_events: List[Tuple[str, dict]] = []
     state_updates: List[AttachmentStateUpdate] = []
+
+    def track_presence(key, previous, present, rank):
+        # A positive streak is only possible after a real match. This also
+        # covers a stock that first fails the filter and then leaves the list.
+        was_present = bool(previous and previous.present)
+        limit = spec.exit_after or 1
+        streak = 0
+        if not present and previous and (was_present or previous.consecutive_absent):
+            streak = (previous.consecutive_absent or 0) + 1
+        entering = spec.trigger == "entry" and present and not was_present
+        leaving = spec.trigger == "exit" and streak == limit
+        if entering or leaving:
+            raw_events.append((key, {"action": spec.trigger, "rank": rank,
+                                     "prev_rank": previous.last_rank if previous else None}))
+        state_updates.append(_state_update(spec, key, present, rank, min(streak, limit + 1)))
 
     for key, member in sorted(current.items()):
         previous = states.get(key)
@@ -773,14 +891,7 @@ def _compute_attachment_transitions(
             continue
 
         if spec.trigger in ("entry", "exit"):
-            present = bool(member.passed)
-            absent_streak = 0 if present else ((previous.consecutive_absent if previous else 0) + 1)
-            threshold = spec.exit_after or 1
-            if present and not was_present:
-                raw_events.append((key, {"action": "entry", "rank": member.rank, "prev_rank": prev_rank}))
-            if was_present and not present and absent_streak >= threshold:
-                raw_events.append((key, {"action": "exit", "rank": member.rank, "prev_rank": prev_rank}))
-            state_updates.append(_state_update(spec, key, present, member.rank, absent_streak))
+            track_presence(key, previous, bool(member.passed), member.rank)
             continue
 
         if spec.trigger == "rank_delta":
@@ -812,13 +923,7 @@ def _compute_attachment_transitions(
                 state_updates.append(_state_update(spec, key, False, None, 0))
             continue
         if spec.trigger in ("entry", "exit"):
-            # streak advances once per complete run; the exit fires at
-            # the exact crossing (streak == threshold), never repeats
-            streak = (previous.consecutive_absent or 0) + 1
-            threshold = spec.exit_after or 1
-            if streak == threshold:
-                raw_events.append((key, {"action": "exit", "rank": None, "prev_rank": previous.last_rank}))
-            state_updates.append(_state_update(spec, key, False, None, streak))
+            track_presence(key, previous, False, None)
 
     if baseline and not spec.initial_match:
         # first complete run: initialize state, notify nothing
@@ -828,6 +933,9 @@ def _compute_attachment_transitions(
         ]
         raw_events = []
 
+    channel_ids: Dict[str, str] = {}
+    if raw_events and plan.channel_resolver is not None:
+        channel_ids = plan.channel_resolver(plan.owner_id, list(spec.channels)) or {}
     events: List[AttachmentEvent] = []
     suppressed = 0
     for key, payload in raw_events:
@@ -836,11 +944,6 @@ def _compute_attachment_transitions(
             continue
         member = current.get(key)
         member_values = dict(member.values) if member is not None else {}
-        channel_ids = (
-            plan.channel_resolver(plan.owner_id, list(spec.channels)) or {}
-            if plan.channel_resolver is not None
-            else {}
-        )
         events.append(
             AttachmentEvent(
                 attachment_id=spec.id,

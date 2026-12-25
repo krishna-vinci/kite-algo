@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -416,3 +417,37 @@ def test_concurrent_workflow_creation_is_idempotent_by_idempotency_key(session_f
 
     workflow_ids = {str(r[0].id if isinstance(r, tuple) else r.id) for r in results}
     assert len(workflow_ids) == 1
+
+
+def test_trigger_feed_list_activity_and_watch_again(session_factory):
+    """``signal_events.workflow_id`` is uuid here but text in SQLite."""
+    from backend.api.routers.alerts_operator import _activity_for_workflows
+    from backend.api.services.alert_triggers import list_triggers
+
+    repo = SqlAlchemyWorkflowRepository(session_factory)
+    document = _ltp_doc(name="pg-feed")
+    document = replace(document, alerts=(replace(document.alerts[0], channels=()),))
+    revision = _activate(repo, document, session_factory)
+    service = EvaluationService(repo, session_factory, owner_id="w1")
+
+    def _tick(price, second):
+        return [
+            service.handle_observation(
+                sub, Observation(ts=T0 + timedelta(seconds=second), epoch_id="e", ltp=price)
+            )
+            for sub in _subs_for(repo, revision)
+        ]
+
+    _tick(99.0, 0)
+    assert _tick(101.0, 1)[0].emitted
+    with session_factory() as session:
+        owner = repo.get_workflow(revision.workflow_id).owner_id
+        feed = list_triggers(session, owner, limit=10)
+        entries = [t for t in feed["triggers"] if t["workflow_id"] == str(revision.workflow_id)]
+        assert entries[0]["reasons"] == ["Price crossed above 100: it was 99, then 101"]
+        activity = _activity_for_workflows(session, [str(revision.workflow_id)])
+        assert activity[str(revision.workflow_id)]["last_fired_at"]
+        assert repo.watch_again(revision.workflow_id, db=session) == 1
+        session.commit()
+    _tick(99.0, 2)
+    assert _tick(102.0, 3)[0].emitted

@@ -4,8 +4,6 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertCircleIcon,
-  NetworkIcon,
-  PencilIcon,
   PlayIcon,
   RotateCcwIcon,
 } from "lucide-react";
@@ -15,17 +13,14 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { RepeatIcon, TrashIcon } from "lucide-react";
-import { SectionLabel } from "@/components/operator/section-label";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
-import { OPERATOR_LABELS, sessionLabel } from "@/features/alerts/lib/authoring";
+import { OPERATOR_LABELS } from "@/features/alerts/lib/authoring";
 import { StatusBadge } from "@/components/operator/status-badge";
 import { ReadableDefinition } from "@/features/alerts/components/readable-definition";
 import {
   WorkflowDeliveriesPanel,
   WorkflowEventsPanel,
 } from "@/features/alerts/components/workflow-activity-panels";
-import { FreshnessBadge, KindBadge, LifecycleBadge } from "@/features/alerts/components/workflow-badges";
 import { deriveLifecycle } from "@/features/alerts/lib/status";
 import {
   AlertsMarketStreamProvider,
@@ -40,6 +35,7 @@ import { describeAlertState } from "@/features/alerts/lib/alert-state";
 import { frequencyOf } from "@/features/alerts/lib/plain-language";
 import { describeTarget, formatAge, formatPrice } from "@/features/alerts/lib/plain-language";
 import { WorkflowHealthPanel } from "@/features/alerts/components/workflow-health-panel";
+import { TriggeredList } from "@/features/alerts/components/triggered-list";
 import { OperatorIssueList } from "@/features/alerts/components/operator-issue-list";
 import {
   useAlertsLifecycle,
@@ -81,7 +77,7 @@ function RevisionPicker({
           Activate latest
         </Button>
         {activate.error ? (
-          <span className="text-xs text-rose-300">
+          <span className="text-xs text-destructive">
             {alertsErrorMessage(activate.error, "Activation failed")}
           </span>
         ) : null}
@@ -212,7 +208,7 @@ export function WorkflowDetailPage({
 }: Readonly<{ workflowId: string; scope: string | null }>) {
   const router = useRouter();
   const workflowQuery = useAlertsWorkflow(workflowId, scope);
-  const { pause, resume, archive, setFrequency, remove } = useAlertsLifecycle(workflowId, scope);
+  const { pause, resume, watchAgain, activate, archive, setFrequency, remove } = useAlertsLifecycle(workflowId, scope);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<"none" | "frequency" | "delete">("none");
   const [deletedName, setDeletedName] = useState<string | null>(null);
@@ -266,92 +262,41 @@ export function WorkflowDetailPage({
         />
 
         <div className="mt-2 flex flex-wrap items-start justify-between gap-4">
-          <div className="flex flex-col gap-2">
-            <SectionLabel eyebrow="Alert" />
-            <div className="flex flex-wrap items-center gap-2">
-              <KindBadge kind={workflow.kind} />
-              <LifecycleBadge workflow={workflow} />
-              <FreshnessBadge freshness={workflow.freshness} />
-            </div>
-            <p className="text-sm text-muted-foreground">
-              {workflow.instrument_summary ?? "no coverage"} · {sessionLabel(workflow.session ?? "")} ·{" "}
-              {workflow.subscription_count} subscription(s)
+          <div className="flex min-w-0 flex-col gap-2">
+            <h1 className="text-xl font-semibold tracking-tight wrap-anywhere">{workflow.name}</h1>
+            <p className="text-sm wrap-anywhere">
+              {workflow.instrument_summary ? `${workflow.instrument_summary}: ` : ""}
+              {workflow.rule_text ?? "Open the technical details to see the rule."}
             </p>
-            <AlertLiveHeader workflow={workflow} lifecycle={lifecycle} />
-            {/* The identifier is an implementation detail: useful when quoting a
-                specific definition, never the headline. */}
-            <details className="text-xs text-muted-foreground">
-              <summary className="cursor-pointer">Technical details</summary>
-              <p className="mt-1 font-mono text-xs">{workflow.workflow_id}</p>
-            </details>
+            {workflow.kind === "screener" ? null : <AlertLiveHeader workflow={workflow} lifecycle={lifecycle} />}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* The edit and canvas pages are otherwise unreachable: nothing
-                else links to them for alerts. */}
-            {!archived ? (
-              <>
-                <Button asChild variant="outline" size="sm">
-                  <Link href={editHref}>
-                    <PencilIcon className="size-4" aria-hidden />
-                    Edit
-                  </Link>
-                </Button>
-                <Button asChild variant="outline" size="sm">
-                  <Link href={`/alerts/${workflowId}/canvas`}>
-                    <NetworkIcon className="size-4" aria-hidden />
-                    Canvas
-                  </Link>
-                </Button>
-              </>
-            ) : null}
-
-            {archived ? (
-              // Archiving clears the active revision, so Resume would 409.
-              // The only lifecycle action left is to activate a revision again.
-              <span className="text-xs text-muted-foreground">
-                Archived. Turn on a version to bring it back.
-              </span>
-            ) : isActive ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={pause.isPending}
-                onClick={() => run(pause as never)}
-              >
+            {isActive ? (
+              <Button variant="outline" size="sm" disabled={pause.isPending} onClick={() => run(pause as never)}>
                 Pause
               </Button>
-            ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={resume.isPending}
-                onClick={() => run(resume as never)}
-              >
-                Resume
+            ) : lifecycle === "paused" ? (
+              <Button size="sm" disabled={resume.isPending} onClick={() => run(resume as never)}>Resume</Button>
+            ) : lifecycle === "triggered" ? (
+              <Button size="sm" disabled={watchAgain.isPending} onClick={() => run(watchAgain as never)}>
+                Watch again
               </Button>
-            )}
-
-            <Button variant="outline" size="sm" onClick={() => setDialog("frequency")}>
-              <RepeatIcon className="size-4" aria-hidden />
-              Repeat
-            </Button>
-
+            ) : lifecycle === "draft" || archived ? (
+              <Button size="sm" disabled={activate.isPending} onClick={() => run(activate as never)}>Switch on</Button>
+            ) : null}
             {!archived ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={archive.isPending}
-                onClick={() => run(archive as never)}
-              >
+              <Button asChild variant="outline" size="sm"><Link href={editHref}>Edit</Link></Button>
+            ) : null}
+            {workflow.kind === "screener" ? null : (
+              <Button variant="outline" size="sm" onClick={() => setDialog("frequency")}>How often</Button>
+            )}
+            {!archived ? (
+              <Button variant="ghost" size="sm" disabled={archive.isPending} onClick={() => run(archive as never)}>
                 Archive
               </Button>
             ) : null}
-
-            <Button variant="outline" size="sm" onClick={() => setDialog("delete")}>
-              <TrashIcon className="size-4" aria-hidden />
-              Delete
-            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setDialog("delete")}>Delete</Button>
           </div>
         </div>
       </div>
@@ -366,63 +311,73 @@ export function WorkflowDetailPage({
         </Alert>
       ) : null}
 
-      <RevisionPicker workflowId={workflowId} scope={scope} activeRevision={activeRevision} />
+      <section aria-labelledby="fired-title" className="flex flex-col gap-3">
+        <h2 id="fired-title" className="text-base font-semibold">When it fired</h2>
+        <TriggeredList scope={scope} scopeQuery="" workflows={[workflow]} workflowId={workflowId} />
+      </section>
 
-      <Tabs defaultValue="definition">
-        <TabsList variant="line">
-          <TabsTrigger value="definition">Definition</TabsTrigger>
-          <TabsTrigger value="yaml">YAML</TabsTrigger>
-          <TabsTrigger value="health">Health</TabsTrigger>
-          <TabsTrigger value="events">Events</TabsTrigger>
-          <TabsTrigger value="deliveries">Deliveries</TabsTrigger>
-        </TabsList>
+      <details className="border-t pt-4">
+        <summary className="cursor-pointer text-sm font-medium">Technical details</summary>
+        <div className="mt-4 flex flex-col gap-6">
+          <p className="font-mono text-xs text-muted-foreground">{workflow.workflow_id}</p>
+          <RevisionPicker workflowId={workflowId} scope={scope} activeRevision={activeRevision} />
 
-        <TabsContent value="definition" className="pt-4">
-          <ReadableDefinition document={workflow.document} />
-        </TabsContent>
+          <Tabs defaultValue="definition">
+            <TabsList variant="line">
+              <TabsTrigger value="definition">Definition</TabsTrigger>
+              <TabsTrigger value="yaml">YAML</TabsTrigger>
+              <TabsTrigger value="health">Health</TabsTrigger>
+              <TabsTrigger value="events">Events</TabsTrigger>
+              <TabsTrigger value="deliveries">Deliveries</TabsTrigger>
+            </TabsList>
 
-        <TabsContent value="yaml" className="pt-4">
-          {workflow.yaml ? (
-            <div className="flex flex-col gap-2">
-              <p className="text-xs text-muted-foreground">
-                This YAML reads back to the same alert{" "}
-                <span className="font-mono">
-                  {(workflow.revision_in_force?.canonical_hash ?? "").slice(0, 16)}
-                </span>
-                . The form editor, the canvas and this text are views of one definition.
-              </p>
-              <pre className="max-h-[36rem] overflow-auto rounded-lg border border-border/60 bg-background/60 p-4 text-xs">
-                {workflow.yaml}
-              </pre>
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              {workflow.yaml_error
-                ? `The stored definition could not be rendered as YAML: ${workflow.yaml_error}`
-                : "No YAML available for this revision."}
-            </p>
-          )}
-        </TabsContent>
+            <TabsContent value="definition" className="pt-4">
+              <ReadableDefinition document={workflow.document} />
+            </TabsContent>
 
-        <TabsContent value="health" className="pt-4">
-          <WorkflowHealthPanel workflowId={workflowId} scope={scope} />
-        </TabsContent>
+            <TabsContent value="yaml" className="pt-4">
+              {workflow.yaml ? (
+                <div className="flex flex-col gap-2">
+                  <p className="text-xs text-muted-foreground">
+                    This YAML reads back to the same alert{" "}
+                    <span className="font-mono">
+                      {(workflow.revision_in_force?.canonical_hash ?? "").slice(0, 16)}
+                    </span>
+                    . The form editor, the canvas and this text are views of one definition.
+                  </p>
+                  <pre className="max-h-[36rem] overflow-auto rounded-lg border border-border/60 bg-background/60 p-4 text-xs">
+                    {workflow.yaml}
+                  </pre>
+                </div>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {workflow.yaml_error
+                    ? `The stored definition could not be rendered as YAML: ${workflow.yaml_error}`
+                    : "No YAML available for this revision."}
+                </p>
+              )}
+            </TabsContent>
 
-        <TabsContent value="events" className="pt-4">
-          <WorkflowEventsPanel workflowId={workflowId} scope={scope} />
-        </TabsContent>
+            <TabsContent value="health" className="pt-4">
+              <WorkflowHealthPanel workflowId={workflowId} scope={scope} />
+            </TabsContent>
 
-        <TabsContent value="deliveries" className="pt-4">
-          <WorkflowDeliveriesPanel workflowId={workflowId} scope={scope} />
-        </TabsContent>
-      </Tabs>
+            <TabsContent value="events" className="pt-4">
+              <WorkflowEventsPanel workflowId={workflowId} scope={scope} />
+            </TabsContent>
+
+            <TabsContent value="deliveries" className="pt-4">
+              <WorkflowDeliveriesPanel workflowId={workflowId} scope={scope} />
+            </TabsContent>
+          </Tabs>
+        </div>
+      </details>
 
       {dialog === "frequency" ? (
         <ChangeFrequencyDialog
           name={workflow.name}
           current={frequencyOf({
             trigger: (workflow.alerts ?? [])[0]?.trigger ?? "once",
-            reminder_interval_s: (workflow.alerts ?? [])[0]?.reminder_interval_s ?? null,
           })}
           currentReminderSeconds={(workflow.alerts ?? [])[0]?.reminder_interval_s ?? 900}
           pending={setFrequency.isPending}

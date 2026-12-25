@@ -1,6 +1,7 @@
 "use client";
 
 import { X } from "lucide-react";
+import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
 
 import type { ChartLine } from "@/features/market/components/candle-chart";
@@ -28,6 +29,7 @@ import { DEFAULT_WINDOWS, dailySigma, levelsFor } from "@/features/market/lib/si
 import { sessionState } from "@/features/market/lib/market-hours";
 import type { ChartRange, IndexKey } from "@/features/market/types";
 import { Skeleton } from "@/components/ui/skeleton";
+import { alertSeedHref } from "@/features/alerts/lib/authoring";
 import { AskButton } from "@/features/assistant/components/ask-button";
 
 type ChartPanelProps = Readonly<{
@@ -195,6 +197,13 @@ export function ChartPanel({
       actions={
         <>
           <AskButton scope={focusSymbol ?? index} />
+          <Link
+            href={alertSeedHref({ instrument: focusSymbol ? stockKey(focusSymbol) : indexKey(option.name) })}
+            aria-label={`New alert for ${title}`}
+            className="inline-flex h-7 items-center rounded-md border px-2 text-[13px] text-muted-foreground hover:bg-secondary hover:text-foreground"
+          >
+            Alert
+          </Link>
           {focusSymbol ? (
             <button
               type="button"

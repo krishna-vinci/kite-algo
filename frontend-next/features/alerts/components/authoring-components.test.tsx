@@ -80,7 +80,7 @@ describe("UniverseTargetingEditor", () => {
 
   it("derives index options from capabilities, never a hard-coded copy", () => {
     const options = universeNameOptions("index", ["TestIndexOnly"], []);
-    expect(options).toEqual([{ name: "TestIndexOnly", hint: "index" }]);
+    expect(options).toEqual([{ name: "TestIndexOnly", hint: "" }]);
     expect(options.map((option) => option.name)).not.toContain("Nifty50");
   });
 
@@ -90,10 +90,10 @@ describe("UniverseTargetingEditor", () => {
       { name: "never-resolved", kind: "index", latest_revision: null },
     ]);
     expect(options).toEqual([
-      { name: "saved-top100", hint: "explicit · r3" },
-      // "never resolved" is not the same as "resolved to nothing" — an operator
+      { name: "saved-top100", hint: "" },
+      // "not loaded" is not the same as "resolved to nothing" — an operator
       // reading a silent alert needs to tell them apart.
-      { name: "never-resolved", hint: "index · never resolved" },
+      { name: "never-resolved", hint: "no stocks loaded yet" },
     ]);
   });
 
@@ -108,8 +108,7 @@ describe("UniverseTargetingEditor", () => {
     renderWithQuery(
       <UniverseTargetingEditor scope="owner-1" value={EMPTY_UNIVERSE} onChange={vi.fn()} />,
     );
-    expect(screen.getByText(/at least one reference/i)).toBeInTheDocument();
-    expect(screen.getByText(/needs a name/i)).toBeInTheDocument();
+    expect(screen.getByText("Choose a stock list.")).toBeInTheDocument();
   });
 
   it("falls back to a free-text input while index lists are unavailable", () => {
@@ -125,14 +124,14 @@ describe("UniverseTargetingEditor", () => {
     );
     // An empty option list must not render an empty dropdown that silently
     // discards the reference.
-    expect(screen.getByLabelText("Name")).toHaveProperty("tagName", "INPUT");
+    expect(screen.getByLabelText("List")).toHaveProperty("tagName", "INPUT");
   });
 
   it("cannot remove the last union reference", () => {
     renderWithQuery(
       <UniverseTargetingEditor scope="owner-1" value={EMPTY_UNIVERSE} onChange={vi.fn()} />,
     );
-    expect(screen.getByLabelText("Remove reference 1")).toBeDisabled();
+    expect(screen.getByLabelText("Remove list 1")).toBeDisabled();
   });
 });
 

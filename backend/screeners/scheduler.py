@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from backend.workflows.repository import Workflow, WorkflowRevision
 from backend.workflows.screener_repository import (
@@ -79,6 +79,7 @@ class ScreenerScheduler:
         universe_service=None,
         fundamentals_loader=None,
         session_gate: Optional[Callable[[datetime], Tuple[bool, str]]] = None,
+        session_hours=None,
         owner_id: str = "screener-scheduler",
         channel_resolver: Optional[Callable[[str, Sequence[str]], Dict[str, str]]] = None,
         poll_interval_s: float = 30.0,
@@ -97,6 +98,7 @@ class ScreenerScheduler:
         self.universe_service = universe_service
         self.fundamentals_loader = fundamentals_loader
         self.session_gate = session_gate
+        self.session_hours = session_hours
         self.owner_id = owner_id
         self._channel_resolver = channel_resolver
         self.poll_interval_s = max(5.0, float(poll_interval_s))
@@ -155,6 +157,11 @@ class ScreenerScheduler:
         """One scheduler pass; returns the number of runs executed."""
         timestamp = now or _utcnow()
         executed = 0
+        try:
+            self._recover_stale_manual_runs(timestamp)
+        except Exception:
+            self.health["last_error"] = "stale_run_recovery_failed"
+            logger.exception("stale manual screener run recovery failed")
         for workflow, revision in self._active_screener_revisions():
             try:
                 if self._execute_workflow(workflow, revision, timestamp):
@@ -168,6 +175,58 @@ class ScreenerScheduler:
         return executed
 
     # ------------------------------------------------------------------
+    def _recover_stale_manual_runs(self, now: datetime) -> int:
+        """Fail manual runs whose lease expired (the process running them died).
+
+        Nothing re-claims a manual occurrence, so without this it stays
+        ``running`` forever. Scheduled runs are left to lease takeover.
+        """
+        session = self._sessions()
+        try:
+            result = session.execute(
+                update(ScreenerRun)
+                .where(
+                    ScreenerRun.triggered_by == "manual",
+                    ScreenerRun.status == "running",
+                    ScreenerRun.lease_expires_at <= now,
+                )
+                .values(
+                    status="failed",
+                    failure_reason="lease_expired",
+                    completed_at=now,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            recovered = int(result.rowcount or 0)
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+        if recovered:
+            logger.warning("marked %d stale manual screener run(s) as failed", recovered)
+        return recovered
+
+    def _still_active(self, workflow_id: str, revision_id: str) -> bool:
+        """Re-check just before claiming: earlier runs in this pass can be slow
+        enough for the operator to pause, replace or archive in between."""
+        session = self._sessions()
+        try:
+            return session.execute(
+                select(WorkflowRevision.id)
+                .join(Workflow, WorkflowRevision.workflow_id == Workflow.id)
+                .where(
+                    Workflow.id == workflow_id,
+                    Workflow.archived_at.is_(None),
+                    WorkflowRevision.id == revision_id,
+                    WorkflowRevision.status == "active",
+                )
+            ).first() is not None
+        finally:
+            session.close()
+
     def _active_screener_revisions(self) -> List[Tuple[Workflow, WorkflowRevision]]:
         session = self._sessions()
         try:
@@ -208,8 +267,8 @@ class ScreenerScheduler:
         screener = document.screener
         if screener is None:
             return False
-        bucket = self._latest_bucket(screener.schedule, now)
-        if bucket is None:
+        bucket = self._latest_bucket(screener.schedule, now, revision.activated_at)
+        if bucket is None or not self._still_active(workflow.id, revision.id):
             return False
         occurrence_key = f"{workflow.id}:{int(bucket.timestamp())}"
         run = self.run_repo.claim_run(
@@ -229,14 +288,14 @@ class ScreenerScheduler:
         self._run_pipeline(workflow, revision, document, run, now)
         return True
 
-    def _latest_bucket(self, schedule, now: datetime) -> Optional[datetime]:
+    def _latest_bucket(self, schedule, now: datetime, activated_at=None) -> Optional[datetime]:
         from backend.screeners.runner import compute_screener_bucket
 
         every_s = parse_duration_seconds(schedule.every)
-        gate = None
-        if self.session_gate is not None:
-            gate = lambda at: self.session_gate(at)  # noqa: E731
-        return compute_screener_bucket(every_s, schedule.at, now, session_gate=gate)
+        return compute_screener_bucket(
+            every_s, schedule.at, now, session_gate=self.session_gate,
+            session_hours=self.session_hours, activated_at=activated_at,
+        )
 
     # ------------------------------------------------------------------
     def execute_manual(

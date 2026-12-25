@@ -1191,6 +1191,14 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
 
 ## 8. Other features
 
+**25 December local candidate, not deployed.** [Approved engineering plan](plans/2026-12-25-screeners-alerts-ai-master-plan.md#approval).
+
+- The current screener uses daily bars even when scheduled more frequently. It compares both sides at consecutive observations. Fixed levels count on touch. Percentage candle changes use the previous completed bar. The NSE equity scan consumes only contiguous verified closed sessions. Schedules respect verified hours and skip prior dates. The scanner omits unknown matches and cannot send attachments for a partial run.
+- A paused screener revision cannot publish a scheduled run. Explicit manual runs and existing queued messages remain possible. Triggered and expired alerts are distinct from active ones. Deliveries group changes per attachment, run and channel. Reviews of invalid saved rules and historical subscriptions are pending.
+- **Alerts pages, local candidate (not deployed).** `/alerts` has two tabs. Watching lists every running and paused rule with its condition in words, last check, live price and distance to a fixed price level, with Pause, Resume or Watch again on the row. A select finds drafts, finished, expired and archived rules. Triggered is a feed from `GET /api/alerts/triggers` (`backend/api/services/alert_triggers.py`). `backend/alerts/explain.py` turns the stored evidence into a reason such as "Price crossed above 100: it was 99.40, then 100.20". Changes from one screener run stay together, and each entry shows its delivery outcome.
+- One form (`unified-alert-editor.tsx`) creates and edits alerts from the page, a holding, the index chart or a chat draft. A draft link may omit the side; the form then asks for it and stays disabled. Telegram and ntfy are opt-in. An in-app-only alert is allowed. Editing a paused alert keeps it paused (`activate?keep_state=true`). `POST /api/alerts/workflows/{id}/watch-again` restarts a finished one-time alert without firing on the price it is already past. The "Keep reminding" choice now saves the `reminder` trigger; before, it was saved as a plain crossing and never repeated.
+- Not built: option, future, BSE, day-change, position and combined-premium alerts, the shared engine process, full screener rules and live NIFTY 500 candles. The chat parser drafts one price or RSI level; the form's link format also accepts EMA, SMA and percentage moves.
+
 - **Alerts and workflows: EXISTS** (`backend/workflows`).
   - They run inside finance-app by default (`ALERTS_EMBEDDED=true`) and share its SQLAlchemy engine and tick bus.
     The standalone worker remains available through the `alerts-standalone` Compose profile. Both modes contend
@@ -1372,7 +1380,7 @@ The [orchestrator](../backend/assistant/orchestrator.py) can answer a public que
 
 **Scheduled research.** `backend/assistant/recipes.py:20–181,234–312` bounds reports, rankings and divergence alerts. `workflow_routes.py:33–101` uses the existing signed-in watch owner and same-origin check. `workflows.py:28–147,233–418` stores previews, claims due work and fences each result by version and lease. `backend/app/bootstrap.py:1026–1049` runs observation and schedule loops only with both assistant and watches enabled. The chart panel and Alerts share `frontend-next/features/assistant/components/{report,workflows}.tsx`. Current limitations include dated coverage, corporate actions, feed access and market-session verification.
 
-**Menu:** Market, Strategies, Portfolio, Alerts, optional AI, Options, Journal, Safety, Settings. Phones show the first four in a
+**Menu:** Market, Strategies, Portfolio, Screeners, Alerts, optional AI, Options, Journal, Safety, Settings. Phones show the first four in a
 bottom bar and the rest under More (`lib/navigation.ts`, `components/left-rail.tsx`). Orange means real money and
 nothing else. The header links account permission, kill-switch progress and entry checks to Safety (`components/top-bar.tsx`). The [bottom bar](../frontend-next/features/deck/lib/deck-model.ts) separates broker day P&L from strategy results. Only complete daily position marks from a current portfolio can stand in for a missing account figure. Product rules are in `documents/PRODUCT.md`.
 
@@ -1386,7 +1394,7 @@ nothing else. The header links account permission, kill-switch progress and entr
 | `/strategies/[id]/jobs/[jobId]` | One run: log, stop, clear a held run |
 | `/strategies/approvals` | The request reference expands to the full ID. Approval names the money mode. When available, margin shows the time of the check and the observed shortfall. |
 | `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part. Position P&L is labelled separately from the broker day figure. Saved snapshots show the date and IST time when known. |
-| `/alerts`, `/alerts/*` | Alerts, screeners, share lists, delivery and health. A selected screener run shows its creation time when known. Live price refers to the quote. |
+| `/alerts`, `/alerts/*` | Watching and Triggered tabs, one alert form, each rule's own page and history, screeners, share lists, delivery and health. A selected screener run shows its creation time when known. Live price refers to the quote. |
 | `/options` | Chain, payoff, exits and governed setup launch from the builder (§6). A completed price tap reveals B and S. Selecting a side edits the draft. |
 | `/journal/*` | Daily, week, month, trades and analytics. Day groups separate closed results from open marks and label the charge basis. Unreconciled trades say Position unverified and stay outside these subtotals. Strategy comparison places the net result beside the name. |
 | `/safety` | Failed checks show whether they block entries. Entry readiness and active close or kill-switch operations are reported separately. The account-wide preview shows eligible positions, orders and exclusions. Unknown order results have a separate panel. |

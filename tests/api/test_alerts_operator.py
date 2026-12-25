@@ -1102,6 +1102,319 @@ def test_paused_workflow_reports_its_effective_lifecycle(session_factory, monkey
     assert archived["lifecycle_state"] == "archived"
 
 
+SCREENER_DOCUMENT = {
+    "version": 1,
+    "name": "operator-screener",
+    "session": "nse_equity",
+    "universe": {"union": [{"universe": "u"}]},
+    "stages": [
+        {
+            "id": "scan", "type": "filter", "clock": "candle_close", "timeframe": "1d",
+            "conditions": {"all": [
+                {"left": {"field": "close"}, "op": "gt", "right": {"value": 1}}
+            ]},
+        }
+    ],
+    "alerts": [],
+    "screener": {
+        "schedule": {"every": "1d", "at": "session_close"},
+        "rank": {"by": {"field": "change_pct"}, "direction": "desc"},
+        "attachments": [],
+    },
+}
+
+
+def _lifecycles(client, workflow_id):
+    """(list, detail) lifecycle: the two views must never disagree."""
+    rows = client.get(
+        f"{BASE}/workflows", params={"include_archived": "true"}
+    ).json()["workflows"]
+    listed = next(row for row in rows if row["workflow_id"] == workflow_id)
+    detail = client.get(f"{BASE}/workflows/{workflow_id}").json()
+    return listed["lifecycle_state"], detail["lifecycle_state"]
+
+
+def _revision_statuses(session_factory, workflow_id):
+    with session_factory() as session:
+        return dict(
+            session.execute(
+                select(WorkflowRevision.revision, WorkflowRevision.status).where(
+                    WorkflowRevision.workflow_id == workflow_id
+                )
+            ).all()
+        )
+
+
+def _subscription_states(session_factory, workflow_id):
+    from backend.workflows.repository import AlertSubscription
+
+    with session_factory() as session:
+        return dict(
+            session.execute(
+                select(WorkflowRevision.revision, AlertSubscription.state)
+                .join(AlertSubscription, AlertSubscription.revision_id == WorkflowRevision.id)
+                .where(WorkflowRevision.workflow_id == workflow_id)
+            ).all()
+        )
+
+
+def _set_subscription(session_factory, workflow_id, **values):
+    from backend.workflows.repository import AlertSubscription
+
+    with session_factory() as session:
+        row = session.execute(
+            select(AlertSubscription)
+            .join(WorkflowRevision, AlertSubscription.revision_id == WorkflowRevision.id)
+            .where(WorkflowRevision.workflow_id == workflow_id)
+        ).scalar_one()
+        for name, value in values.items():
+            setattr(row, name, value)
+        session.commit()
+
+
+def test_screener_pause_is_durable_and_resumable(session_factory, monkeypatch):
+    """A screener has no subscriptions, so pausing those paused nothing."""
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id = client.post(
+        f"{BASE}/workflows", json={"document": SCREENER_DOCUMENT}
+    ).json()["workflow_id"]
+    url = f"{BASE}/workflows/{workflow_id}"
+    client.post(f"{url}/activate")
+    repository = SqlAlchemyWorkflowRepository(session_factory)
+
+    paused = client.post(f"{url}/pause")
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["revision_status"] == "paused"
+    assert _lifecycles(client, workflow_id) == ("paused", "paused")
+    assert repository.get_active_revision(workflow_id) is None
+    assert client.post(f"{url}/pause").status_code == 200, "pausing twice is harmless"
+
+    assert client.post(f"{url}/resume").json()["revision_status"] == "active"
+    assert _lifecycles(client, workflow_id) == ("active", "active")
+    assert repository.get_active_revision(workflow_id) is not None
+
+
+def test_activation_and_archive_from_a_paused_screener(session_factory, monkeypatch):
+    """A paused revision is replaced or archived like an active one."""
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id = client.post(
+        f"{BASE}/workflows", json={"document": SCREENER_DOCUMENT}
+    ).json()["workflow_id"]
+    url = f"{BASE}/workflows/{workflow_id}"
+    client.post(f"{url}/activate")
+    client.post(f"{url}/pause")
+    client.patch(
+        url,
+        json={"document": {**SCREENER_DOCUMENT, "name": "v2"}, "expected_revision": 1},
+    )
+    # A newer draft does not hide the paused revision.
+    assert _lifecycles(client, workflow_id) == ("paused", "paused")
+
+    assert client.post(f"{url}/activate").status_code == 200
+    assert _revision_statuses(session_factory, workflow_id) == {1: "archived", 2: "active"}
+
+    client.post(f"{url}/pause")
+    assert client.post(f"{url}/activate").status_code == 200, "activating resumes"
+    assert _revision_statuses(session_factory, workflow_id) == {1: "archived", 2: "active"}
+
+    client.post(f"{url}/pause")
+    client.post(f"{url}/archive")
+    assert _lifecycles(client, workflow_id) == ("archived", "archived")
+    assert client.post(f"{url}/resume").status_code == 409
+    assert client.post(f"{url}/activate").status_code == 200
+    assert _lifecycles(client, workflow_id) == ("active", "active")
+
+
+def test_a_fired_one_time_alert_is_triggered_and_stays_that_way(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    document = {**DOCUMENT, "alerts": [{"id": "a1", "source": "px", "trigger": "once"}]}
+    workflow_id = client.post(
+        f"{BASE}/workflows", json={"document": document}
+    ).json()["workflow_id"]
+    url = f"{BASE}/workflows/{workflow_id}"
+    client.post(f"{url}/activate")
+    _set_subscription(session_factory, workflow_id, state="completed")
+    assert _lifecycles(client, workflow_id) == ("triggered", "triggered")
+
+    for action in ("pause", "resume"):
+        assert client.post(f"{url}/{action}").status_code == 409
+    client.post(f"{url}/archive")
+    client.post(f"{url}/activate")
+    assert _subscription_states(session_factory, workflow_id) == {1: "completed"}
+    assert _lifecycles(client, workflow_id) == ("triggered", "triggered")
+
+
+def test_replaced_and_archived_subscriptions_stop_and_rearm(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id = client.post(
+        f"{BASE}/workflows", json={"document": DOCUMENT}
+    ).json()["workflow_id"]
+    url = f"{BASE}/workflows/{workflow_id}"
+    client.post(f"{url}/activate")
+    client.patch(
+        url, json={"document": {**DOCUMENT, "name": "v2"}, "expected_revision": 1}
+    )
+    client.post(f"{url}/activate")
+    assert _subscription_states(session_factory, workflow_id) == {1: "paused", 2: "active"}
+
+    client.post(f"{url}/activate", params={"revision": 1})  # rollback
+    assert _subscription_states(session_factory, workflow_id) == {1: "active", 2: "paused"}
+
+    client.post(f"{url}/archive")
+    assert _subscription_states(session_factory, workflow_id) == {1: "paused", 2: "paused"}
+
+
+def test_resume_does_not_readmit_a_departed_universe_member(session_factory, monkeypatch):
+    from backend.workflows.repository import _set_live_subscriptions
+
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow, revision = _seed_workflow(session_factory, OPERATOR_SCOPE, name="departed")
+    _activate(session_factory, workflow, revision)
+    _set_subscription(
+        session_factory, workflow.id, state="paused", config={"universe_departed": True}
+    )
+    with session_factory() as session:
+        assert _set_live_subscriptions(session, revision.id, "active") == 0
+        session.commit()
+    assert _subscription_states(session_factory, workflow.id) == {1: "paused"}
+    # Parked by the membership sync, not by the operator.
+    assert _lifecycles(client, workflow.id) == ("active", "active")
+
+
+UNIVERSE_DOCUMENT = {
+    **{key: value for key, value in DOCUMENT.items() if key != "instruments"},
+    "name": "operator-universe",
+    "universe": {"union": [{"universe": "u"}]},
+}
+
+
+def _activated_url(client, document):
+    workflow_id = client.post(
+        f"{BASE}/workflows", json={"document": document}
+    ).json()["workflow_id"]
+    url = f"{BASE}/workflows/{workflow_id}"
+    assert client.post(f"{url}/activate").status_code == 200
+    return workflow_id, url
+
+
+def _sync_members(session_factory, workflow_id, *members):
+    """Run the worker's membership sync; returns (result, {instrument: state})."""
+    from backend.workflows.repository import AlertSubscription
+    from backend.workflows.service import EvaluationService
+
+    with session_factory() as session:
+        revision = session.execute(
+            select(WorkflowRevision).where(
+                WorkflowRevision.workflow_id == workflow_id,
+                WorkflowRevision.status.in_(("active", "paused")),
+            )
+        ).scalar_one()
+    result = EvaluationService(
+        SqlAlchemyWorkflowRepository(session_factory), session_factory
+    ).sync_universe_members(revision, members, owner_id=OPERATOR_SCOPE)
+    with session_factory() as session:
+        states = dict(
+            session.execute(
+                select(AlertSubscription.instrument_key, AlertSubscription.state).where(
+                    AlertSubscription.revision_id == revision.id
+                )
+            ).all()
+        )
+    return result, states
+
+
+def test_membership_changes_do_not_resume_a_paused_alert(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id, url = _activated_url(client, UNIVERSE_DOCUMENT)
+    _sync_members(session_factory, workflow_id, "NSE:A", "NSE:B")
+    _result, states = _sync_members(session_factory, workflow_id, "NSE:A")
+    assert states == {"NSE:A": "active", "NSE:B": "paused"}, "B departed"
+
+    assert client.post(f"{url}/pause").status_code == 200
+    # B rejoins and C is new: both are members, neither may start evaluating.
+    result, states = _sync_members(session_factory, workflow_id, "NSE:A", "NSE:B", "NSE:C")
+    assert (result["created"], result["readmitted"]) == (1, 1)
+    assert set(states.values()) == {"paused"}
+    # Even when everyone leaves first, the pause is still known.
+    _sync_members(session_factory, workflow_id)
+    _result, states = _sync_members(session_factory, workflow_id, "NSE:D")
+    assert set(states.values()) == {"paused"}
+    assert _lifecycles(client, workflow_id) == ("paused", "paused")
+
+    client.post(f"{url}/resume")
+    repo = SqlAlchemyWorkflowRepository(session_factory)
+    assert [sub.instrument_key for sub in repo.list_active_subscriptions()] == ["NSE:D"]
+    _result, states = _sync_members(session_factory, workflow_id, "NSE:B", "NSE:D")
+    assert states == {
+        "NSE:A": "paused", "NSE:B": "active", "NSE:C": "paused", "NSE:D": "active"
+    }
+    assert _lifecycles(client, workflow_id) == ("active", "active")
+
+
+def test_each_universe_rule_gets_each_member_once(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    rules = [dict(DOCUMENT["alerts"][0], id=name) for name in ("a1", "a2")]
+    workflow_id, _ = _activated_url(client, dict(UNIVERSE_DOCUMENT, alerts=rules))
+    result, _ = _sync_members(session_factory, workflow_id, "NSE:A", "NSE:B")
+    assert result["created"] == 4
+    result, _ = _sync_members(session_factory, workflow_id, "NSE:A", "NSE:B")
+    assert result["created"] == 0
+
+
+def test_pausing_before_any_member_exists_is_kept(session_factory, monkeypatch):
+    """No subscription can carry the pause yet, so the revision does."""
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id, url = _activated_url(client, UNIVERSE_DOCUMENT)
+    assert client.post(f"{url}/pause").status_code == 200
+    assert _lifecycles(client, workflow_id) == ("paused", "paused")
+
+    # A frequency edit replaces the revision without losing the pause.
+    edited = client.post(f"{url}/notification-frequency", json={"frequency": "once"})
+    assert edited.status_code == 200, edited.text
+    assert _revision_statuses(session_factory, workflow_id) == {1: "archived", 2: "paused"}
+
+    _result, states = _sync_members(session_factory, workflow_id, "NSE:A")
+    assert states == {"NSE:A": "paused"}
+    assert client.post(f"{url}/resume").json()["revision_status"] == "active"
+    assert _subscription_states(session_factory, workflow_id) == {2: "active"}
+    assert _lifecycles(client, workflow_id) == ("active", "active")
+
+
+def test_a_finished_member_is_not_readmitted(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id, _url = _activated_url(client, UNIVERSE_DOCUMENT)
+    _sync_members(session_factory, workflow_id, "NSE:A")
+    # Fired in flight, just as the sync marked it departed.
+    _set_subscription(
+        session_factory, workflow_id, state="completed",
+        config={"universe_member": True, "universe_departed": True},
+    )
+    result, states = _sync_members(session_factory, workflow_id, "NSE:A")
+    assert result["readmitted"] == 0
+    assert states == {"NSE:A": "completed"}
+
+
+def test_frequency_change_keeps_a_paused_alert_paused(session_factory, monkeypatch):
+    client = _app(session_factory, monkeypatch=monkeypatch)
+    workflow_id, url = _activated_url(client, DOCUMENT)
+    client.post(f"{url}/pause")
+    repository = SqlAlchemyWorkflowRepository(session_factory)
+
+    # "once" writes revision 2; "repeated" reuses revision 1.
+    for frequency, in_force in (("once", 2), ("repeated", 1)):
+        response = client.post(
+            f"{url}/notification-frequency", json={"frequency": frequency}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["revision"] == in_force
+        assert client.get(url).json()["active_revision"]["revision"] == in_force
+        assert _lifecycles(client, workflow_id) == ("paused", "paused")
+        assert repository.list_active_subscriptions() == []
+
+    client.post(f"{url}/resume")
+    assert _subscription_states(session_factory, workflow_id) == {1: "active", 2: "paused"}
+
+
 def test_draft_workflow_reports_draft_lifecycle(session_factory, monkeypatch):
     client = _app(session_factory, monkeypatch=monkeypatch)
     created = client.post(
@@ -1299,7 +1612,8 @@ def test_frequency_can_be_changed_after_creation(session_factory, monkeypatch):
 
     detail = client.get(f"{BASE}/workflows/{workflow_id}").json()
     stored_alert = detail["document"]["alerts"][0]
-    assert stored_alert["trigger"] == "on_transition"
+    # only the engine's reminder trigger repeats while the condition holds
+    assert stored_alert["trigger"] == "reminder"
     # nothing else in the definition was dropped
     assert stored_alert["channels"] == ["ops-ntfy"]
     assert detail["document"]["stages"][0]["conditions"]

@@ -46,6 +46,16 @@ describe("Portfolio page", () => {
     expect(await screen.findByText("From Kite · today, 10:45 am IST")).toBeInTheDocument();
   });
 
+  it("opens the alert form for an NSE share only", async () => {
+    const [itc] = portfolio().holdings;
+    vi.mocked(fetchPortfolio).mockResolvedValue(portfolio({ holdings: [itc, { ...itc, symbol: "OLDCO", exchange: "BSE" }] }));
+    renderWithQueryClient(<PortfolioPage />);
+    for (const link of await screen.findAllByRole("link", { name: "New alert for ITC" })) {
+      expect(link).toHaveAttribute("href", `/alerts/new?draft=${encodeURIComponent('{"instrument":"NSE:ITC"}')}`);
+    }
+    expect(screen.queryByRole("link", { name: "New alert for OLDCO" })).not.toBeInTheDocument();
+  });
+
   it("says a previous-day portfolio is saved, with its day, and does not blame Kite", async () => {
     vi.mocked(fetchPortfolio).mockResolvedValue(portfolio({ as_of: "2026-12-19T05:15:00Z", stale: true }));
     renderWithQueryClient(<PortfolioPage />);

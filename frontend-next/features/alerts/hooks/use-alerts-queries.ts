@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useMemo } from "react";
 
@@ -29,6 +29,7 @@ import {
   fetchAlertsSignalsHealth,
   fetchAlertsTokenPresets,
   fetchAlertsTokens,
+  fetchAlertsTriggers,
   fetchAlertsUniverse,
   fetchAlertsUniverseRevisions,
   fetchAlertsUniverses,
@@ -51,6 +52,7 @@ import {
   testAlertsChannel,
   triggerAlertsScreenerRun,
   upsertAlertsChannel,
+  watchAlertsWorkflowAgain,
 } from "@/features/alerts/api";
 import type { AlertsCanvasNode, AlertsScopeOption } from "@/features/alerts/types";
 
@@ -133,6 +135,18 @@ export function useAlertsWorkflows(scope: string | null, includeArchived = false
   return useQuery({
     queryKey: alertsKeys.workflows(scope, includeArchived),
     queryFn: () => fetchAlertsWorkflows({ scope, includeArchived }),
+    enabled: Boolean(scope),
+    refetchInterval: 60_000,
+  });
+}
+
+/** What fired, newest first, older entries on request. */
+export function useAlertsTriggers(scope: string | null, workflowId?: string) {
+  return useInfiniteQuery({
+    queryKey: alertsKeys.triggers(scope, workflowId),
+    queryFn: ({ pageParam }) => fetchAlertsTriggers({ scope, before: pageParam, workflowId }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_before,
     enabled: Boolean(scope),
     refetchInterval: 60_000,
   });
@@ -222,13 +236,17 @@ export function useAlertsLifecycle(workflowId: string, scope: string | null) {
       mutationFn: () => resumeAlertsWorkflow(workflowId, scope),
       onSuccess: invalidate,
     }),
+    watchAgain: useMutation({
+      mutationFn: () => watchAlertsWorkflowAgain(workflowId, scope),
+      onSuccess: invalidate,
+    }),
     archive: useMutation({
       mutationFn: () => archiveAlertsWorkflow(workflowId, scope),
       onSuccess: invalidate,
     }),
     setFrequency: useMutation({
       mutationFn: (payload: {
-        frequency: "once" | "repeated" | "reminder";
+        frequency: "once" | "daily" | "repeated" | "reminder";
         reminder_interval_s?: number | null;
       }) => setAlertsNotificationFrequency(workflowId, payload, scope),
       onSuccess: invalidate,

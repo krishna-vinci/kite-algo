@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -31,6 +32,7 @@ from backend.notifications.worker import DeliveryWorker, make_resolver
 from backend.workflows.compiler import compile_document
 from backend.workflows.models import (
     AlertSpec,
+    AttachmentSpec,
     Condition,
     InstrumentRef,
     Operand,
@@ -40,7 +42,17 @@ from backend.workflows.models import (
 from backend.workflows.repository import (
     AlertSubscription,
     Base,
+    SignalEvent,
     SqlAlchemyWorkflowRepository,
+    Workflow,
+    WorkflowRevision,
+)
+from backend.workflows.screener_repository import (
+    AttachmentPlan,
+    AttachmentTask,
+    ScreenerAttachmentState,
+    ScreenerRunMember,
+    ScreenerRunRepository,
 )
 
 NOW = datetime(2026, 9, 8, 10, 0, tzinfo=timezone.utc)
@@ -1237,3 +1249,207 @@ def test_retryable_outcomes_ignore_unknown_retry_counter(session_factory):
     assert delivery.last_error == "503"
     delay = _utc(delivery.next_attempt_at) - (NOW + timedelta(seconds=600))
     assert timedelta(seconds=5) <= delay <= timedelta(seconds=6)
+
+
+# ---------------------------------------------------------------------------
+# screener attachments: direction, grouping, withdrawn revisions
+# ---------------------------------------------------------------------------
+
+
+def _active_workflow(session_factory):
+    repo = SqlAlchemyWorkflowRepository(session_factory)
+    compiled = compile_document(_document("scr"))
+    workflow, revision = repo.create_workflow(
+        owner_id="owner-1",
+        name="scr",
+        document_dict=compiled.document.to_document_dict(),
+        canonical_hash=compiled.canonical_hash,
+    )
+    repo.activate_revision(workflow.id, revision.id)
+    return workflow, revision
+
+
+def _claim(session_factory, workflow, revision, *, at=NOW, triggered_by="schedule", owner="w"):
+    run = ScreenerRunRepository(session_factory).claim_run(
+        owner_id="owner-1", workflow_id=workflow.id, revision_id=revision.id,
+        occurrence_key=f"{workflow.id}:{int(at.timestamp())}", scheduled_for=at,
+        lease_owner=owner, lease_ttl_s=60, triggered_by=triggered_by, now=at,
+    )
+    assert run is not None
+    return run
+
+
+def _finalize(
+    session_factory, run, spec, members, *, channel_ids=("c1",), owner="w", max_events=100
+):
+    """Publish ``members`` ({instrument_key: passed}), ranked in dict order."""
+    results = tuple(
+        SimpleNamespace(
+            instrument_key=key, passed=passed, rank=index if passed else None,
+            values={"close": 100.0},
+        )
+        for index, (key, passed) in enumerate(members.items(), start=1)
+    )
+    return ScreenerRunRepository(session_factory).finalize_run(
+        run.id, owner, status="complete", as_of=run.scheduled_for,
+        coverage={}, data_freshness={},
+        members=[
+            {"instrument_key": r.instrument_key, "passed": r.passed, "rank": r.rank}
+            for r in results
+        ],
+        attachment_plan=AttachmentPlan(
+            owner_id="owner-1", workflow_id=run.workflow_id,
+            revision_id=run.workflow_revision_id, run_id=run.id,
+            scheduled_for=run.scheduled_for, screener_name="scr",
+            tasks=(AttachmentTask(attachment_id=spec.id, spec=spec, results=results),),
+            channel_resolver=lambda _owner, _names: {cid: cid for cid in channel_ids},
+            max_events=max_events,
+        ),
+        now=run.scheduled_for,
+    )
+
+
+def _rows(session_factory, model):
+    with session_factory() as session:
+        return list(session.execute(select(model)).scalars().all())
+
+
+def _entry_spec():
+    return AttachmentSpec(id="att", trigger="entry", channels=("c",), initial_match=True)
+
+
+def test_screener_run_sends_one_grouped_message_per_channel(session_factory):
+    notification_repo = SqlAlchemyNotificationRepository(session_factory)
+    adapter = _install_fake("fake-ok", FakeAdapter())
+    channel_ids = [
+        notification_repo.upsert_channel(
+            owner_id="owner-1", name=name, provider="fake-ok", destination={"chat_id": name}
+        ).id
+        for name in ("one", "two")
+    ]
+    workflow, revision = _active_workflow(session_factory)
+    run = _claim(session_factory, workflow, revision)
+    members = {f"NSE:S{i:02d}": True for i in range(1, 41)}
+
+    def finalize():
+        return _finalize(
+            session_factory, run, _entry_spec(), members,
+            channel_ids=channel_ids, max_events=35,
+        )
+
+    assert finalize() is True
+    assert finalize() is False  # replay publishes nothing more
+
+    events = _rows(session_factory, SignalEvent)
+    (group,) = [e for e in events if "members" in e.evidence]
+    assert len(events) == 36  # 35 recorded members (max_events) + the group
+    assert len(group.evidence["members"]) == 35
+    deliveries = _rows(session_factory, Delivery)
+    assert {d.channel_id for d in deliveries} == set(channel_ids)
+    assert [d.event_id for d in deliveries] == [group.id, group.id]
+
+    worker = DeliveryWorker(
+        notification_repo, resolver=make_resolver(notification_repo, lambda _id: None)
+    )
+    summary = asyncio.run(worker.run_once(now=NOW))
+
+    assert summary["delivered"] == 2
+    assert sorted(call["destination"]["chat_id"] for call in adapter.calls) == ["one", "two"]
+    call = adapter.calls[0]
+    assert call["subject"] == "[Screener] scr: 40 instruments (entry)"
+    assert "changes: 40 instruments" in call["body"]
+    assert "entered:\n- NSE:S01 rank 1 close=100.00\n" in call["body"]
+    assert "NSE:S30" in call["body"] and "NSE:S31" not in call["body"]
+    assert "... and 10 more" in call["body"]
+    assert f"event_id: {group.id}" in call["body"]
+    assert len(call["body"]) <= 3800
+
+
+@pytest.mark.parametrize("departed", [True, False])
+@pytest.mark.parametrize(
+    "spec, expected",
+    [
+        (AttachmentSpec(id="att", trigger="entry"), {("NSE:B", "entry")}),
+        (AttachmentSpec(id="att", trigger="exit"), {("NSE:A", "exit")}),
+        (
+            AttachmentSpec(id="att", trigger="top_n", top_n=5, entry_rank=5, exit_rank=7),
+            {("NSE:A", "exit"), ("NSE:B", "entry")},
+        ),
+    ],
+    ids=["entry", "exit", "top_n"],
+)
+def test_attachment_notifies_only_its_direction(session_factory, spec, expected, departed):
+    workflow, revision = _active_workflow(session_factory)
+    first = _claim(session_factory, workflow, revision)
+    assert _finalize(session_factory, first, spec, {"NSE:A": True}) is True
+    assert _rows(session_factory, SignalEvent) == []  # silent baseline
+
+    second = _claim(session_factory, workflow, revision, at=NOW + timedelta(days=1))
+    members = {"NSE:B": True} if departed else {"NSE:B": True, "NSE:A": False}
+    assert _finalize(session_factory, second, spec, members) is True
+
+    pairs = [
+        (e.evidence["instrument_key"], e.evidence["action"])
+        for e in _rows(session_factory, SignalEvent)
+        if "members" not in e.evidence
+    ]
+    assert len(pairs) == len(expected) and set(pairs) == expected
+    assert len(_rows(session_factory, Delivery)) == 1
+    # presence is tracked whichever direction notifies
+    states = {s.instrument_key: s.present for s in _rows(session_factory, ScreenerAttachmentState)}
+    assert states == {"NSE:A": False, "NSE:B": True}
+
+
+def _withdraw(session_factory, workflow, revision, how):
+    with session_factory() as session:
+        if how == "workflow_archived":
+            session.get(Workflow, workflow.id).archived_at = NOW
+        else:
+            session.get(WorkflowRevision, revision.id).status = how
+        session.commit()
+
+
+@pytest.mark.parametrize("how", ["paused", "archived", "workflow_archived"])
+def test_scheduled_run_of_withdrawn_revision_publishes_nothing(session_factory, how):
+    workflow, revision = _active_workflow(session_factory)
+    run = _claim(session_factory, workflow, revision)
+    _withdraw(session_factory, workflow, revision, how)
+    repo = ScreenerRunRepository(session_factory)
+    members = {"NSE:A": True, "NSE:B": True}
+
+    # a non-owner cannot even close the run
+    assert _finalize(session_factory, run, _entry_spec(), members, owner="stale") is False
+    assert repo.get_run(run.id).status == "running"
+
+    assert _finalize(session_factory, run, _entry_spec(), members) is False
+    closed = repo.get_run(run.id)
+    assert (closed.status, closed.failure_reason) == ("failed", "revision_not_active")
+    for model in (ScreenerRunMember, SignalEvent, Delivery, ScreenerAttachmentState):
+        assert _rows(session_factory, model) == []
+
+
+def test_manual_run_of_paused_revision_still_publishes(session_factory):
+    workflow, revision = _active_workflow(session_factory)
+    run = _claim(session_factory, workflow, revision, triggered_by="manual")
+    _withdraw(session_factory, workflow, revision, "paused")
+
+    assert _finalize(session_factory, run, _entry_spec(), {"NSE:A": True}) is True
+    assert ScreenerRunRepository(session_factory).get_run(run.id).status == "complete"
+    assert len(_rows(session_factory, Delivery)) == 1
+
+
+def test_takeover_by_new_revision_is_not_blocked_by_the_replaced_one(session_factory):
+    workflow, old = _active_workflow(session_factory)
+    crashed = _claim(session_factory, workflow, old, owner="dead")
+    workflow_repo = SqlAlchemyWorkflowRepository(session_factory)
+    new = workflow_repo.add_draft_revision(workflow.id, {}, "other-hash")
+    workflow_repo.activate_revision(workflow.id, new.id)  # archives the old one
+
+    run = ScreenerRunRepository(session_factory).claim_run(
+        owner_id="owner-1", workflow_id=workflow.id, revision_id=new.id,
+        occurrence_key=crashed.occurrence_key, scheduled_for=NOW,
+        lease_owner="w", lease_ttl_s=60, now=NOW + timedelta(minutes=5),
+    )
+    assert run.id == crashed.id
+    assert str(run.workflow_revision_id) == new.id
+    assert _finalize(session_factory, run, _entry_spec(), {"NSE:A": True}) is True

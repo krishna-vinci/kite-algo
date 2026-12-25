@@ -10,7 +10,7 @@ fixed placeholder set — ``${symbol}``, ``${level}``, ``${ltp}``, ``${time}``,
 Both parts are hard-capped (E-14): subject <= 120 chars, body <= 3800 chars
 with a ``…[truncated]`` marker, so provider limits are never the failure mode.
 
-Stdlib only — no redis/sqlalchemy/httpx needed here.
+No redis/sqlalchemy/httpx needed here.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ from __future__ import annotations
 import datetime as dt
 import re
 from typing import Optional, Tuple
+
+from backend.alerts.explain import explain_evidence
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30), name="IST")
 SUBJECT_MAX = 120
@@ -90,6 +92,12 @@ def _default_body(
     ist_str: str,
     utc_str: str,
 ) -> str:
+    explained = explain_evidence(evidence)
+    if explained["reasons"]:
+        lines = [f"{instrument_key.partition(':')[2] or instrument_key}", *explained["reasons"]]
+        lines += [explained["basis"], f"rule: {rule_name}", f"time: {ist_str}"]
+        lines.append(f"event_id: {event_id if event_id is not None else '-'}")
+        return "\n".join(line for line in lines if line)
     values = " ".join(f"{key}={evidence[key]}" for key in sorted(evidence))
     lines = [
         f"rule: {rule_name}",
@@ -142,6 +150,83 @@ def build_screener_message(
     lines.append(f"time: {ist_str} ({utc_str})")
     lines.append(f"event_id: {event_id if event_id is not None else '-'}")
     return subject, _cap_body("\n".join(lines), event_id=event_id)
+
+
+# Members listed in a grouped screener message; the rest are counted.
+SCREENER_GROUP_SHOWN = 30
+_SCREENER_ACTION_LABELS = {
+    "entry": "entered",
+    "rank_change": "rank changed",
+    "exit": "exited",
+}
+
+
+def build_screener_group_message(
+    *,
+    screener_name: str,
+    evidence: dict,
+    event_id: Optional[str],
+    ist_str: str,
+    utc_str: str,
+) -> Tuple[str, str]:
+    """One screener run's changes for one attachment, grouped by action.
+
+    The total comes first and the list is bounded, so a large run stays
+    readable and never hides how many instruments changed.
+    """
+    members = [m for m in evidence.get("members") or [] if isinstance(m, dict)]
+    total = max(int(evidence.get("member_count") or 0), len(members))
+    actions = list(_SCREENER_ACTION_LABELS)
+
+    def _order(member: dict) -> tuple:
+        action, rank = member.get("action"), member.get("rank")
+        return (
+            actions.index(action) if action in actions else len(actions),
+            rank is None,
+            rank or 0,
+            str(member.get("instrument_key")),
+        )
+
+    shown = sorted(members, key=_order)[:SCREENER_GROUP_SHOWN]
+    trigger = evidence.get("trigger", "-")
+    lines = [
+        f"screener: {screener_name}",
+        f"trigger: {trigger}",
+        f"changes: {total} instruments",
+    ]
+    heading = None
+    for member in shown:
+        action = str(member.get("action") or "-")
+        if action != heading:
+            lines.append(f"{_SCREENER_ACTION_LABELS.get(action, action)}:")
+            heading = action
+        lines.append(_screener_member_line(member))
+    if total > len(shown):
+        lines.append(f"... and {total - len(shown)} more")
+    scheduled_for = evidence.get("scheduled_for")
+    if scheduled_for:
+        lines.append(f"run_as_of: {scheduled_for}")
+    lines.append(f"time: {ist_str} ({utc_str})")
+    lines.append(f"event_id: {event_id if event_id is not None else '-'}")
+    subject = _cap_subject(
+        f"[Screener] {screener_name}: {total} instruments ({trigger})"
+    )
+    return subject, _cap_body("\n".join(lines), event_id=event_id)
+
+
+def _screener_member_line(member: dict) -> str:
+    line = f"- {member.get('instrument_key') or '-'}"
+    rank, prev_rank = member.get("rank"), member.get("prev_rank")
+    if rank is not None:
+        line += f" rank {rank}"
+    if prev_rank is not None and prev_rank != rank:
+        line += f" (prev {prev_rank})"
+    values = member.get("values") or {}
+    for key in ("close", "change_pct"):
+        value = values.get(key)
+        if isinstance(value, (int, float)):
+            line += f" {key}={value:.2f}"
+    return line
 
 
 def build_breadth_message(

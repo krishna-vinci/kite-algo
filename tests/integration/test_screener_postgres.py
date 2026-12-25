@@ -20,7 +20,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, select, text, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -279,11 +279,11 @@ def test_attachment_events_idempotent_and_fenced_after_takeover(clean_runs):
         events = session.execute(
             select(SignalEvent).where(SignalEvent.workflow_id == workflow.id)
         ).scalars().all()
-        assert len(events) == 2
+        assert len(events) == 3  # one per member + the group notification
         keys = {e.occurrence_key for e in events}
-        assert len(keys) == 2
+        assert len(keys) == 3
         deliveries = session.execute(text("SELECT count(*) FROM deliveries")).scalar()
-        assert int(deliveries) == 2  # 2 events x 1 channel, no duplicates
+        assert int(deliveries) == 1  # 1 group x 1 channel, no duplicates
 
 
 def test_scheduler_end_to_end_on_postgres(clean_runs):
@@ -333,7 +333,7 @@ def test_scheduler_end_to_end_on_postgres(clean_runs):
         session_gate=_Gate(),
         owner_id="pg-worker",
     )
-    executed = scheduler.poll_once(now=T0 + timedelta(hours=20))
+    executed = scheduler.poll_once(now=T0 + timedelta(minutes=20))
     assert executed == 1
     repo = ScreenerRunRepository(factory)
     runs = repo.list_runs("owner-1", workflow.id)
@@ -443,13 +443,16 @@ def _only_run(factory, workflow):
 
 
 def _workflow_events(factory, workflow):
+    """Per-member events (the group notification events are left out)."""
     with factory() as session:
-        return list(
-            session.execute(
+        return [
+            event
+            for event in session.execute(
                 select(SignalEvent).where(SignalEvent.workflow_id == workflow.id)
                 .order_by(SignalEvent.fired_at)
             ).scalars().all()
-        )
+            if "members" not in event.evidence
+        ]
 
 
 def _all_states(factory):
@@ -489,7 +492,7 @@ def test_failure_before_publication_leaves_zero_side_effects(clean_runs, monkeyp
         raise RuntimeError("publication interrupted")
 
     monkeypatch.setattr(repo, "finalize_run", boom)
-    assert scheduler.poll_once(now=T0 + timedelta(hours=20)) == 0
+    assert scheduler.poll_once(now=T0 + timedelta(minutes=20)) == 0
     _assert_nothing_published(factory, workflow)
 
 
@@ -507,10 +510,10 @@ def test_retry_after_failure_publishes_exactly_once(clean_runs, monkeypatch):
         raise RuntimeError("publication interrupted")
 
     monkeypatch.setattr(repo, "finalize_run", boom)
-    assert scheduler.poll_once(now=T0 + timedelta(hours=20)) == 0
+    assert scheduler.poll_once(now=T0 + timedelta(minutes=20)) == 0
 
     monkeypatch.undo()  # the interrupted worker is gone; a fresh pass recovers
-    assert scheduler.poll_once(now=T0 + timedelta(hours=20) + timedelta(seconds=600)) == 1
+    assert scheduler.poll_once(now=T0 + timedelta(minutes=20) + timedelta(seconds=600)) == 1
 
     run = _only_run(factory, workflow)
     assert run.status == "complete"
@@ -523,7 +526,7 @@ def test_retry_after_failure_publishes_exactly_once(clean_runs, monkeypatch):
         deliveries = session.execute(
             text("SELECT count(*) FROM deliveries")
         ).scalar()
-    assert int(deliveries) == 3
+    assert int(deliveries) == 1  # grouped: one per attachment and channel
     states = _all_states(factory)
     assert {key for _, key in states} == {"NSE:A", "NSE:B", "NSE:C"}
     assert all(state.present for state in states.values())
@@ -553,7 +556,7 @@ def test_takeover_during_evaluation_fences_stale_worker(clean_runs):
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            lambda: stale_scheduler.poll_once(now=T0 + timedelta(hours=20))
+            lambda: stale_scheduler.poll_once(now=T0 + timedelta(minutes=20))
         )
         assert started.wait(timeout=30)
         # the victim claimed its occurrence and is mid-evaluation: take the
@@ -696,8 +699,8 @@ def test_newer_occurrence_publishing_first_suppresses_stale_older_run(clean_runs
 def test_older_occurrence_publishing_first_applies_over_locked_baseline(clean_runs):
     """Same overlap, opposite publication order: the older run publishes first
     and the newer run derives its transitions from the baseline the older run
-    just wrote — including an exit for an instrument the newer run dropped —
-    so the final baseline is the newer run's comparison state, never a
+    just wrote (the instrument it dropped is marked absent, without an exit
+    event from an entry attachment), so the final baseline is the newer run's comparison state, never a
     resurrected superseded row."""
     factory = clean_runs
     workflow, repo, claim, plan, publish = _race_workflow(factory, "pg-race-older-first")
@@ -723,17 +726,14 @@ def test_older_occurrence_publishing_first_applies_over_locked_baseline(clean_ru
         (T0, "NSE:A", "entry"),
         (T0 + timedelta(days=1), "NSE:B", "entry"),
     ]
-    assert sorted(events[2:]) == [
-        (T0 + timedelta(days=2), "NSE:B", "exit"),
-        (T0 + timedelta(days=2), "NSE:C", "entry"),
-    ]
+    assert events[2:] == [(T0 + timedelta(days=2), "NSE:C", "entry")]
     states = _all_states(factory)
     assert {((attach, key), state.present, state.last_complete_run_id) for (attach, key), state in states.items()} == {
         (("en", "NSE:A"), True, r3.id),
         (("en", "NSE:B"), False, r3.id),  # exited, not left behind as present
         (("en", "NSE:C"), True, r3.id),
     }
-    assert repo.get_run(r3.id).coverage["attachment_events_published"] == 2
+    assert repo.get_run(r3.id).coverage["attachment_events_published"] == 1
 
 
 def test_concurrent_occurrences_never_interleave_baseline_state(clean_runs):
@@ -774,7 +774,7 @@ def test_concurrent_occurrences_never_interleave_baseline_state(clean_runs):
     }
     older_first = (
         # R2 publishes first: R3 then sees A present, C entering and B gone
-        [("NSE:A", "entry"), ("NSE:B", "entry"), ("NSE:B", "exit"), ("NSE:C", "entry")],
+        [("NSE:A", "entry"), ("NSE:B", "entry"), ("NSE:C", "entry")],
         {
             ("en", "NSE:A"): (True, r3.id),
             ("en", "NSE:B"): (False, r3.id),
@@ -795,7 +795,7 @@ def test_concurrent_occurrences_never_interleave_baseline_state(clean_runs):
     fired = [event.fired_at for event in _workflow_events(factory, workflow)]
     expected = [T0, T0 + timedelta(days=2)]
     if pairs == older_first[0]:
-        expected = [T0, T0 + timedelta(days=1), T0 + timedelta(days=2), T0 + timedelta(days=2)]
+        expected = [T0, T0 + timedelta(days=1), T0 + timedelta(days=2)]
     assert fired == expected
 
 
@@ -877,7 +877,7 @@ def test_two_runs_planned_on_empty_baseline_publish_one_entry_each(clean_runs):
     assert entries.count("NSE:A") == 1  # present in both runs, notified once
     assert len(entries) == len(set(entries))  # no instrument ever enters twice
     assert repo.get_run(r_old.id).coverage["attachment_events_published"] == 2
-    assert repo.get_run(r_new.id).coverage["attachment_events_published"] == 2
+    assert repo.get_run(r_new.id).coverage["attachment_events_published"] == 1
 
     states = {
         key: (state.present, state.last_rank, state.consecutive_absent, state.last_complete_run_id)
@@ -997,7 +997,7 @@ def test_partial_run_publishes_without_attachment_effects(clean_runs):
         factory, name="pg-partial", attachments=_entry_attachment()
     )
     scheduler = _make_scheduler(factory, pipeline=_StubPipeline(status="partial"))
-    assert scheduler.poll_once(now=T0 + timedelta(hours=20)) == 1
+    assert scheduler.poll_once(now=T0 + timedelta(minutes=20)) == 1
 
     run = _only_run(factory, workflow)
     assert run.status == "partial"
@@ -1070,5 +1070,64 @@ def test_mid_publication_failure_rolls_back_entire_transaction(clean_runs):
     assert len(_workflow_events(factory, workflow)) == 6  # 2 attachments x 3 entrants
     with factory() as session:
         deliveries = session.execute(text("SELECT count(*) FROM deliveries")).scalar()
-    assert int(deliveries) == 6
+    assert int(deliveries) == 2  # one group notification per attachment
     assert len(_all_states(factory)) == 6
+
+
+def test_scheduled_finalize_waits_for_concurrent_archive(clean_runs):
+    """An archive in flight when finalization starts is waited for and then
+    honoured: the run closes as failed and publishes nothing."""
+    factory = clean_runs
+    workflow, repo, claim, plan, publish = _race_workflow(factory, "pg-archive-race")
+    run = claim(T0, "w")
+    run_plan, members = plan(run, ["NSE:A", "NSE:B"])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, factory() as session:
+        session.execute(
+            update(WorkflowRevision)
+            .where(WorkflowRevision.workflow_id == workflow.id)
+            .values(status="archived")
+        )
+        future = pool.submit(publish, run, run_plan, members)
+        with pytest.raises(concurrent.futures.TimeoutError):
+            future.result(timeout=1)
+        session.commit()
+        assert future.result(timeout=30) is False
+
+    closed = repo.get_run(run.id)
+    assert (closed.status, closed.failure_reason) == ("failed", "revision_not_active")
+    assert repo.run_members(run.id) == []
+    assert _workflow_events(factory, workflow) == []
+    assert _all_states(factory) == {}
+
+
+def test_daily_scan_calendar_uses_verified_close_and_stops_at_a_gap(pg_session_factory):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from backend.workflows.runtime import PgCandleHistory
+
+    with pg_session_factory() as session:
+        session.execute(text("""
+            WITH src AS (
+                INSERT INTO public.exchange_calendar_source_documents (
+                    exchange, segment, official_source_reference, official_source_document_sha256,
+                    canonical_csv_sha256, parser_version, calendar_version, actor, reason
+                ) VALUES ('NSE','CM','test',repeat('a',64),repeat('b',64),'test',999999,'test','test')
+                RETURNING source_document_id
+            )
+            INSERT INTO public.exchange_calendar_sessions (
+                exchange, segment, source_document_id, session_date, calendar_version,
+                session_type, opens_at, closes_at, verified
+            )
+            SELECT 'NSE','CM',source_document_id,DATE '2026-09-09'-n,999999,
+                   CASE WHEN n=1 THEN 'HOLIDAY' ELSE 'SPECIAL' END,
+                   CASE WHEN n<>1 THEN TIME '09:15' END,
+                   CASE WHEN n<>1 THEN TIME '15:30' END, true
+            FROM src CROSS JOIN (VALUES (0),(1),(2),(4)) AS days(n)
+        """))
+        # Keep the fixture inside this transaction and roll it back on close.
+        history = PgCandleHistory(SimpleNamespace(connect=lambda: nullcontext(session)), {})
+        prev = T0.date() - timedelta(days=2)
+        assert history.completed_nse_days(T0, 10) == [T0.date(), prev]
+        assert history.completed_nse_days(T0 - timedelta(seconds=1), 10) == [prev]

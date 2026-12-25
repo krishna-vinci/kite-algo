@@ -316,6 +316,20 @@ def test_entry_then_exit_with_consecutive_absence_hysteresis(session_factory):
     assert actions.count("exit") == 1
 
 
+def test_exit_needs_a_real_match_then_consecutive_failures(session_factory):
+    doc = _doc([{"id": "ex", "trigger": "exit", "channels": ["t"], "exit_after": 2}])
+    workflow, revision = _activate(session_factory, doc)
+    for i in range(4):
+        now = T0 + timedelta(days=i)
+        run = _run_row(session_factory, workflow, revision, bucket=now)
+        members = [_member("NSE:A", passed=i == 0)]
+        if not i:
+            members.append(_member("NSE:B", passed=False))
+        _evaluate(session_factory, workflow, revision, doc, run, members, now=now)
+        expected = ["NSE:A"] if i >= 2 else []
+        assert [e.evidence["instrument_key"] for e in _events(session_factory)] == expected
+
+
 def test_top_n_hysteresis_buffers_boundary_oscillation(session_factory):
     doc = _doc([{"id": "tn", "trigger": "top_n", "top_n": 10, "entry_rank": 10, "exit_rank": 15, "channels": ["t"]}])
     workflow, revision = _activate(session_factory, doc)
@@ -437,7 +451,7 @@ def test_scheduler_executes_due_occurrence_and_finalizes(session_factory):
         poll_interval_s=30,
         lease_ttl_s=300,
     )
-    now = T0 + timedelta(hours=20)
+    now = T0 + timedelta(minutes=20)
     executed = scheduler.poll_once(now=now)
     assert executed == 1
     runs = ScreenerRunRepository(session_factory).list_runs("owner-1", workflow.id)
@@ -448,6 +462,84 @@ def test_scheduler_executes_due_occurrence_and_finalizes(session_factory):
     # second pass: same occurrence -> no duplicate run
     assert scheduler.poll_once(now=now + timedelta(seconds=60)) == 0
     assert len(ScreenerRunRepository(session_factory).list_runs("owner-1", workflow.id)) == 1
+
+
+class _OneMemberUniverse:
+    def latest_revision(self, owner_id, name):
+        return {"revision": 1, "members": ["NSE:A"]}
+
+    def resolve_membership(self, owner_id, name):
+        return {}
+
+
+def _open_scheduler(session_factory):
+    return ScreenerScheduler(
+        session_factory=session_factory,
+        workflow_repo=SqlAlchemyWorkflowRepository(session_factory),
+        pipeline=_StubPipeline(),
+        universe_service=_OneMemberUniverse(),
+        session_gate=lambda at: (True, "session"),
+        owner_id="worker-a",
+    )
+
+
+def _set_paused(session_factory, workflow_id, paused):
+    with session_factory() as session:
+        SqlAlchemyWorkflowRepository(session_factory).set_workflow_paused(
+            workflow_id, paused, db=session
+        )
+        session.commit()
+
+
+def test_paused_screener_is_not_executed_until_resumed(session_factory):
+    workflow, _revision = _activate(session_factory, _doc([]))
+    scheduler = _open_scheduler(session_factory)
+    now = T0 + timedelta(minutes=20)
+
+    _set_paused(session_factory, workflow.id, True)
+    assert scheduler.poll_once(now=now) == 0
+    assert scheduler.run_repo.list_runs("owner-1", workflow.id) == []
+
+    _set_paused(session_factory, workflow.id, False)
+    assert scheduler.poll_once(now=now) == 1
+
+
+def test_pause_after_listing_prevents_the_claim(session_factory, monkeypatch):
+    """A pause landing mid-pass must win over the already-loaded revision."""
+    workflow, _revision = _activate(session_factory, _doc([]))
+    scheduler = _open_scheduler(session_factory)
+    listed = scheduler._active_screener_revisions()
+    assert len(listed) == 1
+    monkeypatch.setattr(scheduler, "_active_screener_revisions", lambda: listed)
+
+    _set_paused(session_factory, workflow.id, True)
+    assert scheduler.poll_once(now=T0 + timedelta(minutes=20)) == 0
+    assert scheduler.run_repo.list_runs("owner-1", workflow.id) == []
+
+
+def test_only_expired_manual_runs_are_recovered_as_failed(session_factory):
+    workflow, revision = _activate(session_factory, _doc([]))
+    repo = ScreenerRunRepository(session_factory)
+    scheduled = _run_row(session_factory, workflow, revision)  # lease 300s
+
+    def manual(key, ttl):
+        return repo.claim_run(
+            owner_id="owner-1", workflow_id=workflow.id, revision_id=revision.id,
+            occurrence_key=f"{workflow.id}:manual:{key}", scheduled_for=T0,
+            lease_owner="api", lease_ttl_s=ttl, triggered_by="manual", now=T0,
+        )
+
+    stale, live = manual("stale", 300), manual("live", 3600)
+    # Paused so the pass itself claims nothing.
+    _set_paused(session_factory, workflow.id, True)
+    _open_scheduler(session_factory).poll_once(now=T0 + timedelta(seconds=600))
+
+    recovered = repo.get_run(stale.id)
+    assert (recovered.status, recovered.failure_reason) == ("failed", "lease_expired")
+    assert recovered.completed_at is not None
+    assert repo.get_run(live.id).status == "running"
+    untouched = repo.get_run(scheduled.id)
+    assert untouched.status == "running" and untouched.lease_owner == "worker-a"
 
 
 def test_manual_run_survives_session_close_with_expiring_sessions(session_factory):

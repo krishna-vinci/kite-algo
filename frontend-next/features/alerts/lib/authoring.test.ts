@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  alertSeedFromParam,
+  alertSeedHref,
+  applyAlertSeed,
   buildDocument,
   effectiveTimeframe,
   emptyDraft,
@@ -10,8 +13,10 @@ import {
   levelOnlyWarning,
   operandToDocument,
   operatorGroup,
+  parseAlertSeed,
   sessionAcceptsExchange,
   type AlertDraft,
+  type AlertSeed,
 } from "./authoring";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 
@@ -276,6 +281,78 @@ describe("buildDocument", () => {
       }).alerts as Array<Record<string, unknown>>
     )[0];
     expect(alert.notify_if_already_true).toBe(true);
+  });
+});
+
+describe("alert seed from a link", () => {
+  const price: AlertSeed = { instrument: "NSE:M&M", metric: "price", op: "crosses_above", value: 1600.5 };
+  const rsi: AlertSeed = {
+    instrument: "NSE:RELIANCE", metric: "rsi", op: "crosses_below", value: 30, period: 14, timeframe: "day",
+  };
+  const read = (seed: AlertSeed) => alertSeedFromParam(new URL(alertSeedHref(seed), "http://x").searchParams.get("draft"));
+  const stage = (seed: AlertSeed) =>
+    (buildDocument(applyAlertSeed(emptyDraft(), seed)).stages as Array<Record<string, unknown>>)[0];
+
+  it("survives the link and fills in the existing document form", () => {
+    expect(read(price)).toEqual(price);
+    expect(read(rsi)).toEqual(rsi);
+    expect(stage(price)).toMatchObject({
+      clock: "ltp",
+      conditions: { all: [{ left: { field: "ltp" }, op: "crosses_above", right: 1600.5 }] },
+    });
+    expect(stage(rsi)).toMatchObject({
+      clock: "candle_close",
+      timeframe: "day",
+      conditions: { all: [{ left: { indicator: "rsi", period: 14 }, op: "crosses_below", right: 30 }] },
+    });
+    expect(applyAlertSeed(emptyDraft(), rsi)).toMatchObject({ name: "RELIANCE RSI alert", instruments: ["NSE:RELIANCE"] });
+  });
+
+  it("leaves the instrument to the user when none is given", () => {
+    const seed = parseAlertSeed({ metric: "price", op: "crosses_above", value: 25000 });
+    expect(seed && applyAlertSeed(emptyDraft(), seed).instruments).toEqual([]);
+  });
+
+  it("leaves a missing side empty instead of guessing it", () => {
+    const seed = parseAlertSeed({ ...price, op: undefined });
+    expect(seed && applyAlertSeed(emptyDraft(), seed).conditions[0].op).toBe("");
+    expect(parseAlertSeed({ instrument: "NSE:NIFTY 50" })).toEqual({ instrument: "NSE:NIFTY 50" });
+  });
+
+  it("fills in averages and percentage moves on completed candles", () => {
+    expect(stage({ metric: "ema", period: 20, than: 50, op: "crosses_above", timeframe: "15minute" })).toMatchObject({
+      clock: "candle_close", timeframe: "15minute",
+      conditions: { all: [{ left: { indicator: "ema", period: 20 }, op: "crosses_above", right: { indicator: "ema", period: 50 } }] },
+    });
+    expect(stage({ metric: "sma", period: 200, op: "crosses_below", timeframe: "day" })).toMatchObject({
+      conditions: { all: [{ left: { field: "close" }, right: { indicator: "sma", period: 200 } }] },
+    });
+    expect(stage({ metric: "change", value: 2, op: "falls_pct", timeframe: "day" })).toMatchObject({
+      conditions: { all: [{ left: { field: "close" }, op: "falls_pct", right: 2 }] },
+    });
+  });
+
+  it("refuses anything it cannot represent in full", () => {
+    for (const bad of [
+      null,
+      { ...price, op: "gt" },
+      { ...price, op: "rises_pct" },
+      { metric: "price", op: "crosses_above" },
+      { metric: "ema", period: 20, op: "crosses_above" },
+      { metric: "ema", period: 20, value: 5, timeframe: "day" },
+      { metric: "change", value: 2, timeframe: "2minute" },
+      { ...price, value: 0 },
+      { ...price, value: "1600" },
+      { ...price, instrument: "INFY" },
+      { ...price, channels: ["ops"] },
+      { ...price, timeframe: "day" },
+      { ...rsi, value: 130 },
+      { ...rsi, period: undefined },
+    ]) {
+      expect(parseAlertSeed(bad)).toBeNull();
+    }
+    expect(alertSeedFromParam("{not json")).toBeNull();
+    expect(alertSeedFromParam(null)).toBeNull();
   });
 });
 

@@ -9,6 +9,7 @@ import { UrlTabs } from "@/components/shared/url-tabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { alertSeedHref } from "@/features/alerts/lib/authoring";
 import { MutualFundsTab } from "@/features/portfolio/mutual-funds";
 import { orderState, productName, type OrderState } from "@/features/portfolio/order-text";
 import { StackedRow } from "@/features/portfolio/stacked-row";
@@ -16,6 +17,20 @@ import { clockTime, dayAndTime, gainClass, price, rupees, sentenceCase, signedPe
 import { usePortfolio } from "@/lib/owner/queries";
 import type { Portfolio, PortfolioHolding, PortfolioOrder, PortfolioPosition, StrategyShare } from "@/lib/owner/types";
 import { cn } from "@/lib/utils";
+
+/** Opens the alert form with this share chosen. Alerts cannot watch BSE prices yet. */
+function AlertLink({ row }: Readonly<{ row: PortfolioHolding }>) {
+  if (row.exchange !== "NSE") return null;
+  return (
+    <Link
+      href={alertSeedHref({ instrument: `NSE:${row.symbol}` })}
+      aria-label={`New alert for ${row.symbol}`}
+      className="text-sm font-normal text-muted-foreground underline underline-offset-2 hover:text-foreground"
+    >
+      Alert
+    </Link>
+  );
+}
 
 /** Who the units belong to. "Yours" is everything no strategy claims. */
 function Owner({ total, strategies }: Readonly<{ total: number; strategies: StrategyShare[] }>) {
@@ -107,7 +122,10 @@ function Holdings({ rows }: Readonly<{ rows: PortfolioHolding[] }>) {
             <TableBody>
               {shown.map((row) => (
                 <TableRow key={`${row.exchange}:${row.symbol}`}>
-                  <TableCell className="font-medium">{row.symbol}</TableCell>
+                  <TableCell className="font-medium">
+                    <span className="mr-2">{row.symbol}</span>
+                    <AlertLink row={row} />
+                  </TableCell>
                   <TableCell>
                     <Owner total={row.quantity} strategies={row.strategies} />
                   </TableCell>
@@ -143,6 +161,7 @@ function Holdings({ rows }: Readonly<{ rows: PortfolioHolding[] }>) {
                       <Owner total={row.quantity} strategies={row.strategies} />
                     </div>
                   ) : null}
+                  <AlertLink row={row} />
                 </div>
                 <div className="shrink-0 text-right">
                   <p>{rupees(row.value, 0)}</p>

@@ -10,6 +10,7 @@ export const navigation: NavigationItem[] = [
   { label: "Market", href: "/dashboard", primary: true, group: "trade" },
   { label: "Strategies", href: "/strategies", primary: true, group: "trade" },
   { label: "Portfolio", href: "/portfolio", primary: true, group: "trade" },
+  { label: "Screeners", href: "/alerts/screeners", group: "trade" },
   { label: "Alerts", href: "/alerts", primary: true, group: "trade" },
   { label: "Options", href: "/options", group: "study" },
   { label: "Journal", href: "/journal", group: "study" },
@@ -18,5 +19,7 @@ export const navigation: NavigationItem[] = [
 ];
 
 export function isActive(item: NavigationItem, pathname: string): boolean {
+  // Screeners live under the Alerts address but are their own menu item.
+  if (item.href === "/alerts" && /^\/alerts\/screeners(\/|$)/.test(pathname)) return false;
   return pathname === item.href || pathname.startsWith(`${item.href}/`);
 }

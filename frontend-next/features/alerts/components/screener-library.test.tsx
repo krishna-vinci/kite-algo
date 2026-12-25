@@ -16,7 +16,7 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/features/assistant/components/assistant-provider", () => ({
   useAssistant: () => ({ phase: env.watches ? "ready" : "disabled", status: env.watches ? { watches: true } : null }),
 }));
-vi.mock("@/features/alerts/components/alerts-list-page", () => ({ ClassicScreeners: () => <p>classic list</p> }));
+vi.mock("@/features/alerts/components/market-scans", () => ({ MarketScans: () => <p>market scan list</p> }));
 vi.mock("@/features/assistant/components/workflows", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/assistant/components/workflows")>()),
   AssistantWorkflows: ({ section }: { section: string }) => <p>saved {section}</p>,
@@ -38,21 +38,21 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("Screeners page", () => {
-  it("keeps classic screeners reachable without the assistant", () => {
+  it("keeps market scans reachable without the assistant", () => {
     env.watches = false;
     env.query = "view=rankings";
     render(<ScreenerLibrary />);
 
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
-    expect(screen.getByText("classic list")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("Assistant screeners are unavailable");
+    expect(screen.getByText("market scan list")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Market scans still work");
     expect(screen.queryByText("saved rankings")).not.toBeInTheDocument();
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
     expect(getWorkflows).not.toHaveBeenCalled();
     expect(env.replace).not.toHaveBeenCalled();
   });
 
-  it.each([["rankings", "Rankings", "saved rankings"], ["classic", "Classic", "classic list"]])(
+  it.each([["rankings", "Rankings", "saved rankings"], ["classic", "Market scans", "market scan list"]])(
     "opens ?view=%s in one row of tabs without redirecting",
     (view, tab, content) => {
       env.query = `view=${view}`;
@@ -74,7 +74,7 @@ describe("Screeners page", () => {
     const view = render(<ScreenerLibrary />);
     await user.click(screen.getByRole("button", { name: "New screener" }));
     await user.type(screen.getByLabelText("Name (optional)"), "Kept");
-    await user.click(screen.getByRole("tab", { name: "Classic" }));
+    await user.click(screen.getByRole("tab", { name: "Market scans" }));
     expect(env.replace).toHaveBeenLastCalledWith("/alerts/screeners?scope=paper-b&view=classic");
 
     env.query = "scope=paper-b&view=classic";

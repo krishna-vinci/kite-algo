@@ -124,3 +124,9 @@ describe("describeCoverage", () => {
     expect(describeCoverage(["A:1"], false, [undefined])).toBe("1 instruments · no price data yet");
   });
 });
+
+it("shows terminal alerts and scheduled scans without waiting for a price crossing", () => {
+  expect(describeAlertState({ lifecycle: "triggered" }).label).toBe("Triggered");
+  expect(describeAlertState({ lifecycle: "expired" }).label).toBe("Expired");
+  expect(describeAlertState({ lifecycle: "active", screener: true }).label).toBe("Scheduled");
+});

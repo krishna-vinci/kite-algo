@@ -38,6 +38,7 @@ import type {
   AlertsTokenCreateResponse,
   AlertsTokenPresetsResponse,
   AlertsTokensResponse,
+  AlertsTriggersResponse,
   AlertsUniverseDetailResponse,
   AlertsUniversePreviewResponse,
   AlertsUniverseResolveResponse,
@@ -206,7 +207,7 @@ export async function patchAlertsWorkflow(
  */
 export async function setAlertsNotificationFrequency(
   workflowId: string,
-  payload: { frequency: "once" | "repeated" | "reminder"; reminder_interval_s?: number | null; expected_revision?: number | null },
+  payload: { frequency: "once" | "daily" | "repeated" | "reminder"; reminder_interval_s?: number | null; expected_revision?: number | null },
   scope?: string | null,
 ): Promise<{
   ok: boolean;
@@ -251,15 +252,41 @@ export async function deleteAlertsWorkflow(
 
 export async function activateAlertsWorkflow(
   workflowId: string,
-  params: { revision?: number | null; scope?: string | null } = {},
+  params: {
+    revision?: number | null;
+    scope?: string | null;
+    /** The edit path: a paused alert stays paused. */
+    keepState?: boolean;
+  } = {},
 ): Promise<AlertsLifecycleResponse> {
   const search = new URLSearchParams();
   if (params.revision != null) search.set("revision", String(params.revision));
+  if (params.keepState) search.set("keep_state", "true");
   if (params.scope) search.set("scope", params.scope);
   const qs = search.toString();
   return apiFetch<AlertsLifecycleResponse>(
     `${BASE}/workflows/${encodeURIComponent(workflowId)}/activate${qs ? `?${qs}` : ""}`,
     { method: "POST" },
+  );
+}
+
+/** Restart a one-time alert that has fired. Its history is kept. */
+export async function watchAlertsWorkflowAgain(
+  workflowId: string,
+  scope?: string | null,
+): Promise<AlertsLifecycleResponse> {
+  return apiFetch<AlertsLifecycleResponse>(
+    `${BASE}/workflows/${encodeURIComponent(workflowId)}/watch-again${scopeQuery(scope)}`,
+    { method: "POST" },
+  );
+}
+
+/** What fired and why, newest first. */
+export async function fetchAlertsTriggers(
+  params: { scope?: string | null; before?: string | null; limit?: number; workflowId?: string } = {},
+): Promise<AlertsTriggersResponse> {
+  return apiFetch<AlertsTriggersResponse>(
+    withQuery(`${BASE}/triggers`, { scope: params.scope, before: params.before, limit: params.limit ?? 50, workflow_id: params.workflowId }),
   );
 }
 

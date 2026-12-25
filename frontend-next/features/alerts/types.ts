@@ -160,6 +160,8 @@ export type AlertsAlertRef = {
 export type AlertsWorkflowKind = "alert" | "screener";
 
 export type AlertsWorkflowSummary = {
+  /** Effective state includes paused schedules and terminal one-shot alerts. */
+  lifecycle_state?: "archived" | "draft" | "paused" | "active" | "triggered" | "expired" | null;
   workflow_id: string;
   name: string;
   archived: boolean;
@@ -190,6 +192,52 @@ export type AlertsWorkflowSummary = {
     clock: string;
     timeframe: string;
   } | null;
+  /** The whole rule in plain words, whatever it is made of. */
+  rule_text?: string;
+  /** Screeners only: when the scan runs. */
+  schedule?: { every: string; at?: string; calendar?: string };
+  last_run?: { run_id: string; status: string; at: string | null; failure_reason: string | null };
+  last_fired_at?: string | null;
+};
+
+export type AlertsTriggerMember = {
+  instrument_key: string | null;
+  action: string | null;
+  rank: number | null;
+  prev_rank: number | null;
+  close: number | null;
+  change_pct: number | null;
+};
+
+/** One entry in the Triggered tab. A whole screener run is one entry. */
+export type AlertsTrigger = {
+  id: string;
+  workflow_id: string;
+  workflow_name: string;
+  kind: "alert" | "screener" | "breadth";
+  instrument_key: string | null;
+  fired_at: string;
+  /** What was met, with the recorded values. Empty when the record cannot be read. */
+  reasons: string[];
+  others: string[];
+  basis: string | null;
+  members: AlertsTriggerMember[];
+  member_count: number;
+  deliveries: Array<{
+    channel: string | null;
+    provider: string | null;
+    total: number;
+    sent: number;
+    failed: number;
+    pending: number;
+    error: string | null;
+  }>;
+};
+
+export type AlertsTriggersResponse = {
+  ok: boolean;
+  triggers: AlertsTrigger[];
+  next_before: string | null;
 };
 
 export type AlertsWorkflowListResponse = {
@@ -201,12 +249,6 @@ export type AlertsWorkflowListResponse = {
 export type AlertsWorkflowDetail = AlertsWorkflowSummary & {
   document: Record<string, unknown> | null;
   revision_in_force: AlertsRevisionSummary | null;
-  /**
-   * Effective lifecycle from the server (archived | draft | paused | active).
-   * Pause/Resume act on subscriptions while the revision stays active, so this
-   * is the only field that answers "is it running?".
-   */
-  lifecycle_state?: "archived" | "draft" | "paused" | "active" | null;
   yaml?: string | null;
   yaml_error?: string;
 };

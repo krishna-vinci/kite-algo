@@ -538,7 +538,7 @@ export function CanvasEditor({
                       "absolute cursor-grab select-none rounded-lg border p-3 shadow-lg active:cursor-grabbing focus:outline-none focus:ring-2 focus:ring-primary/60",
                       KIND_CLASS[node.kind],
                       selected === node.nodeId && "ring-2 ring-primary/70",
-                      hasError && "border-rose-400/70",
+                      hasError && "border-loss/70",
                     )}
                     style={{ left: node.x, top: node.y, width: NODE_DIMENSIONS.width }}
                   >
@@ -549,7 +549,7 @@ export function CanvasEditor({
                     <p className="mt-1 truncate text-xs text-muted-foreground">{node.sublabel}</p>
                     <p className="mt-1 font-mono text-xs text-muted-foreground/60">{node.nodeId}</p>
                     {nodeIssues.length > 0 ? (
-                      <p className="mt-1 text-xs text-rose-300">{nodeIssues.length} issue(s)</p>
+                      <p className="mt-1 text-xs text-loss">{nodeIssues.length} issue(s)</p>
                     ) : null}
                   </div>
                 );
@@ -581,7 +581,7 @@ export function CanvasEditor({
             <div className="mt-2 flex flex-col gap-2">
               <p className="text-xs text-muted-foreground/60">Compiler issues</p>
               {issues.length === 0 ? (
-                <p className="text-sm text-emerald-300">Valid, no issues.</p>
+                <p className="text-sm text-gain">Valid, no issues.</p>
               ) : (
                 <OperatorIssueList issues={issues} bare />
               )}
@@ -816,7 +816,7 @@ function DeleteButton({
       <Button size="sm" variant="outline" disabled={!check.ok} onClick={onRemove}>
         <Trash2Icon className="size-4" aria-hidden /> Delete node
       </Button>
-      {!check.ok ? <p className="text-xs text-amber-300">{check.reason}</p> : null}
+      {!check.ok ? <p className="text-xs text-warn">{check.reason}</p> : null}
     </div>
   );
 }

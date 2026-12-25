@@ -1,59 +1,33 @@
 "use client";
 
 /**
- * The one alert authoring experience: create and edit on a single page.
+ * The one alert form, for creating and editing.
  *
- * The common case reads top to bottom — pick an instrument, see its live price,
- * state the rule, hear what the target means, choose how often to be told, pick
- * a destination, save — and everything uncommon is disclosed in place rather
- * than moved to a second product:
+ * It reads top to bottom: what to watch, when to tell, how often, and where to
+ * send it, then one sentence saying exactly what will be saved. Everything
+ * uncommon is under Advanced, and a definition the form cannot show is edited as
+ * text on the same page instead of being silently trimmed.
  *
- * * the full condition editor (AND/OR/NOT groups, extra conditions) sits under
- *   the primary rule row;
- * * timing and noise controls (cooldown, daily cap, rearm, hysteresis, expiry)
- *   live in a collapsed section that stays on the page;
- * * instruments/universe targeting is a disclosure, not another screen;
- * * Code view (lossless YAML/JSON) is a tab on the same page, and it is where an
- *   unmodeled construct goes instead of being silently dropped.
- *
- * Nothing here re-implements server authority: capabilities come from the
- * server, validation is the server's, and the save path is the same documents
- * API the wizard used.
+ * Nothing here re-implements server authority: options come from the server's
+ * capabilities, and the server checks the definition while it is being written
+ * and again on save.
  */
 
 import Link from "next/link";
-import {
-  AlertCircleIcon,
-  ArrowRightIcon,
-  CheckIcon,
-  CodeIcon,
-  InfoIcon,
-  ZapIcon,
-} from "lucide-react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Panel } from "@/components/operator/panel";
-import { StatusBadge } from "@/components/operator/status-badge";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { cn } from "@/lib/utils";
 import { AdvancedDefinitionEditor } from "@/features/alerts/components/advanced-definition-editor";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import { ConditionEditor } from "@/features/alerts/components/condition-editor";
 import { InstrumentPicker } from "@/features/alerts/components/instrument-picker";
-import { LiveSidePanel } from "@/features/alerts/components/live-side-panel";
+import { Choices, RuleFields, SELECT_CLASS, ruleKind } from "@/features/alerts/components/rule-fields";
 import { UniverseTargetingEditor } from "@/features/alerts/components/universe-targeting-editor";
 import {
   activateAlertsWorkflow,
@@ -62,43 +36,40 @@ import {
   fetchAlertsWorkflow,
   patchAlertsWorkflow,
   validateAlertsWorkflow,
+  watchAlertsWorkflowAgain,
 } from "@/features/alerts/api";
+import { alertsKeys } from "@/features/alerts/hooks/keys";
 import { useAlertsCapabilities, useAlertsChannels } from "@/features/alerts/hooks/use-alerts-queries";
 import { useDefinitionValidation } from "@/features/alerts/hooks/use-definition-validation";
 import { useMarketQuote, useQuotePresentation } from "@/features/alerts/hooks/use-market-stream";
-import { describeCoverage } from "@/features/alerts/lib/alert-state";
 import {
   OPERATOR_LABELS,
   type AlertDraft,
+  type AlertTriggerDraft,
   type Condition,
   type Operand,
   buildDocument,
   exchangeOf,
-  sessionLabel,
+  levelOnlyWarning,
 } from "@/features/alerts/lib/authoring";
 import { alertsErrorMessage } from "@/features/alerts/lib/errors";
 import {
   EVALUATION_OPTIONS,
   FREQUENCY_OPTIONS,
-  TARGET_SHORTCUTS,
   applyFrequency,
-  describeCondition,
-  describeFrequency,
   describeTarget,
-  evaluationLabel,
-  formatAge,
+  formatPercent,
   formatPrice,
   frequencyOf,
   inferSession,
+  isPriceLevel,
   needsTimeframe,
-  offsetPrice,
   suggestName,
+  summarizeAlert,
   timeframeOptions,
+  type FrequencyChoice,
 } from "@/features/alerts/lib/plain-language";
-import {
-  VALIDATION_LABEL,
-  VALIDATION_TONE,
-} from "@/features/alerts/lib/status";
+import type { LifecycleState } from "@/features/alerts/lib/status";
 import type { AlertsCapabilities } from "@/features/alerts/types";
 import { useDirtyGuard } from "@/features/alerts/lib/use-dirty-guard";
 import { newIdempotencyKey } from "@/lib/ids";
@@ -113,9 +84,6 @@ const LEVEL_OPERATORS = [
   "rises_pct",
   "falls_pct",
 ];
-
-/** Operators measured between completed candles, always against the close. */
-const PCT_OPERATORS = new Set(["rises_pct", "falls_pct"]);
 
 /** A missing operand, and the row the operator has to touch to fix it. */
 type EditorIssue = { message: string; anchor: string };
@@ -142,15 +110,33 @@ function rightSideIssue(
   }
   if (right.kind === "indicator") {
     if (right.name.trim() === "") return "choose the indicator it compares against";
-    const bounds = features?.[right.name]?.params?.period;
-    if (!bounds) return null;
-    // Mirrors the operand editor, which falls back to the registry default and
-    // then to the lower bound — a feature that takes a period always shows one.
-    const period = right.period ?? features?.[right.name]?.defaults?.period ?? bounds.min;
-    return Number.isFinite(period) ? null : "enter the indicator's period";
+    if (!features?.[right.name]?.params?.period) return null;
+    return Number.isFinite(right.period) ? null : "enter the indicator's period";
   }
-  if (!Number.isFinite(right.value)) return "enter the value it compares against";
-  return placeholder ? "choose what it compares against" : null;
+  return placeholder || !Number.isFinite(right.value) ? "enter the number it compares with" : null;
+}
+
+/** The first rule has its own fields, so what is missing is asked for in their words. */
+function firstRuleIssue(
+  condition: Condition,
+  placeholder: boolean,
+  features: AlertsCapabilities["features"] | undefined,
+): string | null {
+  if (condition.op === "") return "Choose the direction: up or down.";
+  for (const side of [condition.left, condition.right]) {
+    if (side.kind === "indicator" && features?.[side.name]?.params?.period && !Number.isFinite(side.period)) {
+      return "Enter the indicator’s period.";
+    }
+  }
+  const problem = rightSideIssue(condition, placeholder, features);
+  if (!problem) {
+    const right = condition.right;
+    const positive = isPriceLevel(condition) || condition.op.endsWith("_pct");
+    return positive && right.kind === "constant" && right.value <= 0 ? "Enter a number above zero." : null;
+  }
+  if (condition.right.kind !== "constant") return `Rule: ${problem}.`;
+  if (condition.op.endsWith("_pct")) return "Enter the percentage.";
+  return isPriceLevel(condition) ? "Enter the price." : "Enter the number to compare with.";
 }
 
 type Outcome =
@@ -167,6 +153,8 @@ export type UnifiedEditorMode =
       baseDocument: Record<string, unknown> | null;
       workflowName: string;
       yaml?: string | null;
+      /** Decides what saving does: a running or paused alert stays as it is. */
+      state?: LifecycleState;
     };
 
 export function UnifiedAlertEditor({
@@ -182,6 +170,7 @@ export function UnifiedAlertEditor({
   conversionError?: string;
 }) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const isEdit = mode.kind === "edit";
   const capabilitiesQuery = useAlertsCapabilities(scope);
   const channelsQuery = useAlertsChannels(scope);
@@ -189,10 +178,6 @@ export function UnifiedAlertEditor({
   const [draft, setDraft] = useState<AlertDraft>(initialDraft);
   const [view, setView] = useState<"form" | "code">(conversionError ? "code" : "form");
   const [nameTouched, setNameTouched] = useState(Boolean(initialDraft.name));
-  // Channels follow the same rule as the name: the derived default is what the
-  // operator sees, so it must be what gets saved — until they change it, after
-  // which their choice (including "none") is the truth.
-  const [channelsTouched, setChannelsTouched] = useState(initialDraft.alert.channels.length > 0);
   const [expectedRevision, setExpectedRevision] = useState(
     isEdit ? mode.expectedRevision : 1,
   );
@@ -203,7 +188,8 @@ export function UnifiedAlertEditor({
   );
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [idempotencyKey] = useState(() => newIdempotencyKey("alert"));
-  const [moreOpen, setMoreOpen] = useState(false);
+  // A stored alert that uses the uncommon controls opens with them in view.
+  const [moreOpen, setMoreOpen] = useState(() => usesAdvanced(initialDraft));
   // A brand-new alert opens with a placeholder level of 0 that nobody entered,
   // and the value alone cannot say whether it was typed. The first render's
   // operands are captured and compared — the same first-render snapshot the
@@ -214,19 +200,18 @@ export function UnifiedAlertEditor({
 
   const capabilities = capabilitiesQuery.data?.capabilities;
   const enabledChannels = (channelsQuery.data?.channels ?? []).filter((channel) => channel.enabled);
+  // Sending anywhere is a choice, never a default. A stored destination that was
+  // since turned off stays visible, because it is still part of this alert.
   const channels = draft.alert.channels;
-  const selectedChannels = channelsTouched
-    ? channels
-    : enabledChannels.length === 1
-      ? [enabledChannels[0].name]
-      : [];
+  const missingChannels = channels.filter((name) => !enabledChannels.some((channel) => channel.name === name));
 
   const targetingUniverse = draft.targeting === "universe";
   const primaryInstrument = targetingUniverse ? "" : (draft.instruments[0] ?? "");
+  const single = !targetingUniverse && draft.instruments.length === 1;
 
   // Live price for the instrument being configured. Multi-instrument and
   // universe alerts never pretend one price speaks for the whole definition.
-  const { quote, status } = useMarketQuote(primaryInstrument || null);
+  const { quote, status } = useMarketQuote(single ? primaryInstrument : null);
   const presentation = useQuotePresentation(quote, status);
 
   const universeProbe = useQuery({
@@ -258,9 +243,10 @@ export function UnifiedAlertEditor({
     return inferSession(primaryInstrument, capabilities.session_exchanges);
   }, [capabilities, targetingUniverse, universeProbe.data, primaryInstrument]);
 
-  const instrumentLabel = primaryInstrument
-    ? primaryInstrument.split(":").slice(1).join(":")
-    : draft.universe.union[0]?.name ?? "";
+  const instrumentLabel = targetingUniverse
+    ? draft.universe.union[0]?.name ?? ""
+    : draft.instruments.map((key) => key.split(":").slice(1).join(":")).slice(0, 3).join(", ") +
+      (draft.instruments.length > 3 ? ` and ${draft.instruments.length - 3} more` : "");
   const firstCondition = draft.conditions[0];
 
   const isPlaceholderTarget = (index: number, right: Operand): boolean => {
@@ -282,14 +268,15 @@ export function UnifiedAlertEditor({
     ]),
   );
 
-  const operator = firstCondition?.op ?? "crosses_above";
+  const operator = firstCondition?.op ?? "";
   const operatorText = OPERATOR_LABELS[operator] ?? operator;
 
   // The level the rest of the page explains. The price ladder, the preview
   // sentence and the rearm direction only mean something when the rule compares
   // against a level, so an operand on the right leaves them nothing to say.
+  const priceRule = firstCondition && isPriceLevel(firstCondition);
   const targetValue =
-    firstCondition?.right.kind === "constant" &&
+    priceRule && firstCondition.right.kind === "constant" &&
     Number.isFinite(firstCondition.right.value) &&
     !isPlaceholderTarget(0, firstCondition.right)
       ? firstCondition.right.value
@@ -310,66 +297,33 @@ export function UnifiedAlertEditor({
     ...draft,
     session: inference.session || draft.session,
     name: effectiveName,
-    // Destinations are part of the definition, so the selection the operator can
-    // see (including a single preselected channel) is what gets validated and
-    // saved — not only the value they happened to click.
-    alert: { ...draft.alert, channels: selectedChannels },
   };
 
   // The unsaved-work guard compares the draft as first loaded with what the
-  // operator sees now; the touched flags are part of the draft's story even
-  // though they live outside `AlertDraft`. useState captures the first render's
-  // value without touching refs during render.
-  const dirtySnapshot = JSON.stringify({ draft: effectiveDraft, nameTouched, channelsTouched });
+  // operator sees now. useState captures the first render's value without
+  // touching refs during render.
+  const dirtySnapshot = JSON.stringify({ draft, nameTouched });
   const [initialSnapshot] = useState(dirtySnapshot);
   const isDirty = dirtySnapshot !== initialSnapshot;
   const { attemptExit, dialog: dirtyDialog } = useDirtyGuard(isDirty);
 
-  // The rail's reading of exactly what will be saved, derived from the same
-  // effective draft the save path uses — never a parallel interpretation.
-  const railSummary = {
-    title: isEdit ? "You are editing" : "You are creating",
-    name: effectiveName,
-    rule: targetingUniverse
-      ? describeCoverage(draft.instruments, true, [])
-      : firstCondition
-        ? describeCondition(instrumentLabel, operatorText, firstCondition, targetValue)
-        : "",
-    frequency: describeFrequency(effectiveDraft.alert),
-    channels: selectedChannels,
-  };
+  const patchAlert = (patch: Partial<AlertTriggerDraft>) =>
+    setDraft((current) => ({ ...current, alert: { ...current.alert, ...patch } }));
 
-  /** Patch the primary rule row without rebuilding the whole list. */
-  const patchFirstCondition = (patch: Partial<Condition>) => {
+  /** The first rule has its own fields; the others are edited as a list. */
+  const simpleRule = ruleKind(firstCondition) !== null;
+  const frequency = frequencyOf(draft.alert);
+
+  const setClock = (clock: string) =>
     setDraft((current) => {
-      const first = current.conditions[0];
-      if (!first) return current;
-      return {
-        ...current,
-        conditions: [{ ...first, ...patch }, ...current.conditions.slice(1)],
-      };
+      const [first, ...rest] = current.conditions;
+      // A plain price rule reads the live price or the candle's close, whichever
+      // is being checked. Any other rule keeps the sides it was given.
+      const conditions = first && ruleKind(first) === "price"
+        ? [{ ...first, left: { kind: "field" as const, name: clock === "ltp" ? "ltp" : "close" } }, ...rest]
+        : current.conditions;
+      return { ...current, clock, conditions };
     });
-  };
-
-  /**
-   * Every condition change lands here, because one of them carries a side
-   * effect the condition itself cannot: a percentage operator is measured
-   * between completed candles and always compares the close against itself, so
-   * choosing one has to move the left side and the clock with it.
-   */
-  const applyConditions = (next: Condition[]) => {
-    const first = next[0];
-    const previousOp = draft.conditions[0]?.op;
-    if (first && first.op !== previousOp && PCT_OPERATORS.has(first.op)) {
-      setDraft((current) => ({
-        ...current,
-        conditions: [{ ...first, left: { kind: "field", name: "close" } }, ...next.slice(1)],
-        clock: "candle_close",
-      }));
-      return;
-    }
-    setDraft((current) => ({ ...current, conditions: next }));
-  };
 
   // -- save ------------------------------------------------------------
 
@@ -406,11 +360,17 @@ export function UnifiedAlertEditor({
       );
       const revision = patched.revision ?? expectedRevision + 1;
       if (intent === "activate") {
-        await activateAlertsWorkflow(mode.workflowId, { revision, scope });
+        await activateAlertsWorkflow(mode.workflowId, { revision, scope, keepState: true });
+        // Saving a finished alert without a change restarts the same rule.
+        if (mode.state === "triggered" && revision === expectedRevision) {
+          await watchAlertsWorkflowAgain(mode.workflowId, scope);
+        }
       }
       router.push(`/alerts/${mode.workflowId}`);
       return { kind: "saved" as const, workflowId: mode.workflowId };
     },
+    // Whatever was saved, the lists and the alert's own page must show it now.
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: alertsKeys.all }),
     onSuccess: (result) => {
       if (result.kind === "draft-saved" || result.kind === "activation-failed") {
         setOutcome(result);
@@ -439,36 +399,29 @@ export function UnifiedAlertEditor({
       setBaseDocument(payload.document ?? null);
       setOutcome(null);
     },
-    onError: (error) => setOutcome({ kind: "conflict", reason: alertsErrorMessage(error, "reload failed") } as never),
+    onError: (error) => setOutcome({ kind: "conflict", reason: alertsErrorMessage(error, "reload failed") }),
   });
 
   // -- completeness ----------------------------------------------------
 
   const issues: EditorIssue[] = [];
   if (!targetingUniverse && draft.instruments.length === 0) {
-    issues.push({ message: "Choose an instrument.", anchor: "section-instrument" });
+    issues.push({ message: "Choose what to watch.", anchor: "section-instrument" });
   }
   if (targetingUniverse && draft.universe.union.every((ref) => !ref.name.trim())) {
-    issues.push({ message: "Choose a universe.", anchor: "section-instrument" });
+    issues.push({ message: "Choose a stock list.", anchor: "section-instrument" });
   }
-  // Every visible row is checked by what ITS right side actually is, and the
-  // message names the row so the fix is never ambiguous.
   draft.conditions.forEach((condition, index) => {
-    const problem = rightSideIssue(
-      condition,
-      isPlaceholderTarget(index, condition.right),
-      capabilities?.features,
-    );
-    if (problem) {
-      issues.push({
-        message: `Condition ${index + 1}: ${problem}`,
-        anchor: `condition-row-${index}`,
-      });
+    const placeholder = isPlaceholderTarget(index, condition.right);
+    if (index === 0 && simpleRule) {
+      const problem = firstRuleIssue(condition, placeholder, capabilities?.features);
+      if (problem) issues.push({ message: problem, anchor: "section-rule" });
+      return;
     }
+    // The message names the row, so the fix is never ambiguous.
+    const problem = rightSideIssue(condition, placeholder, capabilities?.features);
+    if (problem) issues.push({ message: `Condition ${index + 1}: ${problem}`, anchor: `condition-row-${index}` });
   });
-  if (selectedChannels.length === 0) {
-    issues.push({ message: "Choose at least one destination.", anchor: "section-destinations" });
-  }
   if (inference.error) {
     issues.push({ message: inference.error, anchor: "section-instrument" });
   }
@@ -497,7 +450,6 @@ export function UnifiedAlertEditor({
   if (capabilitiesQuery.error || !capabilities) {
     return (
       <Alert variant="destructive" role="alert">
-        <AlertCircleIcon className="size-4" />
         <AlertTitle>Could not load alert options</AlertTitle>
         <AlertDescription>
           {alertsErrorMessage(capabilitiesQuery.error, "the server did not return alert options")}
@@ -506,8 +458,18 @@ export function UnifiedAlertEditor({
     );
   }
 
+  const editState = mode.kind === "edit" ? (mode.state ?? "draft") : null;
+  // A running or paused alert has one button, because saving changes nothing else.
+  const inForce = editState === "active" || editState === "paused";
+  const levelWarning = levelOnlyWarning(draft.conditions, draft.alert.trigger, capabilities.operators, {
+    anyConditions: draft.anyConditions,
+    notConditions: draft.notConditions,
+    notifyIfAlreadyTrue: draft.alert.notify_if_already_true,
+    consecutiveBars: draft.consecutiveBars,
+  });
+
   return (
-    <div className="flex flex-col gap-5 pb-32">
+    <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 pb-8">
       <AlertsPageHeader
         backHref={isEdit ? `/alerts/${mode.workflowId}` : "/alerts"}
         onBack={attemptExit}
@@ -524,111 +486,57 @@ export function UnifiedAlertEditor({
               ]
         }
         right={
-          <div role="tablist" aria-label="Editor view" className="flex gap-2">
-            {(
-              [
-                // Code view is never gated: it is the route that preserves an
-                // unmodeled definition, so the FORM is what becomes unavailable.
-                [
-                  "form",
-                  "Form",
-                  conversionError ? "this definition uses features the form cannot show" : null,
-                ],
-                ["code", "Code view", null],
-              ] as const
-            ).map(([value, label, disabledReason]) => (
-              <button
-                key={value}
-                type="button"
-                role="tab"
-                aria-selected={view === value}
-                disabled={disabledReason !== null}
-                title={disabledReason ?? undefined}
-                onClick={() => setView(value)}
-                className={
-                  view === value
-                    ? "rounded-full border border-primary/60 bg-primary/10 px-3 py-1 text-xs text-primary"
-                    : "rounded-full border border-border/60 px-3 py-1 text-xs text-muted-foreground disabled:opacity-50"
-                }
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          view === "code" && !conversionError ? (
+            <Button type="button" size="sm" variant="ghost" onClick={() => setView("form")}>Back to the form</Button>
+          ) : null
         }
       />
-      <p className="text-sm text-muted-foreground">
-        {isEdit
-          ? "Saving creates a new draft revision; activation stays a separate, explicit step."
-          : "Pick an instrument, set the level, choose where it notifies."}
-      </p>
 
       {conversionError ? (
         <Alert role="status">
-          <InfoIcon className="size-4" />
           <AlertTitle>Editing as text</AlertTitle>
           <AlertDescription>
-            {conversionError} The definition is shown as-is below, so nothing is dropped.
+            {conversionError} The definition is shown as it is saved, so nothing is dropped.
           </AlertDescription>
         </Alert>
       ) : null}
-
       {outcome?.kind === "draft-saved" ? (
         <Alert role="status">
-          <CheckIcon className="size-4" />
           <AlertTitle>Draft saved</AlertTitle>
           <AlertDescription>
             Nothing is being checked yet.{" "}
-            <Link className="underline" href={`/alerts/${outcome.workflowId}`}>
-              Open it and switch it on
-            </Link>{" "}
+            <Link className="underline" href={`/alerts/${outcome.workflowId}`}>Open it and switch it on</Link>{" "}
             when you are ready.
           </AlertDescription>
         </Alert>
       ) : null}
       {outcome?.kind === "activation-failed" ? (
         <Alert variant="destructive" role="alert">
-          <AlertCircleIcon className="size-4" />
           <AlertTitle>Saved as a draft. Turning it on failed</AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
             <span>{outcome.reason}</span>
-            <Link className="underline" href={`/alerts/${outcome.workflowId}`}>
-              Open the draft to retry activation
-            </Link>
+            <Link className="underline" href={`/alerts/${outcome.workflowId}`}>Open the draft to try again</Link>
           </AlertDescription>
         </Alert>
       ) : null}
       {outcome?.kind === "conflict" ? (
         <Alert variant="destructive" role="alert">
-          <AlertCircleIcon className="size-4" />
           <AlertTitle>This alert changed while you were editing</AlertTitle>
-          <AlertDescription className="flex flex-col gap-2">
-            <span>Your changes are still here. Load the newer revision to continue against it.</span>
+          <AlertDescription className="flex flex-col items-start gap-2">
+            <span>Your changes are still here. Load the newer version, then save again.</span>
             <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              disabled={reloadLatest.isPending}
-              onClick={() => reloadLatest.mutate()}
+              type="button" size="sm" variant="secondary"
+              disabled={reloadLatest.isPending} onClick={() => reloadLatest.mutate()}
             >
-              {reloadLatest.isPending ? "Loading…" : "Load the newer revision"}
+              {reloadLatest.isPending ? "Loading" : "Load the newer version"}
             </Button>
             {outcome.reason ? <span className="text-xs">{outcome.reason}</span> : null}
           </AlertDescription>
         </Alert>
       ) : null}
-      {save.error && (save.error as { status?: number } | null)?.status !== 409 ? (
-        <Alert variant="destructive" role="alert">
-          <AlertCircleIcon className="size-4" />
-          <AlertTitle>Could not save</AlertTitle>
-          <AlertDescription>
-            {alertsErrorMessage(save.error, "the server rejected the request")}
-          </AlertDescription>
-        </Alert>
-      ) : null}
 
       {view === "code" ? (
-        isEdit && mode.kind === "edit" ? (
+        mode.kind === "edit" ? (
           <AdvancedDefinitionEditor
             workflowId={mode.workflowId}
             scope={scope}
@@ -639,467 +547,366 @@ export function UnifiedAlertEditor({
             reason={conversionError}
           />
         ) : (
-          <CodeViewCreate
-            draft={draft}
-            scope={scope}
-            name={effectiveName}
-            idempotencyKey={idempotencyKey}
-          />
+          <CodeViewCreate draft={effectiveDraft} scope={scope} name={effectiveName} idempotencyKey={idempotencyKey} />
         )
       ) : (
-        <div className="mx-auto grid w-full max-w-6xl gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
-          <div className="flex min-w-0 flex-col gap-5">
-            {/* ---------------------------------------------------------- instrument */}
-            <Panel id="section-instrument" className="flex flex-col gap-4 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <Label htmlFor="alert-instrument">Instrument</Label>
-                <button
-                  type="button"
-                  className="text-xs underline text-muted-foreground"
-                  onClick={() =>
-                    setDraft((current) => ({
-                      ...current,
-                      targeting: current.targeting === "universe" ? "instruments" : "universe",
-                    }))
-                  }
-                >
-                  {targetingUniverse ? "Use specific instruments instead" : "Scan a universe instead"}
-                </button>
-              </div>
-              {targetingUniverse ? (
-                <UniverseTargetingEditor
-                  scope={scope}
-                  value={draft.universe}
-                  onChange={(universe) => setDraft({ ...draft, universe })}
-                />
-              ) : (
-                <InstrumentPicker
-                  selected={draft.instruments}
-                  onChange={(instruments) => setDraft({ ...draft, instruments })}
-                  acceptedExchanges={
-                    inference.session ? capabilities.session_exchanges[inference.session] ?? [] : null
-                  }
-                />
-              )}
-
-              {primaryInstrument && quote ? (
-                <div className="flex flex-wrap items-baseline gap-3 rounded-lg border border-border/60 bg-card/40 px-3 py-2 lg:hidden">
-                  <span className="text-lg font-semibold tabular-nums">
-                    {formatPrice(presentation.price)}
-                  </span>
-                  <StatusBadge tone={presentation.tone}>{presentation.label}</StatusBadge>
-                  <span className="text-xs text-muted-foreground">{formatAge(quote.age_ms)}</span>
-                  <span className="text-xs text-muted-foreground">
-                    {quote.exchange_timestamp
-                      ? `exchange ${new Date(quote.exchange_timestamp).toLocaleTimeString()}`
-                      : "no exchange timestamp"}
-                    {quote.received_at
-                      ? ` · received ${new Date(quote.received_at).toLocaleTimeString()}`
-                      : ""}
-                  </span>
-                  {quote.change_percent !== null && quote.change_percent !== undefined ? (
-                    <span className="text-xs text-muted-foreground">
-                      {quote.change_percent >= 0 ? "+" : ""}
-                      {quote.change_percent.toFixed(2)}% today
-                    </span>
-                  ) : null}
-                </div>
-              ) : primaryInstrument ? (
-                <p className="text-xs text-muted-foreground lg:hidden">
-                  Waiting for the first price… {presentation.label === "NO DATA" ? "no data for this instrument yet" : presentation.label}
-                </p>
-              ) : null}
-
-              <SectionIssues issues={validation.bySection.instrument} />
-              {inference.error ? (
-                <p className="text-xs text-rose-300" role="alert">
-                  {inference.error}
-                </p>
-              ) : inference.session ? (
-                <p className="text-xs text-muted-foreground">
-                  {`Checked in the ${sessionLabel(inference.session)} session, taken from the instrument's exchange.`}
-                </p>
-              ) : null}
-            </Panel>
-
-            {/* ---------------------------------------------------------- rule */}
-            <Panel id="section-rule" className="flex flex-col gap-4 p-5">
-              <Label>Alert me when</Label>
-              {/* One editor for the whole rule, whether it compares against a
-                  level or against another operand. Row 1 IS the primary rule and
-                  opens as the common case, so nothing is duplicated above it. */}
-              <ConditionEditor
-                conditions={draft.conditions}
-                capabilities={capabilities}
-                operators={alertOperators}
-                onChange={applyConditions}
+        <>
+          <Section id="section-instrument" title="What to watch">
+            {targetingUniverse ? (
+              <UniverseTargetingEditor
+                scope={scope} value={draft.universe}
+                onChange={(universe) => setDraft({ ...draft, universe })}
               />
-
-              {firstCondition?.right.kind === "constant" ? (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  {target ? <span>{target.sentence}</span> : null}
-                  {presentation.price !== null ? (
-                    <span className="flex flex-wrap gap-1">
-                      {TARGET_SHORTCUTS.map((shortcut) => (
-                        <Button
-                          key={shortcut.label}
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          onClick={() => {
-                            const next =
-                              shortcut.percent === null || shortcut.percent === 0
-                                ? Math.round((presentation.price ?? 0) * 100) / 100
-                                : offsetPrice(presentation.price ?? 0, shortcut.percent);
-                            patchFirstCondition({ right: { kind: "constant", value: next } });
-                          }}
-                        >
-                          {shortcut.label}
-                        </Button>
-                      ))}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-
-              <div id="section-evaluation" className="flex flex-col gap-2">
-                <Label htmlFor="alert-evaluation">Evaluation</Label>
-                <Select
-                  value={draft.clock}
-                  onValueChange={(clock) => setDraft({ ...draft, clock })}
-                >
-                  <SelectTrigger id="alert-evaluation" className="sm:w-72">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {EVALUATION_OPTIONS.map((option) => (
-                      <SelectItem key={option.value} value={option.value}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">
-                  {EVALUATION_OPTIONS.find((option) => option.value === draft.clock)?.hint}
-                </p>
-                <SectionIssues issues={validation.bySection.evaluation} />
-              </div>
-
-              {needsTimeframe(draft) ? (
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="alert-timeframe">Measured over</Label>
-                  <Select
-                    value={draft.timeframe}
-                    onValueChange={(timeframe) => setDraft({ ...draft, timeframe })}
-                  >
-                    <SelectTrigger id="alert-timeframe" className="sm:w-72">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {timeframeOptions(capabilities.timeframes ?? []).map((option) => (
-                        <SelectItem key={option.value} value={option.value}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              ) : null}
-
-              <SectionIssues issues={validation.bySection.rule} />
-            </Panel>
-
-            {/* ---------------------------------------------------------- frequency */}
-            <Panel id="section-frequency" className="flex flex-col gap-4 p-5">
-              <Label>When should we notify you?</Label>
-              <div role="radiogroup" aria-label="Notification frequency" className="flex w-fit flex-wrap overflow-hidden rounded-lg border border-border/60">
-                {FREQUENCY_OPTIONS.map((option) => {
-                  const active = frequencyOf(draft.alert) === option.value;
-                  return (
-                    <label
-                      key={option.value}
-                      className={cn(
-                        "cursor-pointer border-r border-border/60 px-4 py-2 text-sm last:border-r-0",
-                        active ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <input
-                        type="radio"
-                        name="alert-frequency"
-                        className="sr-only"
-                        checked={active}
-                        onChange={() => setDraft({ ...draft, alert: applyFrequency(draft.alert, option.value) })}
-                      />
-                      {option.label}
-                    </label>
-                  );
-                })}
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {FREQUENCY_OPTIONS.find((option) => frequencyOf(draft.alert) === option.value)?.hint}
-              </p>
-              <p className="text-xs text-muted-foreground">{describeFrequency(draft.alert)}</p>
-              <SectionIssues issues={validation.bySection.frequency} />
-
-              <details
-                className="rounded-lg border border-border/60 px-3 py-2"
-                open={moreOpen}
-                onToggle={(event) => setMoreOpen((event.target as HTMLDetailsElement).open)}
-              >
-                <summary className="cursor-pointer text-xs text-muted-foreground">
-                  More timing and noise controls
-                </summary>
-                <div className="mt-3 grid gap-4 sm:grid-cols-2">
-                  <div className="flex flex-col gap-2">
-                    <Label htmlFor="alert-cooldown">Wait before notifying again (minutes)</Label>
-                    <Input
-                      id="alert-cooldown"
-                      type="number"
-                      min={0}
-                      value={draft.alert.cooldown_s ? Math.round(draft.alert.cooldown_s / 60) : ""}
-                      placeholder="no wait"
-                      onChange={(event) =>
-                        setDraft({
-                          ...draft,
-                          alert: {
-                            ...draft.alert,
-                            cooldown_s: event.target.value === "" ? null : Number(event.target.value) * 60,
-                          },
-                        })
-                      }
-                    />
-                    <p className="text-xs text-muted-foreground">
-                      Stops a price hovering at the level from notifying repeatedly.
-                    </p>
-                  </div>
-                  <div className="flex flex-col gap-2">
-                    <Label htmlFor="alert-max">Maximum notifications today</Label>
-                    <Input
-                      id="alert-max"
-                      type="number"
-                      min={1}
-                      value={draft.alert.max_per_session ?? ""}
-                      placeholder="no limit"
-                      onChange={(event) =>
-                        setDraft({
-                          ...draft,
-                          alert: {
-                            ...draft.alert,
-                            max_per_session: event.target.value === "" ? null : Number(event.target.value),
-                          },
-                        })
-                      }
-                    />
-                    <p className="text-xs text-muted-foreground">A daily cap for a noisy instrument.</p>
-                  </div>
-                  <div className="flex flex-col gap-2">
-                    <Label htmlFor="alert-rearm">Becomes ready again above/below</Label>
-                    <Input
-                      id="alert-rearm"
-                      type="number"
-                      step="any"
-                      value={draft.alert.rearm_level ?? ""}
-                      placeholder="no reset level"
-                      onChange={(event) =>
-                        setDraft({
-                          ...draft,
-                          alert: {
-                            ...draft.alert,
-                            rearm_level: event.target.value === "" ? null : Number(event.target.value),
-                            rearm_direction:
-                              event.target.value === ""
-                                ? null
-                                : draft.alert.rearm_direction ??
-                                  ((targetValue ?? 0) >= (presentation.price ?? 0) ? "below" : "above"),
-                          },
-                        })
-                      }
-                    />
-                    <p className="text-xs text-muted-foreground">
-                      After notifying once, the alert waits until the price reaches this level before it can notify again.
-                    </p>
-                  </div>
-                  <div className="flex flex-col gap-2">
-                    <Label htmlFor="alert-consecutive">Consecutive completed candles</Label>
-                    <Input
-                      id="alert-consecutive"
-                      type="number"
-                      min={1}
-                      value={draft.consecutiveBars ?? ""}
-                      placeholder="not required"
-                      onChange={(event) =>
-                        setDraft({
-                          ...draft,
-                          consecutiveBars: event.target.value === "" ? null : Number(event.target.value),
-                        })
-                      }
-                    />
-                    <p className="text-xs text-muted-foreground">
-                      Requires the condition to hold for several candles before notifying.
-                    </p>
-                  </div>
-                  <label className="flex items-center gap-2 text-sm" htmlFor="alert-already-true">
-                    <input
-                      id="alert-already-true"
-                      type="checkbox"
-                      checked={draft.alert.notify_if_already_true}
-                      onChange={(event) =>
-                        setDraft({
-                          ...draft,
-                          alert: { ...draft.alert, notify_if_already_true: event.target.checked },
-                        })
-                      }
-                    />
-                    Tell me if it is already true when I switch it on
-                  </label>
-                </div>
-              </details>
-            </Panel>
-
-            {/* ---------------------------------------------------------- destinations */}
-            <Panel id="section-destinations" className="flex flex-col gap-3 p-5">
-              <Label>Notify via</Label>
-              {channelsQuery.isLoading ? (
-                <p className="text-xs text-muted-foreground">Loading destinations…</p>
-              ) : enabledChannels.length === 0 ? (
-                <Alert role="status">
-                  <InfoIcon className="size-4" />
-                  <AlertTitle>No notification destination yet</AlertTitle>
-                  <AlertDescription>
-                    Add one under{" "}
-                    <Link className="underline" href="/alerts/operations">
-                      Operations → Destinations
-                    </Link>
-                    . Everything you have entered here is kept.
-                  </AlertDescription>
-                </Alert>
             ) : (
-              <div className="flex flex-wrap gap-2">
-                {enabledChannels.map((channel) => {
-                  const checked = selectedChannels.includes(channel.name);
-                  return (
-                    <label
-                      key={channel.channel_id}
-                      htmlFor={`destination-${channel.channel_id}`}
-                      className={cn(
-                        "flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-sm",
-                        checked
-                          ? "border-primary/60 bg-primary/10 text-primary"
-                          : "border-border/60 text-muted-foreground",
-                      )}
-                    >
-                      <Checkbox
-                        id={`destination-${channel.channel_id}`}
-                        checked={checked}
-                        onCheckedChange={() => {
-                          setChannelsTouched(true);
-                          setDraft({
-                            ...draft,
-                            alert: {
-                              ...draft.alert,
-                              channels: checked
-                                ? selectedChannels.filter((name) => name !== channel.name)
-                                : [...selectedChannels, channel.name],
-                            },
-                          });
-                        }}
-                      />
-                      {channel.name} · {channel.provider}
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-              <p className="text-xs text-muted-foreground">
-                Delivery is accepted by the provider, which is not proof anyone has read it.
-              </p>
-              <SectionIssues issues={validation.bySection.destinations} />
-            </Panel>
-
-            {/* ---------------------------------------------------------- name */}
-            <Panel id="section-name" className="flex flex-col gap-2 p-5">
-              <Label htmlFor="alert-name">Name</Label>
-              <Input
-                id="alert-name"
-                value={nameTouched ? draft.name : effectiveName}
-                onChange={(event) => {
-                  setNameTouched(true);
-                  setDraft({ ...draft, name: event.target.value });
-                }}
-                placeholder="Generated from the definition"
+              <InstrumentPicker
+                selected={draft.instruments}
+                onChange={(instruments) => setDraft({ ...draft, instruments })}
+                acceptedExchanges={
+                  inference.session ? capabilities.session_exchanges[inference.session] ?? [] : null
+                }
               />
-              <SectionIssues issues={validation.bySection.other} />
-            </Panel>
-          </div>
-          <aside className="lg:sticky lg:top-4 lg:self-start">
-            <LiveSidePanel
-              quote={quote ?? null}
-              presentation={presentation}
-              coverage={targetingUniverse ? describeCoverage(draft.instruments, true, []) : null}
-              targetValue={targetValue}
-              distance={target}
-              validation={validation}
-              summary={railSummary}
-            />
-          </aside>
-        </div>
-      )}
+            )}
+            {single ? (
+              <p className="text-sm">
+                {presentation.price === null ? (
+                  <span className="text-muted-foreground">No price for {instrumentLabel} yet.</span>
+                ) : (
+                  <>
+                    <span className="font-semibold tabular-nums">{formatPrice(presentation.price)}</span>{" "}
+                    <span className="text-xs text-muted-foreground">
+                      {presentation.label}
+                      {quote?.change_percent != null ? ` · ${formatPercent(quote.change_percent)} today` : ""}
+                    </span>
+                  </>
+                )}
+              </p>
+            ) : null}
+            <button
+              type="button" className="self-start text-xs text-muted-foreground underline underline-offset-2"
+              onClick={() =>
+                setDraft((current) => ({
+                  ...current, targeting: current.targeting === "universe" ? "instruments" : "universe",
+                }))
+              }
+            >
+              {targetingUniverse ? "Choose single stocks instead" : "Watch a stock list instead"}
+            </button>
+            <SectionIssues issues={validation.bySection.instrument} />
+          </Section>
 
-      {/* ---------------------------------------------------------- save bar */}
-      <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border/60 bg-background/95 px-4 py-3 ">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-3">
-          <Button
-            type="button"
-            variant="secondary"
-            disabled={!ready || pending}
-            onClick={() => save.mutate("draft")}
+          <Section id="section-rule" title="Tell me when">
+            {simpleRule ? (
+              <RuleFields
+                draft={draft} onChange={setDraft} capabilities={capabilities}
+                price={single ? presentation.price : null}
+              />
+            ) : (
+              <ConditionEditor
+                conditions={draft.conditions} capabilities={capabilities} operators={alertOperators}
+                onChange={(conditions) => setDraft((current) => ({ ...current, conditions }))}
+              />
+            )}
+            {levelWarning ? (
+              <p role="status" className="text-xs text-warn">
+                This rule is about where the price is, not about crossing a level, so it will not fire with “
+                {FREQUENCY_OPTIONS.find((option) => option.value === frequency)?.label}”. Choose “Keep reminding”, or a
+                crossing.
+              </p>
+            ) : null}
+            <SectionIssues issues={validation.bySection.rule} />
+          </Section>
+
+          <Section id="section-frequency" title="How often">
+            <Choices
+              label="How often" value={frequency} options={FREQUENCY_OPTIONS}
+              onChange={(choice) => setDraft({ ...draft, alert: applyFrequency(draft.alert, choice as FrequencyChoice) })}
+            />
+            <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              {FREQUENCY_OPTIONS.find((option) => option.value === frequency)?.hint}
+              {frequency === "reminder" ? (
+                <label className="flex items-center gap-2">
+                  Every
+                  <Input
+                    type="number" min={1} inputMode="numeric" className="w-20" aria-label="Minutes between reminders"
+                    value={Math.round((draft.alert.reminder_interval_s ?? 900) / 60)}
+                    onChange={(event) =>
+                      patchAlert({ reminder_interval_s: Math.max(1, Math.round(Number(event.target.value) || 1)) * 60 })
+                    }
+                  />
+                  minutes
+                </label>
+              ) : null}
+            </p>
+            <SectionIssues issues={validation.bySection.frequency} />
+          </Section>
+
+          <Section id="section-destinations" title="Send to">
+            <p className="text-sm">In the app, always.</p>
+            {channelsQuery.isLoading ? (
+              <p className="text-xs text-muted-foreground">Loading your phone and email destinations</p>
+            ) : null}
+            {[...enabledChannels.map((channel) => ({ name: channel.name, note: channel.provider })),
+              ...missingChannels.map((name) => ({ name, note: channelsQuery.data ? "turned off" : "not checked" }))].map(
+              ({ name, note }) => (
+                <label key={name} className="flex w-fit items-center gap-2 text-sm max-sm:py-1.5">
+                  <Checkbox
+                    checked={channels.includes(name)}
+                    onCheckedChange={(checked) =>
+                      patchAlert({
+                        channels: checked === true ? [...channels, name] : channels.filter((item) => item !== name),
+                      })
+                    }
+                  />
+                  {name} <span className="text-xs text-muted-foreground">{note}</span>
+                </label>
+              ),
+            )}
+            {channelsQuery.error ? (
+              <p role="alert" className="text-xs text-destructive">
+                {alertsErrorMessage(channelsQuery.error, "Your destinations could not be loaded.")}
+              </p>
+            ) : channels.length === 0 && !channelsQuery.isLoading ? (
+              <p className="text-xs text-muted-foreground">
+                No message will reach your phone.
+                {enabledChannels.length === 0 ? (
+                  <> <Link className="underline" href="/alerts/operations">Set up Telegram or ntfy</Link> to change that.</>
+                ) : null}
+              </p>
+            ) : null}
+            <SectionIssues issues={validation.bySection.destinations} />
+          </Section>
+
+          <details
+            className="border-t pt-4" open={moreOpen}
+            onToggle={(event) => setMoreOpen(event.currentTarget.open)}
           >
-            {isEdit ? "Save changes" : "Save draft"}
-          </Button>
-          <Button
-            type="button"
-            disabled={!ready || pending}
-            onClick={() => save.mutate("activate")}
-          >
-            <ZapIcon className="size-4" />
-            {pending
-              ? "Working…"
-              : isEdit
-                ? "Save and activate latest"
-                : "Create and activate"}
-          </Button>
-          <div className="flex flex-1 flex-col gap-1 text-xs">
-            <span className="flex items-center gap-2">
-              <StatusBadge tone={VALIDATION_TONE[validation.state] ?? "neutral"}>
-                {VALIDATION_LABEL[validation.state] ?? validation.state}
-              </StatusBadge>
-              <span className="text-muted-foreground">
-                {evaluationLabel(draft.clock)}
-                {validation.previewSentence ? ` · ${validation.previewSentence}` : ""}
-              </span>
-            </span>
+            <summary className="cursor-pointer text-sm font-medium">Advanced</summary>
+            <div className="mt-4 flex flex-col gap-6">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field id="alert-name" label="Name">
+                  <Input
+                    id="alert-name" value={nameTouched ? draft.name : ready ? effectiveName : ""}
+                    placeholder="Named after the rule"
+                    onChange={(event) => {
+                      setNameTouched(true);
+                      setDraft({ ...draft, name: event.target.value });
+                    }}
+                  />
+                </Field>
+                <Field
+                  id="alert-evaluation" label="Check on"
+                  hint={EVALUATION_OPTIONS.find((option) => option.value === draft.clock)?.hint}
+                >
+                  <select
+                    id="alert-evaluation" className={SELECT_CLASS} value={draft.clock}
+                    onChange={(event) => setClock(event.target.value)}
+                  >
+                    {EVALUATION_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </Field>
+                {!simpleRule && needsTimeframe(draft) ? (
+                  <Field id="alert-timeframe" label="Candle">
+                    <select
+                      id="alert-timeframe" className={SELECT_CLASS} value={draft.timeframe}
+                      onChange={(event) => setDraft({ ...draft, timeframe: event.target.value })}
+                    >
+                      {timeframeOptions(capabilities.timeframes ?? []).map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </Field>
+                ) : null}
+                <Field
+                  id="alert-consecutive" label="Candles in a row"
+                  hint="The rule must hold for this many completed candles."
+                >
+                  <OptionalNumber
+                    id="alert-consecutive" placeholder="1" value={draft.consecutiveBars}
+                    onChange={(consecutiveBars) => setDraft({ ...draft, consecutiveBars })}
+                  />
+                </Field>
+                {frequency !== "once" || draft.alert.cooldown_s ? (
+                  <Field id="alert-cooldown" label="Wait between messages (minutes)">
+                    <OptionalNumber
+                      id="alert-cooldown" placeholder="No wait"
+                      value={draft.alert.cooldown_s === null ? null : Math.round(draft.alert.cooldown_s / 60)}
+                      onChange={(minutes) => patchAlert({ cooldown_s: minutes === null ? null : minutes * 60 })}
+                    />
+                  </Field>
+                ) : null}
+                {frequency !== "once" || draft.alert.max_per_session ? (
+                  <Field id="alert-max" label="Most messages in a day">
+                    <OptionalNumber
+                      id="alert-max" placeholder="No limit" value={draft.alert.max_per_session}
+                      onChange={(max_per_session) => patchAlert({ max_per_session })}
+                    />
+                  </Field>
+                ) : null}
+                {frequency !== "once" || draft.alert.rearm_level !== null ? (
+                  <Field
+                    id="alert-rearm" label="Fire again only after the price returns to"
+                    hint={
+                      draft.alert.rearm_level === null ? "Leave empty to fire on every new crossing."
+                      : `Ready again once the price is ${draft.alert.rearm_direction ?? "above"} this level.`
+                    }
+                  >
+                    <OptionalNumber
+                      id="alert-rearm" step="any" placeholder="No level" value={draft.alert.rearm_level}
+                      onChange={(rearm_level) =>
+                        patchAlert({
+                          rearm_level,
+                          rearm_direction: rearm_level === null ? null
+                            : draft.alert.rearm_direction ??
+                              ((targetValue ?? 0) >= (presentation.price ?? 0) ? "below" : "above"),
+                        })
+                      }
+                    />
+                  </Field>
+                ) : null}
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={draft.alert.notify_if_already_true}
+                  onCheckedChange={(checked) => patchAlert({ notify_if_already_true: checked === true })}
+                />
+                Tell me straight away if it is already true
+              </label>
+              {simpleRule ? (
+                <ConditionEditor
+                  title="Only when all of these are true too" allowEmpty startIndex={1}
+                  conditions={draft.conditions.slice(1)} capabilities={capabilities} operators={alertOperators}
+                  onChange={(rest) =>
+                    setDraft((current) => ({ ...current, conditions: [...current.conditions.slice(0, 1), ...rest] }))
+                  }
+                />
+              ) : null}
+              <ConditionEditor
+                title="And at least one of these is true" allowEmpty group="any"
+                conditions={draft.anyConditions} capabilities={capabilities} operators={alertOperators}
+                onChange={(anyConditions) => setDraft((current) => ({ ...current, anyConditions }))}
+              />
+              <ConditionEditor
+                title="And none of these is true" allowEmpty group="none"
+                conditions={draft.notConditions} capabilities={capabilities} operators={alertOperators}
+                onChange={(notConditions) => setDraft((current) => ({ ...current, notConditions }))}
+              />
+              <SectionIssues issues={validation.bySection.evaluation} />
+              <SectionIssues issues={validation.bySection.other} />
+              <Button
+                type="button" size="sm" variant="outline" className="self-start" onClick={() => setView("code")}
+              >
+                Edit as text
+              </Button>
+            </div>
+          </details>
+
+          <div className="flex flex-col gap-3 border-t pt-4">
             {issues.length ? (
-              <ul className="flex flex-col text-muted-foreground" role="status">
+              <ul role="status" aria-label="Still needed" className="flex flex-col gap-1 text-sm">
                 {issues.map((issue) => (
-                  <li key={issue.message} className="flex items-center gap-1">
-                    <ArrowRightIcon className="size-3" aria-hidden />
-                    <a className="underline" href={`#${issue.anchor}`}>
-                      {issue.message}
-                    </a>
+                  <li key={issue.message}>
+                    <a className="underline underline-offset-2" href={`#${issue.anchor}`}>{issue.message}</a>
                   </li>
                 ))}
               </ul>
+            ) : (
+              <p data-testid="alert-summary" className="text-sm">
+                {summarizeAlert(draft, instrumentLabel)}{" "}
+                {channels.length ? `Shown in the app and sent to ${channels.join(", ")}.` : "Shown in the app only."}
+              </p>
+            )}
+            {validation.state === "invalid" ? (
+              <p role="alert" className="text-sm text-destructive">Fix the problem shown above before saving.</p>
             ) : null}
             {validation.error ? (
-              <span className="text-amber-300" role="status">
-                {validation.error} Your draft is untouched.
-              </span>
+              <p role="status" className="text-xs text-warn">
+                This could not be checked yet: {validation.error} What you entered is kept.
+              </p>
             ) : null}
+            {save.error && (save.error as { status?: number } | null)?.status !== 409 ? (
+              <p role="alert" className="text-sm text-destructive">
+                <strong className="font-medium">Could not save.</strong>{" "}
+                {alertsErrorMessage(save.error, "The server refused it.")}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button" disabled={!ready || pending || validation.state === "invalid"}
+                onClick={() => save.mutate("activate")}
+              >
+                {pending ? "Saving"
+                  : !isEdit ? "Create alert"
+                  : inForce ? "Save changes"
+                  : editState === "triggered" || editState === "expired" ? "Save and watch again"
+                  : "Save and switch on"}
+              </Button>
+              {inForce ? null : (
+                <Button
+                  type="button" variant="ghost" disabled={!ready || pending}
+                  onClick={() => save.mutate("draft")}
+                >
+                  {isEdit ? "Save without switching on" : "Save as draft"}
+                </Button>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {editState === "paused" ? "This alert is paused and stays paused. " : ""}Alerts never place orders.
+            </p>
           </div>
-        </div>
-      </div>
+        </>
+      )}
       {dirtyDialog}
     </div>
+  );
+}
+
+/** Whether a stored alert uses anything that only the Advanced part shows. */
+function usesAdvanced(draft: AlertDraft): boolean {
+  const { alert } = draft;
+  return Boolean(
+    draft.conditions.length > 1 || draft.anyConditions.length || draft.notConditions.length ||
+    draft.consecutiveBars || alert.cooldown_s || alert.max_per_session || alert.rearm_level !== null ||
+    alert.notify_if_already_true,
+  );
+}
+
+function Section({ id, title, children }: Readonly<{ id: string; title: string; children: ReactNode }>) {
+  return (
+    <section id={id} aria-labelledby={`${id}-title`} className="flex scroll-mt-20 flex-col gap-3">
+      <h2 id={`${id}-title`} className="text-sm font-semibold">{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+function Field({
+  id, label, hint, children,
+}: Readonly<{ id: string; label: string; hint?: string; children: ReactNode }>) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Label htmlFor={id}>{label}</Label>
+      {children}
+      {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
+    </div>
+  );
+}
+
+function OptionalNumber({
+  id, value, onChange, placeholder, step,
+}: Readonly<{
+  id: string;
+  value: number | null;
+  onChange: (next: number | null) => void;
+  placeholder: string;
+  step?: string;
+}>) {
+  return (
+    <Input
+      id={id} type="number" min={step ? undefined : 1} step={step} placeholder={placeholder} value={value ?? ""}
+      onChange={(event) => onChange(event.target.value === "" ? null : Number(event.target.value))}
+    />
   );
 }
 
@@ -1107,13 +914,8 @@ export function UnifiedAlertEditor({
 function SectionIssues({ issues }: { issues: string[] | undefined }) {
   if (!issues || issues.length === 0) return null;
   return (
-    <ul className="flex flex-col gap-1 text-xs text-rose-300" role="alert">
-      {issues.map((issue) => (
-        <li key={issue} className="flex items-start gap-1">
-          <AlertCircleIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
-          {issue}
-        </li>
-      ))}
+    <ul className="flex flex-col gap-1 text-xs text-destructive" role="alert">
+      {issues.map((issue) => <li key={issue}>{issue}</li>)}
     </ul>
   );
 }
@@ -1135,6 +937,7 @@ function CodeViewCreate({
   idempotencyKey: string;
 }) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [text, setText] = useState(() => JSON.stringify(buildDocument(draft), null, 2));
   const [issues, setIssues] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1172,16 +975,14 @@ function CodeViewCreate({
       }
       return created.workflow_id;
     },
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: alertsKeys.all }),
     onSuccess: (workflowId) => router.push(`/alerts/${workflowId}`),
     onError: (issue) => setError(alertsErrorMessage(issue, "creation failed")),
   });
 
   return (
-    <Panel className="flex flex-col gap-3 p-5">
-      <div className="flex items-center gap-2">
-        <CodeIcon className="size-4" aria-hidden />
-        <span className="text-sm font-medium">Definition (JSON or YAML)</span>
-      </div>
+    <div className="flex flex-col gap-3">
+      <span className="text-sm font-medium">Definition (JSON or YAML)</span>
       <p className="text-xs text-muted-foreground">
         This is the saved definition. Use JSON, or paste YAML if you prefer it. Both are checked the same way.
       </p>
@@ -1193,26 +994,26 @@ function CodeViewCreate({
         spellCheck={false}
       />
       {issues ? (
-        <ul className="flex flex-col gap-1 text-xs text-amber-300">
+        <ul className="flex flex-col gap-1 text-xs text-warn">
           {issues.length === 0 ? <li>No issues found.</li> : issues.map((issue) => <li key={issue}>{issue}</li>)}
         </ul>
       ) : null}
       {error ? (
-        <p className="text-xs text-rose-300" role="alert">
+        <p className="text-xs text-destructive" role="alert">
           {error}
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" size="sm" onClick={() => validate.mutate()}>
-          Validate
+          Check
         </Button>
         <Button type="button" size="sm" variant="secondary" onClick={() => create.mutate(false)}>
-          Save draft
+          Save as draft
         </Button>
         <Button type="button" size="sm" onClick={() => create.mutate(true)}>
-          Create and activate
+          Create alert
         </Button>
       </div>
-    </Panel>
+    </div>
   );
 }

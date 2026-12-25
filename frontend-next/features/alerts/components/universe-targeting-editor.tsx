@@ -1,6 +1,7 @@
 "use client";
 
 import { PlusIcon, Trash2Icon } from "lucide-react";
+import Link from "next/link";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,7 +13,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import {
   emptyUniverseDraft,
   universeDraftIssues,
@@ -28,10 +28,10 @@ type UniverseTargetingEditorProps = Readonly<{
   onChange: (next: UniverseDraft) => void;
 }>;
 
-const KIND_HELP: Record<UniverseRefKind, string> = {
-  universe: "a saved universe (explicit members, a screener's output, or a portfolio)",
-  index: "the companies in an index",
-  watchlist: "alias of a saved universe",
+const KIND_LABELS: Record<UniverseRefKind, string> = {
+  universe: "My stock lists",
+  index: "An index",
+  watchlist: "A watchlist",
 };
 
 export type UniverseNameOption = { name: string; hint: string };
@@ -57,13 +57,11 @@ export function universeNameOptions(
   savedUniverses: SavedUniverseLike[],
 ): UniverseNameOption[] {
   if (kind === "index") {
-    return indexLists.map((name) => ({ name, hint: "index" }));
+    return indexLists.map((name) => ({ name, hint: "" }));
   }
   return savedUniverses.map((universe) => ({
     name: universe.name,
-    hint: `${universe.kind}${
-      universe.latest_revision ? ` · r${universe.latest_revision.revision}` : " · never resolved"
-    }`,
+    hint: universe.latest_revision ? "" : "no stocks loaded yet",
   }));
 }
 
@@ -97,7 +95,7 @@ function RefRow({
   return (
     <div className="flex flex-wrap items-end gap-2">
       <div className="flex flex-col gap-1">
-        <Label htmlFor={`universe-kind-${index}`}>Reference kind</Label>
+        <Label htmlFor={`universe-kind-${index}`}>Pick from</Label>
         <Select
           value={refValue.kind}
           onValueChange={(next) => onChange({ kind: next as UniverseRefKind, name: "" })}
@@ -108,24 +106,25 @@ function RefRow({
           <SelectContent>
             {kinds.map((kind) => (
               <SelectItem key={kind} value={kind}>
-                {kind}
+                {KIND_LABELS[kind as UniverseRefKind] ?? kind}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
       </div>
 
-      <div className="flex min-w-[16rem] flex-1 flex-col gap-1">
-        <Label htmlFor={`universe-name-${index}`}>Name</Label>
+      <div className="flex min-w-[12rem] flex-1 flex-col gap-1">
+        <Label htmlFor={`universe-name-${index}`}>List</Label>
         {options.length > 0 ? (
           <Select value={refValue.name} onValueChange={(name) => onChange({ ...refValue, name })}>
             <SelectTrigger id={`universe-name-${index}`}>
-              <SelectValue placeholder={`Select ${refValue.kind === "index" ? "an index list" : "a saved universe"}`} />
+              <SelectValue placeholder={refValue.kind === "index" ? "Choose an index" : "Choose a list"} />
             </SelectTrigger>
             <SelectContent>
               {options.map((option) => (
                 <SelectItem key={option.name} value={option.name}>
-                  {option.name} <span className="text-muted-foreground">· {option.hint}</span>
+                  {option.name}
+                  {option.hint ? <span className="text-muted-foreground"> · {option.hint}</span> : null}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -136,19 +135,22 @@ function RefRow({
             value={refValue.name}
             placeholder={
               refValue.kind === "index"
-                ? "no index lists yet"
-                : "no saved lists yet. Create one first"
+                ? "No index lists yet"
+                : "No saved lists yet"
             }
             onChange={(event) => onChange({ ...refValue, name: event.target.value })}
           />
         )}
+        {options.length === 0 && refValue.kind !== "index" && universesQuery.data ? (
+          <Link className="text-xs text-muted-foreground underline" href="/alerts/universes">Create a stock list</Link>
+        ) : null}
       </div>
 
       <Button
         type="button"
         variant="ghost"
         size="sm"
-        aria-label={`Remove reference ${index + 1}`}
+        aria-label={`Remove list ${index + 1}`}
         disabled={!canRemove}
         onClick={onRemove}
       >
@@ -165,7 +167,6 @@ export function UniverseTargetingEditor({
 }: UniverseTargetingEditorProps) {
   const capabilitiesQuery = useAlertsCapabilities(scope);
   const issues = universeDraftIssues(value);
-  const refKinds = capabilitiesQuery.data?.capabilities.universe_ref_kinds ?? ["universe", "index"];
 
   const updateUnion = (index: number, next: UniverseRefDraft) =>
     onChange({ ...value, union: value.union.map((ref, i) => (i === index ? next : ref)) });
@@ -174,20 +175,6 @@ export function UniverseTargetingEditor({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-muted-foreground">
-          Membership is the union of these references, minus the exclusions. A reference kind is{" "}
-          {refKinds.join(" / ")}.
-        </p>
-        <label className="flex items-center gap-3 text-sm">
-          <Switch
-            checked={value.deduplicate}
-            onCheckedChange={(deduplicate) => onChange({ ...value, deduplicate })}
-          />
-          Deduplicate members
-        </label>
-      </div>
-
       <div className="flex flex-col gap-3">
         {value.union.map((refValue, index) => (
           <RefRow
@@ -221,12 +208,12 @@ export function UniverseTargetingEditor({
         }
       >
         <PlusIcon className="size-4" aria-hidden />
-        Add a union reference
+        Add another list
       </Button>
 
       <details className="rounded-lg border border-border/60 p-3">
         <summary className="cursor-pointer text-xs text-muted-foreground">
-          Exclusions ({value.exclude.length})
+          Leave out stocks ({value.exclude.length})
         </summary>
         <div className="mt-3 flex flex-col gap-3">
           {value.exclude.map((refValue, index) => (
@@ -252,20 +239,18 @@ export function UniverseTargetingEditor({
             }
           >
             <PlusIcon className="size-4" aria-hidden />
-            Add an exclusion
+            Add a list to leave out
           </Button>
         </div>
       </details>
 
       {issues.length > 0 ? (
-        <ul className="flex flex-col gap-1 text-sm text-rose-300">
+        <ul className="flex flex-col gap-1 text-sm text-loss">
           {issues.map((issue) => (
             <li key={issue}>{issue}</li>
           ))}
         </ul>
       ) : null}
-
-      <p className="text-xs text-muted-foreground">{KIND_HELP[value.union[0]?.kind ?? "universe"]}</p>
     </div>
   );
 }

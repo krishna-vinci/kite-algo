@@ -99,7 +99,7 @@ export function UniverseDetailPage({
           Refreshing reads the latest list and saves a new version.
         </span>
         {resolve.error ? (
-          <span className="text-xs text-rose-300">
+          <span className="text-xs text-loss">
             {alertsErrorMessage(resolve.error, "Resolution failed")}
           </span>
         ) : null}
